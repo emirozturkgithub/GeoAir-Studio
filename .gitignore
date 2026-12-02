@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+*.py[cod]
+assets/models/*.task
+assets/models/*.tmp

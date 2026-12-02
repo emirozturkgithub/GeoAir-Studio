@@ -1,0 +1,375 @@
+from math import hypot
+from typing import Literal
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen
+
+from .config import BOARD_SIZE, Point
+from .drawing import shape_segments
+
+GuideKind = Literal["none", "grid", "ruled", "axes"]
+GUIDE_ORDER: tuple[GuideKind, ...] = ("none", "grid", "ruled", "axes")
+GUIDE_LABELS: dict[GuideKind, str] = {
+    "none": "Yok",
+    "grid": "Kareli Defter",
+    "ruled": "Çizgili Tahta",
+    "axes": "Koordinat Ekseni (X-Y)",
+}
+
+
+def pen_for(color: str, width: float, alpha: int = 255, dashed: bool = False) -> QPen:
+    qcolor = QColor("#29b6f6") if color == "rainbow" else QColor(color)
+    qcolor.setAlpha(alpha)
+    pen = QPen(qcolor, width)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    if dashed:
+        pen.setStyle(Qt.PenStyle.DashLine)
+    return pen
+
+
+def _rainbow_color(index: int, alpha: int = 255) -> QColor:
+    return QColor.fromHsv((index * 8) % 360, 220, 245, alpha)
+
+
+def _rainbow_brush(start: Point, end: Point, alpha: int = 255) -> QBrush:
+    if hypot(end[0] - start[0], end[1] - start[1]) < 1.0:
+        end = (start[0] + 60.0, start[1] + 60.0)
+    grad = QLinearGradient(QPointF(*start), QPointF(*end))
+    for stop, hex_color in (
+        (0.0, "#e53935"),
+        (0.25, "#fb8c00"),
+        (0.5, "#43a047"),
+        (0.75, "#1e88e5"),
+        (1.0, "#8e24aa"),
+    ):
+        qcolor = QColor(hex_color)
+        qcolor.setAlpha(alpha)
+        grad.setColorAt(stop, qcolor)
+    return QBrush(grad)
+
+
+def draw_guides(painter, guide: GuideKind, light_background: bool = False):
+    if guide == "none":
+        return
+    width, height = BOARD_SIZE
+    minor = QColor(15, 23, 42, 24) if light_background else QColor(255, 255, 255, 26)
+    major = QColor(15, 23, 42, 82) if light_background else QColor(255, 255, 255, 92)
+    painter.save()
+
+    if guide in ("grid", "axes"):
+        step = 40
+        painter.setPen(QPen(minor, 1.0))
+        for x in range(step, width, step):
+            painter.drawLine(QPointF(x, 0), QPointF(x, height))
+        for y in range(step, height, step):
+            painter.drawLine(QPointF(0, y), QPointF(width, y))
+
+    if guide == "ruled":
+        step = 48
+        painter.setPen(QPen(minor, 1.1))
+        for y in range(step, height, step):
+            painter.drawLine(QPointF(0, y), QPointF(width, y))
+        painter.setPen(QPen(QColor(239, 68, 68, 72), 1.3))
+        painter.drawLine(QPointF(120, 0), QPointF(120, height))
+
+    if guide == "axes":
+        cx, cy = width / 2, height / 2
+        pen = QPen(major, 1.8)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(24, cy), QPointF(width - 24, cy))
+        painter.drawLine(QPointF(cx, 20), QPointF(cx, height - 20))
+        # Axis arrows
+        painter.drawLine(QPointF(width - 34, cy - 6), QPointF(width - 24, cy))
+        painter.drawLine(QPointF(width - 34, cy + 6), QPointF(width - 24, cy))
+        painter.drawLine(QPointF(cx - 6, 30), QPointF(cx, 20))
+        painter.drawLine(QPointF(cx + 6, 30), QPointF(cx, 20))
+        # Tick marks every 40px
+        painter.setPen(QPen(major, 1.2))
+        for x in range(40, width - 20, 40):
+            if abs(x - cx) > 4:
+                painter.drawLine(QPointF(x, cy - 4), QPointF(x, cy + 4))
+        for y in range(40, height - 20, 40):
+            if abs(y - cy) > 4:
+                painter.drawLine(QPointF(cx - 4, y), QPointF(cx + 4, y))
+        font = QFont("Segoe UI", 10)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(QPointF(width - 42, cy - 12), "X")
+        painter.drawText(QPointF(cx + 12, 32), "Y")
+
+    painter.restore()
+
+
+def draw_samples(
+    painter,
+    samples,
+    pen: QPen | None = None,
+    previous=None,
+    color: str = "#e4f95b",
+    width: int = 5,
+    pen_type: str = "marker",
+    step_offset: int = 0,
+):
+    if not samples:
+        return
+    if pen_type == "highlighter":
+        hi_width = max(width * 2.2, width + 6.0)
+        path = QPainterPath()
+        start_pt = QPointF(*(previous.point if previous is not None else samples[0].point))
+        path.moveTo(start_pt)
+        for sample in samples:
+            path.lineTo(QPointF(*sample.point))
+        if color == "rainbow":
+            last_pt = samples[-1].point
+            first_pt = previous.point if previous is not None else samples[0].point
+            hi_pen = QPen(_rainbow_brush(first_pt, last_pt, 96), hi_width)
+            hi_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            hi_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        else:
+            hi_pen = pen_for(color, hi_width, alpha=96)
+        painter.setPen(hi_pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if len(samples) == 1 and previous is None:
+            painter.drawPoint(start_pt)
+        else:
+            painter.drawPath(path)
+        return
+
+    if pen is None:
+        pen = pen_for(color, width)
+
+    if pen_type == "marker" and color != "rainbow":
+        painter.setPen(pen)
+        for sample in samples:
+            point = QPointF(*sample.point)
+            if previous is None:
+                painter.drawPoint(point)
+            else:
+                painter.drawLine(QPointF(*previous.point), point)
+            previous = sample
+        return
+
+    for idx, sample in enumerate(samples):
+        point = QPointF(*sample.point)
+        seg_width = float(width)
+        if pen_type == "fountain" and previous is not None:
+            seg_len = hypot(sample.point[0] - previous.point[0], sample.point[1] - previous.point[1])
+            factor = max(0.65, min(1.25, 1.25 - seg_len * 0.015))
+            seg_width = max(1.0, width * factor)
+        seg_color = _rainbow_color(step_offset + idx) if color == "rainbow" else QColor(color)
+        seg_pen = QPen(seg_color, seg_width)
+        seg_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        seg_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(seg_pen)
+        if previous is None:
+            painter.drawPoint(point)
+        else:
+            painter.drawLine(QPointF(*previous.point), point)
+        previous = sample
+
+
+def draw_shape(
+    painter,
+    shape: str,
+    start: Point,
+    end: Point,
+    color: str,
+    width: int,
+    pen_type: str = "marker",
+    samples=None,
+):
+    alpha = 96 if pen_type == "highlighter" else 255
+    stroke_width = max(width * 2.2, width + 6.0) if pen_type == "highlighter" else float(width)
+    grad_start, grad_end = start, end
+    if samples and len(samples) >= 3:
+        xs = [s.point[0] for s in samples]
+        ys = [s.point[1] for s in samples]
+        grad_start, grad_end = (min(xs), min(ys)), (max(xs), max(ys))
+
+    if color == "rainbow":
+        pen = QPen(_rainbow_brush(grad_start, grad_end, alpha), stroke_width)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    else:
+        pen = pen_for(color, stroke_width, alpha=alpha)
+    if shape == "dashed":
+        pen.setStyle(Qt.PenStyle.DashLine)
+    painter.save()
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    if shape == "polygon" or (shape in ("triangle", "rect") and samples is not None and len(samples) >= 3):
+        if samples is not None and len(samples) >= 3:
+            path = QPainterPath()
+            path.moveTo(QPointF(*samples[0].point))
+            for sample in samples[1:]:
+                path.lineTo(QPointF(*sample.point))
+            path.closeSubpath()
+            painter.drawPath(path)
+            painter.restore()
+            return
+
+    if shape in ("line", "dashed"):
+        painter.drawLine(QPointF(*start), QPointF(*end))
+    elif shape == "arrow":
+        path = QPainterPath()
+        segs = shape_segments("arrow", start, end)
+        for p1, p2 in segs:
+            path.moveTo(QPointF(*p1))
+            path.lineTo(QPointF(*p2))
+        painter.drawPath(path)
+    elif shape == "rect":
+        painter.drawRect(QRectF(QPointF(*start), QPointF(*end)).normalized())
+    elif shape == "ellipse":
+        painter.drawEllipse(QRectF(QPointF(*start), QPointF(*end)).normalized())
+    elif shape == "triangle":
+        path = QPainterPath()
+        apex = QPointF((start[0] + end[0]) / 2, start[1])
+        right = QPointF(end[0], end[1])
+        left = QPointF(start[0], end[1])
+        path.moveTo(apex)
+        path.lineTo(right)
+        path.lineTo(left)
+        path.closeSubpath()
+        painter.drawPath(path)
+    painter.restore()
+
+
+class RasterCache:
+    def __init__(self, size=BOARD_SIZE):
+        self.size = size
+        self.static = self._layer()
+        self.active = self._layer()
+        self.revision = -1
+        self.guide: GuideKind = "none"
+        self.guide_light = False
+        self.static_count = 0
+        self.static_rebuilds = 0
+        self.active_uid = None
+        self.active_count = 0
+
+    def _layer(self):
+        layer = QImage(*self.size, QImage.Format.Format_ARGB32_Premultiplied)
+        layer.fill(Qt.GlobalColor.transparent)
+        return layer
+
+    def resize(self, size):
+        if size != self.size:
+            rebuilds = self.static_rebuilds
+            self.__init__(size)
+            self.static_rebuilds = rebuilds
+
+    def _painter(self, layer):
+        painter = QPainter(layer)
+        painter.scale(self.size[0] / BOARD_SIZE[0], self.size[1] / BOARD_SIZE[1])
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        return painter
+
+    def update(self, drawing, guide: GuideKind = "none", guide_light: bool = False):
+        if drawing.revision != self.revision or guide != self.guide or guide_light != self.guide_light:
+            self.static.fill(Qt.GlobalColor.transparent)
+            self.static_rebuilds += 1
+            if guide != "none":
+                painter = self._painter(self.static)
+                try:
+                    draw_guides(painter, guide, guide_light)
+                finally:
+                    painter.end()
+            self.static_count = 0
+            self.revision = drawing.revision
+            self.guide = guide
+            self.guide_light = guide_light
+        if self.static_count < len(drawing.strokes):
+            painter = self._painter(self.static)
+            try:
+                for stroke in drawing.strokes[self.static_count:]:
+                    if stroke.shape is not None:
+                        draw_shape(
+                            painter,
+                            stroke.shape,
+                            stroke.samples[0].point,
+                            stroke.samples[-1].point,
+                            stroke.color,
+                            stroke.width,
+                            stroke.pen_type,
+                            stroke.samples,
+                        )
+                    else:
+                        draw_samples(
+                            painter,
+                            stroke.samples,
+                            pen_for(stroke.color, stroke.width),
+                            color=stroke.color,
+                            width=stroke.width,
+                            pen_type=stroke.pen_type,
+                        )
+            finally:
+                painter.end()
+            self.static_count = len(drawing.strokes)
+
+        active = drawing.active
+        uid = active.uid if active else None
+        if uid != self.active_uid:
+            if self.active_count:
+                self.active.fill(Qt.GlobalColor.transparent)
+            self.active_uid, self.active_count = uid, 0
+        if active and active.pen_type != "highlighter" and self.active_count < len(active.stable):
+            start = self.active_count
+            previous = active.stable[start - 1] if start else None
+            painter = self._painter(self.active)
+            try:
+                draw_samples(
+                    painter,
+                    active.stable[start:],
+                    pen_for(active.color, active.width),
+                    previous,
+                    color=active.color,
+                    width=active.width,
+                    pen_type=active.pen_type,
+                    step_offset=start,
+                )
+            finally:
+                painter.end()
+            self.active_count = len(active.stable)
+
+    def draw(self, painter, drawing):
+        target = QRectF(0, 0, *BOARD_SIZE)
+        painter.drawImage(target, self.static)
+        active = drawing.active
+        if active is not None:
+            if active.pen_type == "highlighter":
+                combined = list(active.stable) + list(active.tail)
+                draw_samples(
+                    painter,
+                    combined,
+                    color=active.color,
+                    width=active.width,
+                    pen_type=active.pen_type,
+                )
+            else:
+                painter.drawImage(target, self.active)
+                if active.tail:
+                    previous = active.stable[-1] if active.stable else None
+                    draw_samples(
+                        painter,
+                        active.tail,
+                        pen_for(active.color, active.width),
+                        previous,
+                        color=active.color,
+                        width=active.width,
+                        pen_type=active.pen_type,
+                        step_offset=len(active.stable),
+                    )
+        active_shape = getattr(drawing, "active_shape", None)
+        if active_shape is not None:
+            draw_shape(
+                painter,
+                active_shape.shape,
+                active_shape.start,
+                active_shape.end,
+                active_shape.color,
+                active_shape.width,
+                active_shape.pen_type,
+            )

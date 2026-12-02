@@ -1,0 +1,310 @@
+from time import perf_counter_ns
+from typing import Literal
+
+import numpy as np
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtWidgets import QWidget
+
+from .config import BOARD_SIZE
+from .geometry import Fit
+from .raster import GuideKind, RasterCache
+from .toolbar import draw_toolbar
+
+BoardMode = Literal[
+    "camera",
+    "lightboard",
+    "chalkboard_green",
+    "chalkboard_dark",
+    "chroma_green",
+    "chroma_blue",
+]
+BOARD_MODES: tuple[BoardMode, ...] = (
+    "camera",
+    "lightboard",
+    "chalkboard_green",
+    "chalkboard_dark",
+    "chroma_green",
+    "chroma_blue",
+)
+BOARD_MODE_LABELS: dict[BoardMode, str] = {
+    "camera": "Canlı Kamera",
+    "lightboard": "Lightboard",
+    "chalkboard_green": "Yeşil Tahta",
+    "chalkboard_dark": "Koyu Tahta",
+    "chroma_green": "Yeşil Perde",
+    "chroma_blue": "Mavi Perde",
+}
+
+HAND_EDGES = (
+    (0, 1), (1, 2), (2, 3), (3, 4), (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12), (9, 13), (13, 14), (14, 15),
+    (15, 16), (13, 17), (17, 18), (18, 19), (19, 20), (17, 0),
+)
+
+_LIGHTBOARD_LUT = np.clip((np.arange(256, dtype=np.float32) - 128.0) * 1.18 + 72.0, 0, 255).astype(np.uint8)
+
+
+def _normalize_bgr(pixels: np.ndarray) -> np.ndarray | None:
+    if not hasattr(pixels, "ndim"):
+        return None
+    if pixels.ndim == 2:
+        pixels = np.repeat(pixels[:, :, None], 3, axis=2)
+    elif pixels.ndim == 3 and pixels.shape[2] == 4:
+        pixels = pixels[:, :, :3]
+    elif pixels.ndim != 3 or pixels.shape[2] != 3:
+        return None
+    if pixels.dtype != np.uint8 or not pixels.flags["C_CONTIGUOUS"]:
+        pixels = np.ascontiguousarray(pixels, dtype=np.uint8)
+    height, width = pixels.shape[:2]
+    if width <= 0 or height <= 0:
+        return None
+    return pixels
+
+
+def apply_lightboard(bgr: np.ndarray) -> np.ndarray:
+    try:
+        import cv2
+        return cv2.LUT(bgr, _LIGHTBOARD_LUT)
+    except ImportError:
+        return _LIGHTBOARD_LUT[bgr]
+
+
+def _chalkboard_backdrop(height: int, width: int, cache: dict | None = None) -> np.ndarray:
+    key = (height, width)
+    if cache is not None and key in cache:
+        return cache[key]
+    rng = np.random.default_rng(42)
+    grain = rng.integers(-5, 6, (height, width, 1), dtype=np.int16)
+    base = np.array([34, 43, 22], dtype=np.int16).reshape(1, 1, 3)  # #162B22 in BGR
+    backdrop = np.clip(base + grain, 0, 255).astype(np.uint8)
+    if cache is not None:
+        cache.clear()
+        cache[key] = backdrop
+    return backdrop
+
+
+def apply_chroma_key(
+    bgr: np.ndarray,
+    key: Literal["green", "blue"] = "green",
+    hand_landmarks=None,
+    backdrop_cache: dict | None = None,
+) -> np.ndarray:
+    import cv2
+
+    height, width = bgr.shape[:2]
+    backdrop = _chalkboard_backdrop(height, width, backdrop_cache)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    hue = hsv[:, :, 0]
+    sat = hsv[:, :, 1]
+    val = hsv[:, :, 2]
+
+    b = bgr[:, :, 0].astype(np.int16)
+    g = bgr[:, :, 1].astype(np.int16)
+    r = bgr[:, :, 2].astype(np.int16)
+
+    if key == "green":
+        hue_match = (hue >= 35) & (hue <= 90)
+        dom = g - np.maximum(r, b)
+    else:
+        hue_match = (hue >= 95) & (hue <= 135)
+        dom = b - np.maximum(r, g)
+
+    bg_mask = hue_match & (sat >= 45) & (val >= 35) & (dom >= 12)
+
+    # Protect the hand & fingertips region from spill / edge erosion
+    if hand_landmarks and len(hand_landmarks) == 21:
+        xs = [pt[0] * width for pt in hand_landmarks]
+        ys = [pt[1] * height for pt in hand_landmarks]
+        pad = max(18.0, 0.05 * max(width, height))
+        x0 = max(0, int(min(xs) - pad))
+        x1 = min(width, int(max(xs) + pad) + 1)
+        y0 = max(0, int(min(ys) - pad))
+        y1 = min(height, int(max(ys) + pad) + 1)
+        if x1 > x0 and y1 > y0:
+            strict_hand = (
+                hue_match[y0:y1, x0:x1]
+                & (sat[y0:y1, x0:x1] >= 100)
+                & (dom[y0:y1, x0:x1] >= 36)
+            )
+            bg_mask[y0:y1, x0:x1] &= strict_hand
+
+    mask_u8 = bg_mask.astype(np.uint8) * 255
+    feathered = cv2.GaussianBlur(mask_u8, (5, 5), 0).astype(np.float32) * (1.0 / 255.0)
+    alpha = feathered[:, :, None]
+    blended = bgr.astype(np.float32) * (1.0 - alpha) + backdrop.astype(np.float32) * alpha
+    return np.clip(blended, 0, 255).astype(np.uint8)
+
+
+class Board(QWidget):
+    def __init__(self, drawing, telemetry, toolbar=None, on_toolbar_click=None):
+        super().__init__()
+        self.drawing = drawing
+        self.telemetry = telemetry
+        self.toolbar = toolbar
+        self.on_toolbar_click = on_toolbar_click
+        self.cache = RasterCache()
+        self.frame = self.image = self.observation = self.cursor = None
+        self._raw_pixels = None
+        self._pixels = None
+        self._backdrop_cache: dict = {}
+        self.mirror = True
+        self.show_landmarks = False
+        self.board_mode: BoardMode = "camera"
+        self.board_opacity: float = 0.75
+        self.guide: GuideKind = "none"
+        self.setMinimumSize(300, 200)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+
+    def set_board_mode(self, mode: BoardMode):
+        if mode in BOARD_MODES and mode != self.board_mode:
+            self.board_mode = mode
+            self._rebuild_display_image()
+            self.update()
+
+    def set_guide(self, guide: GuideKind):
+        if guide != self.guide:
+            self.guide = guide
+            self.update()
+
+    def set_board_opacity(self, opacity: float):
+        self.board_opacity = max(0.65, min(0.85, opacity))
+        self.update()
+
+    def set_frame(self, frame):
+        if frame is None:
+            self.image = self.frame = self._raw_pixels = self._pixels = None
+            if self.toolbar is not None:
+                self.toolbar.set_bounds(Fit(0.0, 0.0, float(BOARD_SIZE[0]), float(BOARD_SIZE[1])))
+            return
+        pixels = _normalize_bgr(frame.pixels)
+        if pixels is None:
+            return
+        self._raw_pixels = pixels
+        self.frame = frame
+        self._rebuild_display_image()
+        height, width = pixels.shape[:2]
+        if self.toolbar is not None:
+            self.toolbar.set_bounds(Fit.inside((width, height), BOARD_SIZE))
+
+    def _rebuild_display_image(self):
+        if self._raw_pixels is None:
+            self.image = self._pixels = None
+            return
+        pixels = self._raw_pixels
+        if self.board_mode == "lightboard":
+            pixels = apply_lightboard(pixels)
+        elif self.board_mode == "chroma_green":
+            landmarks = self.observation.landmarks if self.observation and self.observation.detected else None
+            pixels = apply_chroma_key(pixels, "green", landmarks, self._backdrop_cache)
+        elif self.board_mode == "chroma_blue":
+            landmarks = self.observation.landmarks if self.observation and self.observation.detected else None
+            pixels = apply_chroma_key(pixels, "blue", landmarks, self._backdrop_cache)
+        if not pixels.flags["C_CONTIGUOUS"]:
+            pixels = np.ascontiguousarray(pixels, dtype=np.uint8)
+        height, width = pixels.shape[:2]
+        self._pixels = pixels
+        self.image = QImage(pixels.data, width, height, pixels.strides[0], QImage.Format.Format_BGR888)
+
+    def paintEvent(self, event):
+        light_bg = (
+            self.board_mode == "camera"
+            and self.image is None
+            and self.toolbar is not None
+            and self.toolbar.theme == "nordic"
+        )
+        self.cache.update(self.drawing, guide=self.guide, guide_light=light_bg)
+        painter = QPainter(self)
+        try:
+            painter.fillRect(self.rect(), QColor("#11151b"))
+            window = Fit.inside(BOARD_SIZE, (max(1, self.width()), max(1, self.height())))
+            painter.translate(window.x, window.y)
+            painter.scale(window.width / BOARD_SIZE[0], window.height / BOARD_SIZE[1])
+            painter.setClipRect(QRectF(0, 0, *BOARD_SIZE))
+
+            if self.board_mode == "chalkboard_green":
+                board_bg = QColor("#162B22")
+            elif self.board_mode == "chalkboard_dark":
+                board_bg = QColor("#181C22")
+            elif light_bg:
+                board_bg = QColor("#E2E8F0")
+            else:
+                board_bg = QColor("#20262f")
+            painter.fillRect(QRectF(0, 0, *BOARD_SIZE), board_bg)
+
+            if self.image is not None and self.image.width() > 0 and self.image.height() > 0:
+                self._paint_camera(painter)
+
+            if self.board_mode == "chalkboard_green" and self.image is not None:
+                painter.fillRect(QRectF(0, 0, *BOARD_SIZE), QColor(22, 43, 34, round(255 * self.board_opacity)))
+            elif self.board_mode == "chalkboard_dark" and self.image is not None:
+                painter.fillRect(QRectF(0, 0, *BOARD_SIZE), QColor(24, 28, 34, round(255 * self.board_opacity)))
+
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self.cache.draw(painter, self.drawing)
+            if self.toolbar is not None:
+                draw_toolbar(painter, self.toolbar, self.drawing)
+            self._paint_indicators(painter)
+        finally:
+            painter.end()
+        self.telemetry.rendered(perf_counter_ns())
+
+    def _paint_camera(self, painter):
+        fit = Fit.inside((self.image.width(), self.image.height()), BOARD_SIZE)
+        painter.save()
+        if self.mirror:
+            painter.translate(BOARD_SIZE[0], 0)
+            painter.scale(-1, 1)
+        painter.drawImage(QRectF(fit.x, fit.y, fit.width, fit.height), self.image)
+        painter.restore()
+
+    def _paint_indicators(self, painter):
+        observation = self.observation
+        if self.show_landmarks and observation and observation.detected:
+            fit = Fit.inside(observation.frame_size, BOARD_SIZE)
+            points = [QPointF(*fit.project(point, self.mirror)) for point in observation.landmarks]
+            painter.setPen(QPen(QColor("#47dfcb"), 2))
+            for a, b in HAND_EDGES:
+                painter.drawLine(points[a], points[b])
+            painter.setBrush(QColor("#47dfcb"))
+            for point in points:
+                painter.drawEllipse(point, 2, 2)
+        if self.cursor is not None:
+            center = QPointF(*self.cursor)
+            tool = getattr(self.drawing, "tool", "eraser" if self.drawing.eraser else "pen")
+            if tool == "pointer":
+                radius = 12
+                ring_color = "#38bdf8"
+            elif tool == "eraser":
+                radius = self.drawing.eraser_radius
+                ring_color = "#ffffff"
+            else:
+                radius = max(5, self.drawing.width / 2 + 2)
+                ring_color = "#38bdf8" if self.drawing.color == "rainbow" else self.drawing.color
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#172027"), 4))
+            painter.drawEllipse(center, radius, radius)
+            painter.setPen(QPen(QColor(ring_color), 2))
+            painter.drawEllipse(center, radius, radius)
+            if self.toolbar is not None and self.toolbar.dwell_progress > 0:
+                dwell_r = max(radius + 6, 16)
+                dwell_rect = QRectF(center.x() - dwell_r, center.y() - dwell_r, dwell_r * 2, dwell_r * 2)
+                dwell_pen = QPen(QColor(self.toolbar.current_theme.accent), 3.0)
+                dwell_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(dwell_pen)
+                painter.drawArc(dwell_rect, 90 * 16, -round(self.toolbar.dwell_progress * 360 * 16))
+
+    def mousePressEvent(self, event):
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.toolbar is not None
+            and self.on_toolbar_click is not None
+        ):
+            window = Fit.inside(BOARD_SIZE, (max(1, self.width()), max(1, self.height())))
+            if window.width > 0 and window.height > 0:
+                pos = event.position()
+                board_point = window.unproject((pos.x(), pos.y()))
+                if self.on_toolbar_click(board_point):
+                    event.accept()
+                    return
+        super().mousePressEvent(event)

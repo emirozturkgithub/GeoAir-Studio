@@ -219,7 +219,7 @@ class Board(QWidget):
         self.cache.update(self.drawing, guide=self.guide, guide_light=light_bg)
         painter = QPainter(self)
         try:
-            painter.fillRect(self.rect(), QColor("#11151b"))
+            painter.fillRect(self.rect(), QColor("#09090b"))
             window = Fit.inside(BOARD_SIZE, (max(1, self.width()), max(1, self.height())))
             painter.translate(window.x, window.y)
             painter.scale(window.width / BOARD_SIZE[0], window.height / BOARD_SIZE[1])
@@ -228,11 +228,11 @@ class Board(QWidget):
             if self.board_mode == "chalkboard_green":
                 board_bg = QColor("#162B22")
             elif self.board_mode == "chalkboard_dark":
-                board_bg = QColor("#181C22")
+                board_bg = QColor("#141416")
             elif light_bg:
                 board_bg = QColor("#E2E8F0")
             else:
-                board_bg = QColor("#20262f")
+                board_bg = QColor("#111113")
             painter.fillRect(QRectF(0, 0, *BOARD_SIZE), board_bg)
 
             if self.image is not None and self.image.width() > 0 and self.image.height() > 0:
@@ -241,7 +241,7 @@ class Board(QWidget):
             if self.board_mode == "chalkboard_green" and self.image is not None:
                 painter.fillRect(QRectF(0, 0, *BOARD_SIZE), QColor(22, 43, 34, round(255 * self.board_opacity)))
             elif self.board_mode == "chalkboard_dark" and self.image is not None:
-                painter.fillRect(QRectF(0, 0, *BOARD_SIZE), QColor(24, 28, 34, round(255 * self.board_opacity)))
+                painter.fillRect(QRectF(0, 0, *BOARD_SIZE), QColor(20, 20, 22, round(255 * self.board_opacity)))
 
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             self.cache.draw(painter, self.drawing)
@@ -287,8 +287,8 @@ class Board(QWidget):
             px = area.x + area.width - pill_w - 14.0
             py = area.y + 14.0
             painter.save()
-            painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
-            painter.setBrush(QColor(17, 21, 27, 216))
+            painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
+            painter.setBrush(QColor(14, 14, 16, 224))
             painter.drawRoundedRect(QRectF(px, py, pill_w, pill_h), 15, 15)
             dot_color = QColor("#22c55e") if self.camera_pill_active else QColor("#94a3b8")
             painter.setPen(Qt.PenStyle.NoPen)

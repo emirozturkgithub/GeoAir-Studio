@@ -32,7 +32,7 @@ LAYOUT_LABELS: dict[LayoutMode, str] = {
     "ders": "Ders",
     "odak": "Odak",
 }
-STUDIO_COLORS = ("#22d3ee", "#ffffff", "#fde047", "#f472b6")
+STUDIO_COLORS = ("#fafafa", "#e4f95b", "#fb923c", "#f472b6")
 DERS_COLORS = ("#1d4ed8", "#e53935", "#16a34a", "#0f172a")
 
 _RECOGNIZED_TR = {
@@ -52,10 +52,10 @@ def _build_qss(light: bool) -> str:
         accent, accent_bg, accent_fg = "#4338ca", "#e0e7ff", "#3730a3"
         hover = "#e2e8f0"
     else:
-        bg, panel, card = "#0f141b", "#161c24", "#1b232e"
-        border, text, muted = "#293444", "#f1f5f9", "#94a3b8"
-        accent, accent_bg, accent_fg = "#22d3ee", "rgba(34, 211, 238, 0.16)", "#22d3ee"
-        hover = "#232d3b"
+        bg, panel, card = "#09090b", "#0f0f11", "#18181b"
+        border, text, muted = "#27272a", "#fafafa", "#71717a"
+        accent, accent_bg, accent_fg = "#e4e4e7", "#27272a", "#ffffff"
+        hover = "#232327"
 
     return f"""
     QMainWindow, QWidget#RootSurface {{
@@ -101,6 +101,7 @@ def _build_qss(light: bool) -> str:
         border-radius: 7px;
         padding: 5px 10px;
         font-weight: 500;
+        outline: none;
     }}
     QPushButton:hover {{
         background-color: {hover};
@@ -120,6 +121,7 @@ def _build_qss(light: bool) -> str:
         padding: 4px 12px;
         border: 1px solid transparent;
         background: transparent;
+        outline: none;
     }}
     QPushButton#SegBtn:hover {{
         background-color: {hover};
@@ -134,6 +136,7 @@ def _build_qss(light: bool) -> str:
         padding: 0px;
         border: 1px solid transparent;
         background: transparent;
+        outline: none;
     }}
     QPushButton#RailBtn:hover {{
         background-color: {hover};
@@ -154,6 +157,7 @@ def _build_qss(light: bool) -> str:
         border-radius: 6px;
         padding: 4px 8px;
         min-height: 22px;
+        outline: none;
     }}
     QComboBox::drop-down {{
         border: none;
@@ -248,7 +252,7 @@ class MainWindow(QMainWindow):
         header.setSpacing(8)
 
         self.logo_label = QLabel()
-        self.logo_label.setPixmap(app_logo_icon("#22d3ee", 20).pixmap(20, 20))
+        self.logo_label.setPixmap(app_logo_icon("#fafafa", 20).pixmap(20, 20))
         title_label = QLabel("GeoAir Studio")
         title_label.setObjectName("TitleLabel")
         header.addWidget(self.logo_label)
@@ -664,11 +668,11 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Görünüm: {LAYOUT_LABELS[self.layout_mode]}")
 
     def _refresh_icons(self, light: bool):
-        icon_color = "#1e293b" if light else "#e2e8f0"
-        accent = "#4338ca" if light else "#22d3ee"
+        icon_color = "#1e293b" if light else "#a1a1aa"
+        accent = "#4338ca" if light else "#fafafa"
         self.logo_label.setPixmap(app_logo_icon(accent, 20).pixmap(20, 20))
         self.settings_toggle.setIcon(tool_icon("settings", icon_color, 15))
-        self.wave_label.setPixmap(tool_icon("wave", "#94a3b8", 20).pixmap(20, 20))
+        self.wave_label.setPixmap(tool_icon("wave", "#94a3b8" if light else "#71717a", 20).pixmap(20, 20))
         for bid, btn in self.rail_buttons.items():
             col = accent if btn.isChecked() else icon_color
             btn.setIcon(tool_icon(bid, col, 20))
@@ -1136,10 +1140,10 @@ class MainWindow(QMainWindow):
 
         for hex_c, sw in self.studio_color_buttons.items():
             sel = self.drawing.color.lower() == hex_c.lower()
-            ring = "#22d3ee" if sel else "#334155"
+            ring = "#ffffff" if sel else "#2e2e32"
             bw = "2px" if sel else "1px"
             sw.setStyleSheet(
-                f"QPushButton {{ background: {hex_c}; border: {bw} solid {ring}; border-radius: 8px; padding: 0; }}"
+                f"QPushButton {{ background: {hex_c}; border: {bw} solid {ring}; border-radius: 8px; padding: 0; outline: none; }}"
             )
         for hex_c, sw in self.ders_color_buttons.items():
             sel = self.drawing.color.lower() == hex_c.lower()

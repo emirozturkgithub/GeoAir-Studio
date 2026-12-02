@@ -49,7 +49,7 @@ def _iso_distance(
     i: int,
     j: int,
     aspect: float,
-    z_weight: float = 0.75,
+    z_weight: float = 0.38,
 ) -> float:
     a, b = landmarks[i], landmarks[j]
     dx = (a[0] - b[0]) * aspect
@@ -64,7 +64,7 @@ def pinch_ratio(
     landmarks: tuple[Point, ...],
     aspect: float,
     depths: tuple[float, ...] = (),
-    z_weight: float = 0.75,
+    z_weight: float = 0.38,
 ) -> float | None:
     if len(landmarks) != 21 or not isfinite(aspect) or aspect <= 0:
         return None
@@ -77,6 +77,14 @@ def pinch_ratio(
         else ()
     )
     palm = _iso_distance(landmarks, valid_depths, 0, 9, aspect, z_weight)
+    if all(isfinite(coord) for idx in (5, 17) for coord in landmarks[idx]):
+        width_depths = (
+            valid_depths
+            if valid_depths and isfinite(depths[5]) and isfinite(depths[17])
+            else ()
+        )
+        palm_w = _iso_distance(landmarks, width_depths, 5, 17, aspect, z_weight)
+        palm = max(palm, palm_w * 1.15)
     if palm < 0.012:
         return None
     return _iso_distance(landmarks, valid_depths, 4, 8, aspect, z_weight) / palm
@@ -86,7 +94,7 @@ def finger_posture(
     landmarks: tuple[Point, ...],
     aspect: float,
     depths: tuple[float, ...] = (),
-    z_weight: float = 0.75,
+    z_weight: float = 0.38,
 ) -> FingerPosture | None:
     if len(landmarks) != 21 or not isfinite(aspect) or aspect <= 0:
         return None
@@ -99,6 +107,14 @@ def finger_posture(
         else ()
     )
     palm = _iso_distance(landmarks, valid_depths, 0, 9, aspect, z_weight)
+    if all(isfinite(coord) for coord in landmarks[17]):
+        width_depths = (
+            valid_depths
+            if valid_depths and isfinite(depths[5]) and isfinite(depths[17])
+            else ()
+        )
+        palm_w = _iso_distance(landmarks, width_depths, 5, 17, aspect, z_weight)
+        palm = max(palm, palm_w * 1.15)
     if palm < 0.012:
         return None
 

@@ -16,7 +16,10 @@ GESTURE_MODE_LABELS: dict[GestureMode, str] = {
 }
 
 CLOSE_CONFIRM_NS = 24_000_000
+BRIEF_LOSS_NS = 80_000_000
+MAX_BRIEF_LOSS_FRAMES = 2
 JUMP_LIMIT = 0.12 * max(BOARD_SIZE)
+REAPPEAR_RESET_LIMIT = 0.10 * max(BOARD_SIZE)
 
 
 @dataclass(frozen=True)
@@ -33,8 +36,8 @@ class GestureEngine:
         self,
         sensitivity: float = 1.0,
         mirror: bool = True,
-        min_cutoff: float = 1.7,
-        beta: float = 0.045,
+        min_cutoff: float = 1.35,
+        beta: float = 0.005,
         mode: GestureMode = "pinch",
     ):
         self.filter = OneEuroFilter(min_cutoff, beta)
@@ -46,7 +49,7 @@ class GestureEngine:
 
     @property
     def thresholds(self):
-        return 0.28 * self.sensitivity, 0.43 * self.sensitivity
+        return 0.30 * self.sensitivity, 0.43 * self.sensitivity
 
     def reset(self, time_ns: int = 0) -> tuple[PenEvent, ...]:
         events = (PenEvent("end", time_ns),) if self.active else ()
@@ -59,7 +62,26 @@ class GestureEngine:
         self.prev_ratio_time_ns = None
         self.prev_cursor = None
         self.prev_raw_cursor = None
+        self._loss_since = None
+        self._loss_frames = 0
+        self._open_streak = 0
         self.filter.reset()
+        return events
+
+    def _handle_missing(self, time_ns: int, events: tuple[PenEvent, ...]) -> tuple[PenEvent, ...]:
+        self.cursor = None
+        self.close_since = self.close_point = None
+        self._open_streak = 0
+        if self._loss_since is None:
+            self._loss_since = time_ns
+        self._loss_frames += 1
+        exceeded = (
+            self._loss_frames > MAX_BRIEF_LOSS_FRAMES
+            or (time_ns - self._loss_since > BRIEF_LOSS_NS)
+            or (self.last_time is not None and time_ns - self.last_time > BRIEF_LOSS_NS)
+        )
+        if exceeded:
+            return events + self.reset(time_ns)
         return events
 
     def update(self, observation: HandObservation) -> tuple[PenEvent, ...]:
@@ -71,25 +93,45 @@ class GestureEngine:
             events = self.reset(time_ns)
         width, height = observation.frame_size
         if width <= 0 or height <= 0 or not observation.detected:
-            return events + self.reset(time_ns)
+            return self._handle_missing(time_ns, events)
 
         aspect = width / height
         if self.mode == "index":
             posture = finger_posture(observation.landmarks, aspect, observation.depths)
             if posture is None:
-                return events + self.reset(time_ns)
+                return self._handle_missing(time_ns, events)
             ratio = None
         else:
             ratio = pinch_ratio(observation.landmarks, aspect, observation.depths)
             if ratio is None:
-                return events + self.reset(time_ns)
+                return self._handle_missing(time_ns, events)
             posture = None
+
+        was_lost = self._loss_since is not None
+        self._loss_since = None
+        self._loss_frames = 0
 
         self.last_time = time_ns
         index = observation.landmarks[8]
         fit = Fit.inside(observation.frame_size, BOARD_SIZE)
         index = tuple(max(0.0, min(1.0, coordinate)) for coordinate in index)
         raw_cursor = fit.project(index, self.mirror)
+        if (
+            was_lost
+            and self.active
+            and self.prev_raw_cursor is not None
+            and distance(self.prev_raw_cursor, raw_cursor) > REAPPEAR_RESET_LIMIT
+        ):
+            events += self.reset(time_ns)
+            self.last_time = time_ns
+            self.cursor = self.filter.update(raw_cursor, time_ns)
+            self.prev_cursor = self.cursor
+            self.prev_raw_cursor = raw_cursor
+            if self.mode == "pinch":
+                self.prev_ratio = ratio
+                self.prev_ratio_time_ns = time_ns
+            return events
+
         filtered_cursor = self.filter.update(raw_cursor, time_ns)
         jump_dist = max(
             distance(self.prev_raw_cursor, raw_cursor) if self.prev_raw_cursor is not None else 0.0,
@@ -134,12 +176,14 @@ class GestureEngine:
             else 0.0
         )
         opening_rate = dr / dt_s if dt_s > 0 else 0.0
-        fast_opening = (
+        opening_step = (
             self.prev_ratio is not None
             and ratio >= start + 0.65 * (end - start)
-            and dr >= 0.06
-            and opening_rate >= 1.8
+            and dr >= 0.04
+            and opening_rate >= 1.4
         )
+        self._open_streak = self._open_streak + 1 if opening_step else 0
+        fast_opening = self._open_streak >= 2
         opening_tendency = (ratio > start) or (self.prev_ratio is not None and dr >= 0.03)
 
         if not self.armed:
@@ -148,6 +192,7 @@ class GestureEngine:
             if ratio >= end or fast_opening or (jump_dist > JUMP_LIMIT and opening_tendency):
                 self.active = False
                 self.open_since = None
+                self._open_streak = 0
                 events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
             else:
                 self.open_since = None
@@ -160,6 +205,7 @@ class GestureEngine:
                 self.close_point = self.cursor
             elif time_ns - self.close_since >= CLOSE_CONFIRM_NS:
                 self.active = True
+                self._open_streak = 0
                 events += (
                     PenEvent("begin", self.close_since, self.close_point, ratio),
                     PenEvent("point", time_ns, self.cursor, ratio),

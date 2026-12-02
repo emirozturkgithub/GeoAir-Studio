@@ -192,6 +192,22 @@ def draw_cursor(
     painter.restore()
 
 
+def _build_smooth_path(pts: list[Point]) -> QPainterPath:
+    """Build a quadratic Bezier path through midpoint knots for jitter-free curves."""
+    path = QPainterPath()
+    path.moveTo(QPointF(*pts[0]))
+    if len(pts) == 2:
+        path.lineTo(QPointF(*pts[1]))
+    elif len(pts) >= 3:
+        mid0 = ((pts[0][0] + pts[1][0]) * 0.5, (pts[0][1] + pts[1][1]) * 0.5)
+        path.lineTo(QPointF(*mid0))
+        for i in range(1, len(pts) - 1):
+            mid = ((pts[i][0] + pts[i + 1][0]) * 0.5, (pts[i][1] + pts[i + 1][1]) * 0.5)
+            path.quadTo(QPointF(*pts[i]), QPointF(*mid))
+        path.lineTo(QPointF(*pts[-1]))
+    return path
+
+
 def draw_samples(
     painter,
     samples,
@@ -206,11 +222,8 @@ def draw_samples(
         return
     if pen_type == "highlighter":
         hi_width = max(width * 2.2, width + 6.0)
-        path = QPainterPath()
-        start_pt = QPointF(*(previous.point if previous is not None else samples[0].point))
-        path.moveTo(start_pt)
-        for sample in samples:
-            path.lineTo(QPointF(*sample.point))
+        pts = [previous.point] if previous is not None else []
+        pts.extend(sample.point for sample in samples)
         if color == "rainbow":
             last_pt = samples[-1].point
             first_pt = previous.point if previous is not None else samples[0].point
@@ -221,24 +234,24 @@ def draw_samples(
             hi_pen = pen_for(color, hi_width, alpha=96)
         painter.setPen(hi_pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        if len(samples) == 1 and previous is None:
-            painter.drawPoint(start_pt)
+        if len(pts) == 1:
+            painter.drawPoint(QPointF(*pts[0]))
         else:
-            painter.drawPath(path)
+            painter.drawPath(_build_smooth_path(pts))
         return
 
     if pen is None:
         pen = pen_for(color, width)
 
     if pen_type == "marker" and color != "rainbow":
+        pts = [previous.point] if previous is not None else []
+        pts.extend(sample.point for sample in samples)
         painter.setPen(pen)
-        for sample in samples:
-            point = QPointF(*sample.point)
-            if previous is None:
-                painter.drawPoint(point)
-            else:
-                painter.drawLine(QPointF(*previous.point), point)
-            previous = sample
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if len(pts) == 1:
+            painter.drawPoint(QPointF(*pts[0]))
+        else:
+            painter.drawPath(_build_smooth_path(pts))
         return
 
     for idx, sample in enumerate(samples):

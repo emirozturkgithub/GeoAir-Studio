@@ -91,16 +91,16 @@ class GestureTests(unittest.TestCase):
         for ms, ratio in ((0, 0.8), (10, 0.18), (44, 0.18)):
             update(hand(ms, ratio))
         self.assertTrue(strokes.active)
-        self.assertEqual(update(HandObservation(80_000_000, BOARD_SIZE))[0].kind, "end")
+        self.assertEqual(update(HandObservation(140_000_000, BOARD_SIZE))[0].kind, "end")
         self.assertIsNone(engine.filter.time_ns)
         self.assertEqual(len(strokes.strokes), 1)
-        self.assertFalse(update(hand(101, 0.18)))
-        self.assertFalse(update(hand(135, 0.18)))
-        update(hand(160, 0.7))
-        update(hand(195, 0.18, x=0.2))
-        self.assertEqual(update(hand(222, 0.18, x=0.2))[0].kind, "begin")
+        self.assertFalse(update(hand(161, 0.18)))
+        self.assertFalse(update(hand(195, 0.18)))
+        update(hand(220, 0.7))
+        update(hand(255, 0.18, x=0.2))
+        self.assertEqual(update(hand(282, 0.18, x=0.2))[0].kind, "begin")
         self.assertNotEqual(strokes.active.uid, strokes.strokes[0].uid)
-        self.assertEqual(update(hand(550, 0.18))[0].kind, "end")
+        self.assertEqual(update(hand(600, 0.18))[0].kind, "end")
         self.assertIsNone(strokes.active)
 
     def test_model_timestamps_monotonic_and_reset_by_session(self):

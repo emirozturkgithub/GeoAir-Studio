@@ -183,16 +183,51 @@ class ActiveStroke:
 
     def finalized(self, opening: bool, start_ratio: float, end_time_ns: int | None = None) -> list[Sample]:
         tail = list(self.tail)
-        # Pass 1: Trim tail samples falling within the release-fling window (40-60 ms).
+        # Pass 1: Trim only release artifacts (flings, reversals, sharp opening kinks) within 50 ms
+        # while preserving smooth curved endings such as '3' and '5'.
         if opening and tail:
             ref_ns = end_time_ns if end_time_ns is not None else tail[-1].time_ns
+            trimmed = 0
             while (
-                tail
+                trimmed < 2
+                and tail
                 and len(self.stable) + len(tail) > 2
                 and ref_ns - tail[-1].time_ns <= RELEASE_TRIM_NS
                 and (tail[-1].ratio is None or tail[-1].ratio > start_ratio)
             ):
-                tail.pop()
+                preceding = self.stable + tail[:-1]
+                if len(preceding) < 2:
+                    break
+                a, b, c = preceding[-2], preceding[-1], tail[-1]
+                prev_vx = b.point[0] - a.point[0]
+                prev_vy = b.point[1] - a.point[1]
+                cur_vx = c.point[0] - b.point[0]
+                cur_vy = c.point[1] - b.point[1]
+                prev_len = hypot(prev_vx, prev_vy)
+                cur_len = hypot(cur_vx, cur_vy)
+                prev_dt = max((b.time_ns - a.time_ns) * 1e-9, 1e-3)
+                cur_dt = max((c.time_ns - b.time_ns) * 1e-9, 1e-3)
+                prev_speed = prev_len / prev_dt
+                cur_speed = cur_len / cur_dt
+                cos_angle = (
+                    (prev_vx * cur_vx + prev_vy * cur_vy) / (prev_len * cur_len)
+                    if prev_len > 1e-6 and cur_len > 1e-6
+                    else 1.0
+                )
+                is_fling = cur_len > 45.0 and (
+                    cur_speed > 1.75 * prev_speed or (prev_len > 4.0 and cur_len > 2.0 * prev_len)
+                )
+                is_reverse = cos_angle < 0.0
+                is_opening_kink = (
+                    c.ratio is not None
+                    and c.ratio > start_ratio + 0.08
+                    and (cos_angle < 0.25 or (cur_len > 20.0 and cur_speed > 1.6 * prev_speed))
+                )
+                if is_fling or is_reverse or is_opening_kink:
+                    tail.pop()
+                    trimmed += 1
+                else:
+                    break
 
         best_trim = 0
         # Pass 2: Discard any remaining short reversing tip (1..N points, <= 9 px).

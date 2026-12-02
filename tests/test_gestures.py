@@ -91,15 +91,135 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         self.assertTrue(end_ev[0].opening)
         self.assertFalse(engine.active)
 
-        # 2. Instant cut on rapid opening velocity even slightly below end (e.g. 0.39)
+        # 2. Single-frame sub-threshold spike does NOT falsely cut an active stroke
         engine2 = GestureEngine()
         for ms, ratio in ((0, 0.7), (10, 0.18), (38, 0.18)):
             engine2.update(_pinch_obs(ms, ratio))
         self.assertTrue(engine2.active)
-        fast_ev = engine2.update(_pinch_obs(54, 0.39))
-        self.assertEqual([e.kind for e in fast_ev], ["end"])
-        self.assertTrue(fast_ev[0].opening)
+        spike_ev = engine2.update(_pinch_obs(54, 0.39))
+        self.assertEqual([e.kind for e in spike_ev], ["point"])
+        self.assertTrue(engine2.active)
+        recover_ev = engine2.update(_pinch_obs(70, 0.20))
+        self.assertEqual([e.kind for e in recover_ev], ["point"])
+        self.assertTrue(engine2.active)
+
+        # 3. Two consecutive fast-opening frames cut cleanly below hard end threshold
+        ev_open1 = engine2.update(_pinch_obs(86, 0.386))
+        self.assertEqual([e.kind for e in ev_open1], ["point"])
+        self.assertTrue(engine2.active)
+        ev_open2 = engine2.update(_pinch_obs(102, 0.427))
+        self.assertEqual([e.kind for e in ev_open2], ["end"])
+        self.assertTrue(ev_open2[0].opening)
         self.assertFalse(engine2.active)
+
+    def test_brief_single_frame_dropout_bridges_without_breaking_stroke(self):
+        engine = GestureEngine(mirror=False)
+        for ms, x, ratio in ((0, 0.3, 0.7), (10, 0.30, 0.18), (38, 0.31, 0.18)):
+            engine.update(_pinch_obs(ms, ratio, x=x))
+        self.assertTrue(engine.active)
+
+        # 1 missed frame (within 80ms & <=2 frames) preserves active stroke & clears cursor
+        miss1 = engine.update(HandObservation(54_000_000, BOARD_SIZE))
+        self.assertEqual(miss1, ())
+        self.assertIsNone(engine.cursor)
+        self.assertTrue(engine.active)
+        self.assertTrue(engine.armed)
+
+        # Nearby reappearance resumes smoothly
+        resume = engine.update(_pinch_obs(70, 0.18, x=0.32))
+        self.assertEqual([e.kind for e in resume], ["point"])
+        self.assertTrue(engine.active)
+
+        # Prolonged loss (> 80 ms) ends stroke & resets filter/arm state
+        end_ev = engine.update(HandObservation(170_000_000, BOARD_SIZE))
+        self.assertEqual([e.kind for e in end_ev], ["end"])
+        self.assertFalse(engine.active)
+        self.assertFalse(engine.armed)
+
+    def test_far_reappear_after_brief_dropout_resets_without_connecting_line(self):
+        engine = GestureEngine(mirror=False)
+        for ms, x, ratio in ((0, 0.2, 0.7), (10, 0.20, 0.18), (38, 0.21, 0.18)):
+            engine.update(_pinch_obs(ms, ratio, x=x))
+        self.assertTrue(engine.active)
+
+        # Single dropped frame, then hand reappears >10% board width away (+0.25*1280 = 320px)
+        self.assertEqual(engine.update(HandObservation(54_000_000, BOARD_SIZE)), ())
+        far_ev = engine.update(_pinch_obs(70, 0.18, x=0.46))
+        self.assertEqual([e.kind for e in far_ev], ["end"])
+        self.assertFalse(engine.active)
+        self.assertFalse(engine.armed)
+
+    def test_balanced_tail_trim_preserves_3_and_5_end_curve_while_trimming_flings(self):
+        # Smooth curved final arc (e.g. bottom curl of '3' or '5') even with moderate ratio (> start_ratio)
+        curve_3 = StrokeEngine()
+        pts_3 = [
+            (100.0, 100.0),
+            (122.0, 108.0),
+            (136.0, 126.0),
+            (134.0, 148.0),
+            (118.0, 162.0),
+            (98.0, 166.0),
+        ]
+        curve_3.handle(PenEvent("begin", 0, pts_3[0], 0.18), 0.30)
+        for idx, pt in enumerate(pts_3[1:-1], 1):
+            curve_3.handle(PenEvent("point", idx * 25_000_000, pt, 0.20), 0.30)
+        curve_3.handle(PenEvent("point", 125_000_000, pts_3[-1], 0.34), 0.30)
+        curve_3.handle(PenEvent("end", 150_000_000, ratio=0.45, opening=True), 0.30)
+        self.assertEqual([s.point for s in curve_3.strokes[0].samples], pts_3)
+
+        # Single-finger smooth '5' bottom curve also preserved
+        curve_5 = StrokeEngine()
+        pts_5 = [
+            (200.0, 120.0),
+            (225.0, 132.0),
+            (236.0, 152.0),
+            (228.0, 172.0),
+            (206.0, 182.0),
+            (186.0, 178.0),
+        ]
+        curve_5.handle(PenEvent("begin", 0, pts_5[0], None), 0.30)
+        for idx, pt in enumerate(pts_5[1:], 1):
+            curve_5.handle(PenEvent("point", idx * 22_000_000, pt, None), 0.30)
+        curve_5.handle(PenEvent("end", 132_000_000, ratio=None, opening=True), 0.30)
+        self.assertEqual([s.point for s in curve_5.strokes[0].samples], pts_5)
+
+        # Reversing small hook still trimmed cleanly
+        hook = StrokeEngine()
+        hook.handle(PenEvent("begin", 0, (100.0, 100.0), 0.18), 0.30)
+        hook.handle(PenEvent("point", 25_000_000, (120.0, 100.0), 0.18), 0.30)
+        hook.handle(PenEvent("point", 50_000_000, (140.0, 100.0), 0.18), 0.30)
+        hook.handle(PenEvent("point", 70_000_000, (134.0, 100.0), 0.35), 0.30)
+        hook.handle(PenEvent("end", 90_000_000, ratio=0.45, opening=True), 0.30)
+        self.assertEqual([s.point for s in hook.strokes[0].samples], [(100.0, 100.0), (120.0, 100.0), (140.0, 100.0)])
+
+    def test_tilt_invariant_palm_scale_and_single_finger_brief_dropout(self):
+        # Tilted hand where 0->9 foreshortens to 0.06 while palm width 5->17 stays 0.18
+        w, h = BOARD_SIZE
+        pts = [(0.5, 0.5)] * 21
+        pts[0] = (0.5, 0.56)
+        pts[9] = (0.5, 0.50)   # d(0,9) = 0.06
+        pts[5] = (0.41, 0.50)
+        pts[17] = (0.59, 0.50)  # d(5,17) * aspect = 0.32 -> palm >= 0.32 * 1.15 = 0.368
+        pts[8] = (0.5, 0.45)
+        pts[4] = (0.54, 0.45)   # tip dist ~ 0.04 * 16/9 = 0.071 -> ratio ~ 0.19 (<0.30)
+        ratio = pinch_ratio(tuple(pts), w / h)
+        self.assertIsNotNone(ratio)
+        self.assertLess(ratio, 0.25)
+
+        # Single-finger brief dropout bridges 1 frame & far reappear resets
+        engine = GestureEngine(mode="index", mirror=False)
+        engine.update(_pose_obs(0, index_ext=True, middle_ext=True))
+        engine.update(_pose_obs(10, index_ext=True, x=0.30))
+        engine.update(_pose_obs(38, index_ext=True, x=0.31))
+        self.assertTrue(engine.active)
+        self.assertEqual(engine.update(HandObservation(54_000_000, BOARD_SIZE)), ())
+        self.assertTrue(engine.active)
+        pts_ev = engine.update(_pose_obs(70, index_ext=True, x=0.32))
+        self.assertEqual([e.kind for e in pts_ev], ["point"])
+        self.assertEqual(engine.update(HandObservation(86_000_000, BOARD_SIZE)), ())
+        far_ev = engine.update(_pose_obs(102, index_ext=True, x=0.60))
+        self.assertEqual([e.kind for e in far_ev], ["end"])
+        self.assertFalse(engine.active)
 
     def test_release_trims_fling_tail_in_40_to_60_ms_window(self):
         # Simulate sideways fling during release in last 50 ms
@@ -291,5 +411,84 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
             self.assertEqual(window.gesture.mode, "index")
             window.gesture_mode_select.setCurrentIndex(0)
             self.assertEqual(window.gesture.mode, "pinch")
+        finally:
+            window.close()
+
+    def test_toolbar_dwell_does_not_complete_without_tracking_data(self):
+        from geoair.camera import Camera
+        from geoair.geometry import Fit
+        from geoair.toolbar import DWELL_NS
+        from geoair.ui import MainWindow
+
+        class FakeMailbox:
+            def __init__(self):
+                self.items = []
+
+            def publish(self, obs):
+                self.items.append(obs)
+
+            def drain(self):
+                out = tuple(self.items)
+                self.items.clear()
+                return out, 0
+
+        class FakeFrames:
+            def peek(self):
+                return None
+
+        class FakePipeline:
+            def __init__(self, camera, *_):
+                self.camera = camera
+                self.alive = True
+                self.frames = FakeFrames()
+                self.output = FakeMailbox()
+
+            def start(self):
+                self.alive = True
+
+            def status(self):
+                return None, None
+
+            def shutdown(self):
+                self.alive = False
+
+            def join(self, _):
+                return True
+
+        window = MainWindow(pipeline_factory=FakePipeline, auto_scan=False)
+        try:
+            window.set_layout_mode("odak")
+            window.camera_select.addItem("Test", Camera(0, "DSHOW"))
+            window._start_camera()
+            btn = next(b for b in window.toolbar.dock_buttons if b.id == "dock:eraser")
+            fit = Fit.inside(BOARD_SIZE, BOARD_SIZE)
+            norm = fit.unproject(btn.rect.center, mirror=True)
+
+            from time import perf_counter_ns
+
+            # Frame 1: hand detected hovering over eraser button (timestamp >= window.accept_from)
+            t0_ns = perf_counter_ns() + 100_000_000
+            obs1 = _pinch_obs(t0_ns // 1_000_000, 0.7, x=norm[0], y=norm[1])
+            window.session.output.publish(obs1)
+            window._tick()
+            self.assertEqual(window.toolbar.hovered_id, "dock:eraser")
+            self.assertNotEqual(window.drawing.tool, "eraser")
+
+            # Subsequent ticks with NO observations and wall clock past DWELL_NS + BRIEF_LOSS_NS
+            with patch("geoair.ui.perf_counter_ns", return_value=window.last_observation_wall_ns + DWELL_NS + 200_000_000):
+                window._tick()
+            self.assertEqual(window.toolbar.dwell_progress, 0.0)
+            self.assertNotEqual(window.drawing.tool, "eraser")
+
+            # Also verify detected=False clears hover cleanly
+            obs2 = _pinch_obs(t0_ns // 1_000_000 + 100, 0.7, x=norm[0], y=norm[1])
+            window.session.output.publish(obs2)
+            window._tick()
+            self.assertEqual(window.toolbar.hovered_id, "dock:eraser")
+            window.session.output.publish(HandObservation((t0_ns // 1_000_000 + 200) * 1_000_000, BOARD_SIZE))
+            window._tick()
+            self.assertIsNone(window.toolbar.hovered_id)
+            self.assertEqual(window.toolbar.dwell_progress, 0.0)
+            self.assertNotEqual(window.drawing.tool, "eraser")
         finally:
             window.close()

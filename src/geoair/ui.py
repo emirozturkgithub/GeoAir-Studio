@@ -16,7 +16,7 @@ from .camera import CameraEngine, CameraFormat, list_cameras
 from .config import BOARD_SIZE, MODEL_PATH, TRACKING_GAP_NS
 from .drawing import StrokeEngine
 from .geometry import Fit
-from .gestures import GESTURE_MODES, GESTURE_MODE_LABELS, GestureEngine
+from .gestures import BRIEF_LOSS_NS, GESTURE_MODES, GESTURE_MODE_LABELS, GestureEngine
 from .icons import app_logo_icon, tool_icon
 from .pipeline import CameraPipeline
 from .profiles import CAMERA_SIZES, PROFILES
@@ -551,8 +551,8 @@ class MainWindow(QMainWindow):
         dev = QGridLayout(self.developer)
         dev.setSpacing(6)
         self.sensitivity = self._decimal(0.60, 1.50, 1.00, 0.05)
-        self.cutoff = self._decimal(0.30, 8.00, 1.70, 0.10)
-        self.beta = self._decimal(0.00, 0.25, 0.045, 0.005, 3)
+        self.cutoff = self._decimal(0.30, 8.00, 1.35, 0.10)
+        self.beta = self._decimal(0.00, 0.25, 0.005, 0.001, 3)
         self.landmarks = QCheckBox("21 referans noktasını göster")
         self.landmarks.toggled.connect(self._landmarks_toggled)
         self.readout = QLabel()
@@ -1079,13 +1079,16 @@ class MainWindow(QMainWindow):
                         self._toolbar_captured = False
                     else:
                         self.drawing.handle(event, self.gesture.thresholds[0])
-            dwell_hit = self.toolbar.hover(
-                self.gesture.cursor,
-                now,
-                self.drawing.has_active or self._toolbar_captured,
-            )
-            if dwell_hit is not None:
-                self._activate_toolbar_button(dwell_hit)
+            if observation.detected and self.gesture.cursor is not None:
+                dwell_hit = self.toolbar.hover(
+                    self.gesture.cursor,
+                    now,
+                    self.drawing.has_active or self._toolbar_captured,
+                )
+                if dwell_hit is not None:
+                    self._activate_toolbar_button(dwell_hit)
+            else:
+                self.toolbar.clear_hover()
             self.board.cursor = self.gesture.cursor
             self.board.observation = observation
             self.board.drawing_active = bool(
@@ -1097,16 +1100,12 @@ class MainWindow(QMainWindow):
                 )
             )
             render = True
-        if not observations and self.gesture.cursor is not None:
-            dwell_hit = self.toolbar.hover(
-                self.gesture.cursor,
-                now,
-                self.drawing.has_active or self._toolbar_captured,
-            )
-            if dwell_hit is not None:
-                self._activate_toolbar_button(dwell_hit)
-            if self.toolbar.dwell_progress > 0:
-                render = True
+        if not observations and self.toolbar.hovered_id is not None and (
+            self.last_observation_wall_ns is None
+            or now - self.last_observation_wall_ns > BRIEF_LOSS_NS
+        ):
+            self.toolbar.clear_hover()
+            render = True
         if (
             self.gesture.last_time is not None
             and self.last_observation_wall_ns is not None

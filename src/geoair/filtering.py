@@ -1,16 +1,17 @@
-from math import pi
+from math import hypot, pi
 
 from .config import Point
 
 
 class OneEuroFilter:
-    def __init__(self, min_cutoff: float = 1.7, beta: float = 0.045,
-                 derivative_cutoff: float = 1.0):
-        if min_cutoff <= 0 or derivative_cutoff <= 0 or beta < 0:
+    def __init__(self, min_cutoff: float = 1.35, beta: float = 0.005,
+                 derivative_cutoff: float = 1.0, deadband: float = 1.2):
+        if min_cutoff <= 0 or derivative_cutoff <= 0 or beta < 0 or deadband < 0:
             raise ValueError("Filtre parametreleri geçersiz.")
         self.min_cutoff = min_cutoff
         self.beta = beta
         self.derivative_cutoff = derivative_cutoff
+        self.deadband = deadband
         self.reset()
 
     def reset(self):
@@ -38,6 +39,12 @@ class OneEuroFilter:
         vy = self.velocity[1] + alpha * (dy - self.velocity[1])
         ax = self._alpha(self.min_cutoff + self.beta * abs(vx), dt)
         ay = self._alpha(self.min_cutoff + self.beta * abs(vy), dt)
+        if self.deadband > 0:
+            dist = hypot(point[0] - self.value[0], point[1] - self.value[1])
+            if 0.0 < dist < self.deadband:
+                atten = dist / self.deadband
+                ax *= atten
+                ay *= atten
         self.value = (self.value[0] + ax * (point[0] - self.value[0]),
                       self.value[1] + ay * (point[1] - self.value[1]))
         self.velocity = vx, vy

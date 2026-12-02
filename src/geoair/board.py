@@ -3,7 +3,7 @@ from typing import Literal
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from .config import BOARD_SIZE
@@ -151,6 +151,8 @@ class Board(QWidget):
         self.mirror = True
         self.show_landmarks = False
         self.drawing_active = False
+        self.camera_status_pill: str | None = None
+        self.camera_pill_active: bool = False
         self.board_mode: BoardMode = "camera"
         self.board_opacity: float = 0.75
         self.guide: GuideKind = "none"
@@ -279,6 +281,29 @@ class Board(QWidget):
                 self.toolbar.current_theme if self.toolbar is not None else None,
                 self.toolbar.dwell_progress if self.toolbar is not None else 0.0,
             )
+        if self.camera_status_pill:
+            area = self.toolbar.area if self.toolbar is not None else Fit(0, 0, *BOARD_SIZE)
+            pill_w, pill_h = 132.0, 30.0
+            px = area.x + area.width - pill_w - 14.0
+            py = area.y + 14.0
+            painter.save()
+            painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
+            painter.setBrush(QColor(17, 21, 27, 216))
+            painter.drawRoundedRect(QRectF(px, py, pill_w, pill_h), 15, 15)
+            dot_color = QColor("#22c55e") if self.camera_pill_active else QColor("#94a3b8")
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(dot_color)
+            painter.drawEllipse(QPointF(px + 15, py + pill_h / 2), 4.0, 4.0)
+            font = QFont("Segoe UI", 9)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(QColor("#F8FAFC"))
+            painter.drawText(
+                QRectF(px + 24, py, pill_w - 30, pill_h),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                self.camera_status_pill,
+            )
+            painter.restore()
 
     def mousePressEvent(self, event):
         if (

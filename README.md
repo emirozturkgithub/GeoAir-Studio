@@ -1,6 +1,6 @@
-# GeoAir Studio V0.3
+# GeoAir Studio V0.4
 
-GeoAir Studio, başparmağınla işaret parmağını birleştirerek kamera görüntüsü, Lightboard veya sınıf tahtası üzerinde yazı yazabileceğin, ekran üzerindeki minimalist stüdyo araç çubuğunu parmağınla seçebileceğin bir Windows masaüstü tahtasıdır. Tek el takibi bilgisayarın işlemcisinde çalışır ve kamera kareleri bellekte işlenir.
+GeoAir Studio, başparmağınla işaret parmağını birleştirerek veya yalnızca işaret parmağını kaldırarak kamera görüntüsü, Lightboard veya sınıf tahtası üzerinde yazı yazabileceğin modern bir Windows masaüstü tahtasıdır. Tek el takibi bilgisayarın işlemcisinde çalışır ve kamera kareleri bellekte işlenir.
 
 ## Windows kurulumu
 
@@ -12,6 +12,15 @@ GeoAir Studio, başparmağınla işaret parmağını birleştirerek kamera gör�
 5. **Geliştirici** panelinden pinch hassasiyetini ve filtreyi ayarlayabilirsin.
 
 Kurulumdan sonra internet bağlantısını keserek de kullanabilirsin. Python 3.12 farklı bir konumdaysa PowerShell’de `$env:GEOAIR_PYTHON = 'C:\yol\python.exe'` ayarlayıp `.\setup.bat` çalıştır. Eksik model için [yerel model yönergesine](assets/models/README.md) bak.
+
+## V0.4 Arayüz Görünümleri (`V`)
+
+Üst başlıktan veya `V` kısayoluyla 3 modern görünüm arasında anında geçiş yapabilirsin:
+
+- **Studio (Varsayılan):** Koyu stüdyo arayüzü; solda ince dikey ikon rayı, sağda renk kareleri, kalınlık kaydırıcısı ve akıllı şekil denetçisi.
+- **Ders:** Açık ve ferah üst araç şeridi (*Kalem*, *Silgi*, *Şekiller*, *Geri al*, *Tam ekran*) + altta durum çubuğu.
+- **Odak:** Tam kanvas deneyimi; altta yüzen kapsül araç çubuğu (4 araç + 4 hızlı renk karesi) ve sağ üstte `Kamera açık` rozeti.
+- Kamera, profil, jest (`Çimdik` / `Tek Parmak`), ortam, kılavuz ve telemetri kontrolleri sağdaki **Ayarlar** çekmecesinde düzenli şekilde yer alır.
 
 ## V0.3 Yenilikleri
 
@@ -32,6 +41,7 @@ Kurulumdan sonra internet bağlantısını keserek de kullanabilirsin. Python 3.
 
 | Kısayol | İşlem |
 | --- | --- |
+| `V` | Arayüz görünümünü değiştir (Studio / Ders / Odak) |
 | `T` | Araç çubuğu temasını değiştir (Obsidian / Emerald / Nordic) |
 | `B` | Tahta ortam modunu değiştir (Kamera / Lightboard / Tahta / Perde) |
 | `K` | Tahta kılavuzunu değiştir (Yok / Kareli / Çizgili / Eksen) |

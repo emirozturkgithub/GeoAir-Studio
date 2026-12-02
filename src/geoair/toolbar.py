@@ -7,6 +7,9 @@ from .geometry import Fit
 DWELL_NS = 600_000_000
 
 ThemeId = Literal["obsidian", "emerald", "nordic"]
+DockPosition = Literal["left", "bottom"]
+
+ODAK_COLORS = ("#c6f135", "#ffffff", "#fde047", "#f472b6")
 
 PEN_TYPES = (
     ("marker", "İnce Uç"),
@@ -135,9 +138,10 @@ class ToolbarButton:
 class AirToolbar:
     """Minimalist floating studio toolbar positioned inside the active camera area."""
 
-    def __init__(self, area: Fit | None = None, theme: ThemeId = "obsidian"):
+    def __init__(self, area: Fit | None = None, theme: ThemeId = "obsidian", dock_position: DockPosition = "left"):
         self.area = area or Fit(0.0, 0.0, float(BOARD_SIZE[0]), float(BOARD_SIZE[1]))
         self.theme: ThemeId = theme if theme in THEMES else "obsidian"
+        self.dock_position: DockPosition = dock_position if dock_position in ("left", "bottom") else "left"
         self.open_panel: str | None = None
         self.collapsed = False
         self.hovered_id: str | None = None
@@ -157,6 +161,13 @@ class AirToolbar:
     def set_theme(self, theme: ThemeId):
         if theme in THEMES:
             self.theme = theme
+
+    def set_dock_position(self, position: DockPosition):
+        if position in ("left", "bottom") and position != self.dock_position:
+            self.dock_position = position
+            self.open_panel = None
+            self.clear_hover()
+            self._rebuild()
 
     def cycle_theme(self) -> ThemeId:
         idx = THEME_ORDER.index(self.theme)
@@ -184,6 +195,11 @@ class AirToolbar:
         self.popover_buttons = []
         self.popover_rect = None
         area = self.area
+
+        if self.dock_position == "bottom":
+            self._rebuild_bottom()
+            return
+
         dock_x = area.x + 14.0
 
         if self.collapsed:
@@ -240,10 +256,64 @@ class AirToolbar:
         elif self.open_panel == "shape":
             self._build_shape_popover(anchor_centers["shape"])
 
-    def _popover_origin(self, pop_w: float, pop_h: float, anchor_y: float) -> tuple[float, float]:
+    def _rebuild_bottom(self):
         area = self.area
+        if self.collapsed:
+            w, h = 76.0, 34.0
+            dock_x = area.x + (area.width - w) / 2
+            dock_y = area.y + area.height - h - 14.0
+            self.dock_rect = Rect(dock_x, dock_y, w, h)
+            self.dock_buttons.append(
+                ToolbarButton("dock:collapse", self.dock_rect, "dock", "collapse", "Araç çubuğunu aç")
+            )
+            return
+
+        dock_w, dock_h = 400.0, 56.0
+        dock_x = area.x + (area.width - dock_w) / 2
+        dock_y = area.y + area.height - dock_h - 16.0
+        self.dock_rect = Rect(dock_x, dock_y, dock_w, dock_h)
+
+        cur_x = dock_x + 12.0
+        btn_w, btn_h, gap = 46.0, 42.0, 6.0
+        by = dock_y + (dock_h - btn_h) / 2
+        anchor_x: dict[str, float] = {}
+        for bid, kind, val, label in (
+            ("dock:pen", "dock", "pen", "Kalem seçenekleri"),
+            ("dock:eraser", "dock", "eraser", "Silgi ve işlemler"),
+            ("dock:shape", "dock", "shape", "Şekiller"),
+            ("action:undo", "action", "undo", "Geri al"),
+        ):
+            rect = Rect(cur_x, by, btn_w, btn_h)
+            self.dock_buttons.append(ToolbarButton(bid, rect, kind, val, label))
+            if kind == "dock":
+                anchor_x[val] = rect.center[0]
+            cur_x += btn_w + gap
+
+        cur_x += 8.0
+        swatch_s, swatch_gap = 34.0, 8.0
+        sy = dock_y + (dock_h - swatch_s) / 2
+        for col_val in ODAK_COLORS:
+            rect = Rect(cur_x, sy, swatch_s, swatch_s)
+            self.dock_buttons.append(
+                ToolbarButton(f"color:{col_val}", rect, "color", col_val, f"Renk {col_val}")
+            )
+            cur_x += swatch_s + swatch_gap
+
+        if self.open_panel == "pen":
+            self._build_pen_popover(anchor_x["pen"])
+        elif self.open_panel == "eraser":
+            self._build_eraser_popover(anchor_x["eraser"])
+        elif self.open_panel == "shape":
+            self._build_shape_popover(anchor_x["shape"])
+
+    def _popover_origin(self, pop_w: float, pop_h: float, anchor: float) -> tuple[float, float]:
+        area = self.area
+        if self.dock_position == "bottom":
+            pop_x = max(area.x + 10.0, min(anchor - pop_w / 2, area.x + area.width - pop_w - 10.0))
+            pop_y = max(area.y + 10.0, self.dock_rect.y - pop_h - 8.0)
+            return pop_x, pop_y
         pop_x = min(self.dock_rect.right + 8.0, area.x + area.width - pop_w - 10.0)
-        pop_y = anchor_y - pop_h * 0.42
+        pop_y = anchor - pop_h * 0.42
         pop_y = max(area.y + 10.0, min(pop_y, area.y + area.height - pop_h - 10.0))
         return pop_x, pop_y
 
@@ -745,58 +815,96 @@ def draw_toolbar(painter, toolbar: AirToolbar, drawing):
         _paint_button_highlight(painter, btn.rect, theme, False, toolbar.hovered_id == btn.id)
         painter.setPen(_studio_pen(theme.icon, 1.8))
         cx, cy = btn.rect.center
-        painter.drawLine(QPointF(cx - 4, cy - 8), QPointF(cx + 4, cy))
-        painter.drawLine(QPointF(cx - 4, cy + 8), QPointF(cx + 4, cy))
+        if toolbar.dock_position == "bottom":
+            painter.drawLine(QPointF(cx - 8, cy + 3), QPointF(cx, cy - 4))
+            painter.drawLine(QPointF(cx + 8, cy + 3), QPointF(cx, cy - 4))
+        else:
+            painter.drawLine(QPointF(cx - 4, cy - 8), QPointF(cx + 4, cy))
+            painter.drawLine(QPointF(cx - 4, cy + 8), QPointF(cx + 4, cy))
         painter.restore()
         return
 
     _paint_card(painter, toolbar.dock_rect, theme)
 
-    # Header: clean "GeoAir" + active tool label
-    title_font = QFont("Segoe UI", 9)
-    title_font.setBold(True)
-    painter.setFont(title_font)
-    painter.setPen(QColor(theme.icon))
-    painter.drawText(
-        QRectF(toolbar.dock_rect.x + 4, toolbar.dock_rect.y + 7, toolbar.dock_rect.w - 8, 18),
-        Qt.AlignmentFlag.AlignCenter,
-        "GeoAir",
-    )
-    sub_font = QFont("Segoe UI", 7)
-    painter.setFont(sub_font)
-    painter.setPen(QColor(theme.accent))
-    painter.drawText(
-        QRectF(toolbar.dock_rect.x + 4, toolbar.dock_rect.y + 24, toolbar.dock_rect.w - 8, 14),
-        Qt.AlignmentFlag.AlignCenter,
-        _TOOL_LABELS.get(drawing.tool, "Kalem"),
-    )
-    painter.setPen(QPen(QColor(*theme.divider), 1.0))
-    painter.drawLine(
-        QPointF(toolbar.dock_rect.x + 10, toolbar.dock_rect.y + 44),
-        QPointF(toolbar.dock_rect.right - 10, toolbar.dock_rect.y + 44),
-    )
+    if toolbar.dock_position == "bottom":
+        for btn in toolbar.dock_buttons:
+            is_hovered = toolbar.hovered_id == btn.id
+            if btn.kind == "color":
+                selected = drawing.color.lower() == btn.value.lower()
+                sq = QRectF(btn.rect.x + 2, btn.rect.y + 2, btn.rect.w - 4, btn.rect.h - 4)
+                painter.save()
+                if selected or is_hovered:
+                    painter.setPen(QPen(QColor(theme.accent if selected else theme.icon), 2.0))
+                else:
+                    painter.setPen(QPen(QColor(*theme.border), 1.0))
+                painter.setBrush(QColor(btn.value))
+                painter.drawRoundedRect(sq, 7, 7)
+                painter.restore()
+                continue
+            is_active = btn.kind == "dock" and btn.value == drawing.tool
+            _paint_button_highlight(painter, btn.rect, theme, is_active, is_hovered)
+            icon_color = theme.accent if is_active else theme.icon
+            if btn.id == "dock:pen":
+                _draw_pen_dock_icon(painter, btn.rect, icon_color, drawing.color)
+            elif btn.id == "dock:eraser":
+                _draw_eraser_dock_icon(painter, btn.rect, icon_color)
+            elif btn.id == "dock:shape":
+                _draw_shapes_dock_icon(painter, btn.rect, icon_color)
+            elif btn.id == "action:undo":
+                _draw_action_icon(painter, btn.rect, "undo", theme, enabled=drawing.can_undo)
+        # Vertical separator before color swatches
+        sep_x = toolbar.dock_rect.x + 220.0
+        painter.setPen(QPen(QColor(*theme.divider), 1.0))
+        painter.drawLine(
+            QPointF(sep_x, toolbar.dock_rect.y + 12),
+            QPointF(sep_x, toolbar.dock_rect.bottom - 12),
+        )
+    else:
+        # Header: clean "GeoAir" + active tool label
+        title_font = QFont("Segoe UI", 9)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(QColor(theme.icon))
+        painter.drawText(
+            QRectF(toolbar.dock_rect.x + 4, toolbar.dock_rect.y + 7, toolbar.dock_rect.w - 8, 18),
+            Qt.AlignmentFlag.AlignCenter,
+            "GeoAir",
+        )
+        sub_font = QFont("Segoe UI", 7)
+        painter.setFont(sub_font)
+        painter.setPen(QColor(theme.accent))
+        painter.drawText(
+            QRectF(toolbar.dock_rect.x + 4, toolbar.dock_rect.y + 24, toolbar.dock_rect.w - 8, 14),
+            Qt.AlignmentFlag.AlignCenter,
+            _TOOL_LABELS.get(drawing.tool, "Kalem"),
+        )
+        painter.setPen(QPen(QColor(*theme.divider), 1.0))
+        painter.drawLine(
+            QPointF(toolbar.dock_rect.x + 10, toolbar.dock_rect.y + 44),
+            QPointF(toolbar.dock_rect.right - 10, toolbar.dock_rect.y + 44),
+        )
 
-    for btn in toolbar.dock_buttons:
-        is_active = btn.kind == "dock" and btn.value == drawing.tool
-        is_hovered = toolbar.hovered_id == btn.id
-        _paint_button_highlight(painter, btn.rect, theme, is_active, is_hovered)
-        icon_color = theme.accent if is_active else theme.icon
+        for btn in toolbar.dock_buttons:
+            is_active = btn.kind == "dock" and btn.value == drawing.tool
+            is_hovered = toolbar.hovered_id == btn.id
+            _paint_button_highlight(painter, btn.rect, theme, is_active, is_hovered)
+            icon_color = theme.accent if is_active else theme.icon
 
-        if btn.id == "dock:pointer":
-            _draw_pointer_icon(painter, btn.rect, icon_color)
-        elif btn.id == "dock:pen":
-            _draw_pen_dock_icon(painter, btn.rect, icon_color, drawing.color)
-        elif btn.id == "dock:eraser":
-            _draw_eraser_dock_icon(painter, btn.rect, icon_color)
-        elif btn.id == "dock:shape":
-            _draw_shapes_dock_icon(painter, btn.rect, icon_color)
-        elif btn.id == "action:undo":
-            _draw_action_icon(painter, btn.rect, "undo", theme, enabled=drawing.can_undo)
-        elif btn.id == "dock:collapse":
-            cx, cy = btn.rect.center
-            painter.setPen(_studio_pen(theme.icon, 1.8))
-            painter.drawLine(QPointF(cx + 3, cy - 6), QPointF(cx - 4, cy))
-            painter.drawLine(QPointF(cx + 3, cy + 6), QPointF(cx - 4, cy))
+            if btn.id == "dock:pointer":
+                _draw_pointer_icon(painter, btn.rect, icon_color)
+            elif btn.id == "dock:pen":
+                _draw_pen_dock_icon(painter, btn.rect, icon_color, drawing.color)
+            elif btn.id == "dock:eraser":
+                _draw_eraser_dock_icon(painter, btn.rect, icon_color)
+            elif btn.id == "dock:shape":
+                _draw_shapes_dock_icon(painter, btn.rect, icon_color)
+            elif btn.id == "action:undo":
+                _draw_action_icon(painter, btn.rect, "undo", theme, enabled=drawing.can_undo)
+            elif btn.id == "dock:collapse":
+                cx, cy = btn.rect.center
+                painter.setPen(_studio_pen(theme.icon, 1.8))
+                painter.drawLine(QPointF(cx + 3, cy - 6), QPointF(cx - 4, cy))
+                painter.drawLine(QPointF(cx + 3, cy + 6), QPointF(cx - 4, cy))
 
     if toolbar.popover_rect is not None:
         _paint_card(painter, toolbar.popover_rect, theme)

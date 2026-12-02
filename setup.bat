@@ -4,7 +4,7 @@ cd /d "%~dp0"
 if /i "%~1"=="--no-pause" set "GEOAIR_NO_PAUSE=1"
 set "VENV_PY=.venv\Scripts\python.exe"
 
-echo GeoAir Studio v0.2 kurulumu baslatiliyor...
+echo GeoAir Studio v0.4 kurulumu baslatiliyor...
 echo.
 
 if exist "%VENV_PY%" goto install

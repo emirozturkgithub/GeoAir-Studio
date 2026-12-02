@@ -1,0 +1,130 @@
+========================================================================
+GeoAir Studio v0.4 - Test Kullanici Kilavuzu (BENI OKU)
+========================================================================
+
+GeoAir Studio, kameradan elinizi takip ederek havada cizim yapmanizi,
+ders tahtasi / Lightboard uzerinde anlatim yapmanizi ve cizilen
+sekilleri otomatik duzgun geometriye donusturmenizi saglayan Windows
+masaustu uygulamasidir. Tum isleme bilgisayarin kendi islemcisinde
+calisir; goruntuler disariya gonderilmez.
+
+
+1. KURULUM (ILK SEFERLIK)
+------------------------------------------------------------------------
+1) Bu ZIP dosyasinin icindeki "GeoAir-Studio" klasorunu masaustune
+   veya uygun bir klasore TAMAMEN cikarin.
+   (Onemli: Dogrudan ZIP dosyasinin icinden calistirmayin.)
+
+2) Cikardiginiz klasorde "setup.bat" dosyasina cift tiklayin.
+   - Uygulama icin Python 3.12 (64-bit) gereklidir.
+   - Bilgisayarinizda Python 3.12 (64-bit) yoksa setup.bat size
+     winget ile otomatik kurulum sorar: kurmak icin "E" tusuna basin.
+   - Eger kurulum sonrasinda "Pencereyi kapatip setup.bat dosyasini
+     yeniden ac" uyarisi cikarsa pencereyi kapatip setup.bat dosyasini
+     bir kez daha calistirin.
+   - Otomatik kurulum olmazsa Python 3.12 (64-bit) surumunu elle
+     indirebilirsiniz:
+       https://www.python.org/downloads/release/python-31210/
+     (Kurulumda "Windows installer (64-bit)" secin ve ilk ekrandaki
+     "Add python.exe to PATH" kutusunu mutlaka isaretleyin.)
+   - Gerekli paketler yalnizca klasor icindeki ".venv" ortamina kurulur;
+     el takip modeli (assets\models\hand_landmarker.task) paketin
+     icinde hazir olarak gelmektedir.
+
+3) Kurulum "Kurulum bitti." mesajini verdiginde artik uygulamayi
+   baslatmak icin "run.bat" dosyasina cift tiklayin.
+   (Sonraki acilislarda dogrudan run.bat calistirmaniz yeterlidir.)
+
+
+2. NASIL KULLANILIR?
+------------------------------------------------------------------------
+- Program acildiginda sag ustteki kamera dugmesine (veya Ayarlar ->
+  Kamerayi ac) basarak kamerayi baslatin.
+- Elinizi kameraya gosterin. Isaret parmaginiz hareket ettikce ekranda
+  imleci goreceksiniz:
+  * Ici bos halka         : Gezinme modu (cizim yapmaz)
+  * Ici dolu parlak nokta : Cizim aktif (tahtaya yaziyor)
+
+Iki farkli cizim jesti vardir (Ayarlar -> Cizim Jesti kismindan secin):
+
+1) Cimdik (Pinch - Varsayilan):
+   - Basparmak ile isaret parmagi ucunu birlestirince cizim baslar.
+   - Parmaklari ayirdiginiz anda cizgi aninda kesilir.
+
+2) Tek Parmak (Isaret):
+   - Yalnizca isaret parmaginizi acik tutarak cizim yapabilirsiniz.
+   - Diger parmaklardan herhangi birini (orta, yuzuk, serce veya acik
+     basparmak) actiginizda ya da isaret parmagini kapattiginizda cizim
+     aninda kesilir.
+
+
+3. UC GORUNUM MODU (V TUSU VEYA UST CUBUK)
+------------------------------------------------------------------------
+Ust basliktan veya klavyeden "V" tusuna basarak 3 mod arasinda gecin:
+- Studio (Varsayilan) : Saf koyu karbon-siyah arayuz, solda arac rayi,
+                        sagda renk / kalinlik / akilli araclar paneli.
+- Ders                : Acik tema, ustte genis ders araclari seridi.
+- Odak                : Tam ekran kanvas ve altta yuzen kapsul cubuk.
+
+
+4. TEST EDILEBILECEK OZELLIKLER
+------------------------------------------------------------------------
+- Cizim & Birakma Hassasiyeti:
+  Hem Cimdik hem Tek Parmak modunda hizli cizip birakmayi, elinizi
+  hizla yana cekerken cizginin kaymadan kesilip kesilmedigini test edin.
+
+- Akilli Sekil Duzeltme (S ve G tuslari):
+  * "S" ile Akilli Sekil acikken serbest cizdiginiz cizgi, ucgen, kare,
+    dikdortgen, cember ve elipsler otomatik duzgun sekle donusur
+    (S, M, 2 gibi acik harfler bozulmaz).
+  * Normal modda cizdikten sonra "G" tusuna basarak en son cizgiyi
+    akilli sekle donusturebilirsiniz.
+
+- Tahta Ortamlari (B tusu):
+  Canli Kamera, Lightboard, Yesil Tahta, Koyu Tahta, Yesil Perde ve
+  Mavi Perde modlari arasinda gecis yapin.
+
+- Kilavuz Cizgileri (K tusu):
+  Yok, Kareli Defter, Cizgili Tahta ve Koordinat Ekseni (X-Y).
+
+- Kalem Uclari, Silgi ve Yuzen Arac Cubugu:
+  Kalem menusu icinden Ince Uc, Kaligrafi ve Fosforlu seceneklerini;
+  Silgi ile kismi silme veya Tahtayi Temizle ozelligini deneyin.
+
+
+5. KLAVYE KISAYOLLARI
+------------------------------------------------------------------------
+  V                 : Gorunum degistir (Studio / Ders / Odak)
+  T                 : Yuzen arac cubugu temasini degistir
+  B                 : Tahta ortami degistir
+  K                 : Kilavuz cizgilerini degistir
+  S                 : Akilli Sekil modunu ac / kapat
+  G                 : En son tamamlanan cizgiyi akilli sekle donustur
+  E                 : Kalem / Silgi arasinda gecis yap
+  Ctrl+Z            : Geri al
+  Ctrl+Y            : Ileri al (veya Ctrl+Shift+Z)
+  Ctrl+Shift+Delete : Tahtayi temizle
+  F11 / Esc         : Tam ekran ac / cik
+  F8                : Gelistirici (FPS / gecikme) panelini ac / kapat
+
+
+6. SORUN GIDERME
+------------------------------------------------------------------------
+- Kamera acilmiyor veya siyah kaliyorsa:
+  Kamera baska bir uygulamada (Zoom, Discord, Kamera uygulamasi vb.)
+  kullaniliyor olabilir. Ayrica Windows Ayarlari -> Gizlilik ve
+  guvenlik -> Kamera kismindan masaustu uygulamalarina kamera izni
+  verildiginden emin olun.
+
+- Eski / dusuk donanimli bilgisayarda kasma olursa:
+  Ayarlar panelinden Profili "Balanced" yerine "Lite" (640x480) secin.
+
+- El takibi titriyor veya parmak acma-kapama gec algilaniyorsa:
+  Arkanizda cok parlak pencere/isik olmamasina dikkat edin ve onden
+  dengeli aydinlatma ile elinizi kameradan yaklasik 50-80 cm uzakta
+  tutun.
+
+- Kaldirmak icin:
+  Kurulum sistem genelinde bir degisiklik yapmadigi icin GeoAir-Studio
+  klasorunu tamamen silmeniz yeterlidir.
+========================================================================

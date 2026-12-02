@@ -174,17 +174,134 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         self.assertEqual(len(strokes.strokes), 1)
         self.assertIsNone(strokes.active)
 
-        # Also: curling into a fist mid-stroke ends the stroke immediately
+        # Also: 1 ambiguous fist frame holds without appending a sample; sustained fist ends cleanly
         step(_pinch_skel(t, 0.25, 0.25, pinched=False, fist=False))
         t += 20
         step(_pinch_skel(t, 0.25, 0.25, pinched=True, fist=False))
         t += 30
         step(_pinch_skel(t, 0.28, 0.25, pinched=True, fist=False))
         self.assertTrue(engine.active)
+        samples_before_fist = len(strokes.active.stable) + len(strokes.active.tail)
         t += 20
         step(_pinch_skel(t, 0.30, 0.26, pinched=True, fist=True))
+        self.assertTrue(engine.active)
+        self.assertEqual(len(strokes.active.stable) + len(strokes.active.tail), samples_before_fist)
+        for step_idx in range(2):
+            t += 20
+            step(_pinch_skel(t, 0.31 + step_idx * 0.01, 0.26, pinched=True, fist=True))
         self.assertFalse(engine.active)
         self.assertEqual(len(strokes.strokes), 2)
+
+    def test_natural_bent_pinch_does_not_split_active_stroke(self):
+        def _bent_pinch_obs(ms, x, y, index_bent=False, others="open"):
+            obs = _pose_obs(
+                ms,
+                index_ext=True,
+                middle_ext=True,
+                ring_ext=True,
+                pinky_ext=True,
+                x=x,
+                y=y + 0.38,
+            )
+            pts = list(obs.landmarks)
+            palm = 0.20
+            aspect = BOARD_SIZE[0] / BOARD_SIZE[1]
+            # Adjust middle, ring, pinky for either open or lightly curled posture
+            if others == "lightly_curled":
+                for bx, tip_idx in ((0.00, 12), (0.05, 16), (0.10, 20)):
+                    pts[tip_idx] = (x + bx / aspect, y + 0.38 - palm - 0.12)
+            # Natural arched index during pinch bends tip closer to wrist than PIP (index_ext < 1.08)
+            if index_bent:
+                pts[8] = (x - 0.05 / aspect, y + 0.38 - palm - 0.04)
+            # Thumb tip stays touching index tip throughout natural pinch
+            pts[4] = (pts[8][0] + 0.012, pts[8][1])
+            return HandObservation(ms * 1_000_000, BOARD_SIZE, tuple(pts))
+
+        for others in ("open", "lightly_curled"):
+            with self.subTest(others=others):
+                engine, strokes = GestureEngine(mirror=False), StrokeEngine()
+
+                def step(obs):
+                    for ev in engine.update(obs):
+                        strokes.handle(ev, engine.thresholds[0])
+
+                # Arm with open hand (thumb separated from index tip)
+                arm_obs = _pose_obs(
+                    0, index_ext=True, middle_ext=True, ring_ext=True, pinky_ext=True, x=0.25, y=0.63
+                )
+                step(arm_obs)
+
+                # Start natural pinch stroke
+                t = 10
+                step(_bent_pinch_obs(t, 0.26, 0.25, index_bent=False, others=others))
+                t += 30
+                for px in (0.28, 0.31, 0.34):
+                    step(_bent_pinch_obs(t, px, 0.25, index_bent=False, others=others))
+                    t += 20
+                self.assertTrue(engine.active)
+
+                # Index finger naturally arches/bends for 3 consecutive frames while pinched
+                for px in (0.37, 0.40, 0.43):
+                    step(_bent_pinch_obs(t, px, 0.26, index_bent=True, others=others))
+                    self.assertTrue(
+                        engine.active,
+                        f"Natural bent pinch ({others}) split active stroke at x={px}",
+                    )
+                    t += 20
+
+                # Straighten index again and finish stroke before opening hand
+                for px in (0.46, 0.49):
+                    step(_bent_pinch_obs(t, px, 0.25, index_bent=False, others=others))
+                    self.assertTrue(engine.active)
+                    t += 20
+                end_obs = _pose_obs(
+                    t, index_ext=True, middle_ext=True, ring_ext=True, pinky_ext=True, x=0.50, y=0.63
+                )
+                step(end_obs)
+                self.assertFalse(engine.active)
+                self.assertEqual(len(strokes.strokes), 1)
+                self.assertGreaterEqual(len(strokes.strokes[0].samples), 7)
+
+    def test_open_hand_carry_and_true_fist_leaves_zero_marks(self):
+        def _fist_obs(ms, x, y, fist=False):
+            obs = _pose_obs(
+                ms,
+                index_ext=not fist,
+                middle_ext=not fist,
+                ring_ext=not fist,
+                pinky_ext=not fist,
+                x=x,
+                y=y + 0.38,
+            )
+            pts = list(obs.landmarks)
+            if fist:
+                pts[4] = (pts[8][0] + 0.012, pts[8][1])
+            else:
+                pts[4] = (pts[8][0] - 0.14, pts[8][1] + 0.06)
+            return HandObservation(ms * 1_000_000, BOARD_SIZE, tuple(pts))
+
+        engine, strokes = GestureEngine(mirror=False), StrokeEngine()
+
+        def step(obs):
+            for ev in engine.update(obs):
+                strokes.handle(ev, engine.thresholds[0])
+
+        t = 0
+        # Open-hand carry across board
+        for hx in (0.20, 0.30, 0.40, 0.50):
+            step(_fist_obs(t, hx, 0.30, fist=False))
+            self.assertFalse(engine.active)
+            t += 25
+        # True 4-finger fist tucked into palm swept across board
+        for fx in (0.52, 0.56, 0.60, 0.64, 0.68, 0.72):
+            step(_fist_obs(t, fx, 0.32, fist=True))
+            self.assertFalse(engine.active)
+            t += 25
+        # Reopen hand
+        step(_fist_obs(t, 0.74, 0.32, fist=False))
+        self.assertFalse(engine.active)
+        self.assertEqual(len(strokes.strokes), 0)
+        self.assertIsNone(strokes.active)
 
     def test_brief_single_frame_dropout_bridges_without_breaking_stroke(self):
         engine = GestureEngine(mirror=False)
@@ -594,5 +711,46 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
             self.assertIsNone(window.toolbar.hovered_id)
             self.assertEqual(window.toolbar.dwell_progress, 0.0)
             self.assertNotEqual(window.drawing.tool, "eraser")
+        finally:
+            window.close()
+
+    def test_developer_debug_cursors_only_render_when_developer_mode_open(self):
+        from PySide6.QtGui import QColor, QImage, QPainter
+        from geoair.ui import MainWindow
+
+        window = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            window.board.raw_cursor = (320.0, 260.0)
+            window.board.cursor = (355.0, 260.0)
+
+            def sample_pixels():
+                img = QImage(*BOARD_SIZE, QImage.Format.Format_ARGB32_Premultiplied)
+                img.fill(QColor("#111113"))
+                painter = QPainter(img)
+                try:
+                    window.board._paint_indicators(painter)
+                finally:
+                    painter.end()
+                return img.pixelColor(320, 260).name(), img.pixelColor(355, 260).name()
+
+            # Developer mode closed by default -> zero debug cursor markers rendered
+            self.assertFalse(window.board.show_debug_cursors)
+            raw_closed, filt_closed = sample_pixels()
+            self.assertNotEqual(raw_closed, QColor("#f59e0b").name())
+            self.assertNotEqual(filt_closed, QColor("#22d3ee").name())
+
+            # Developer mode open -> renders amber raw fingertip dot and cyan filtered dot
+            window.developer_toggle.setChecked(True)
+            self.assertTrue(window.board.show_debug_cursors)
+            raw_open, filt_open = sample_pixels()
+            self.assertEqual(raw_open, QColor("#f59e0b").name())
+            self.assertEqual(filt_open, QColor("#22d3ee").name())
+
+            # Closing developer mode again removes debug markers
+            window.developer_toggle.setChecked(False)
+            self.assertFalse(window.board.show_debug_cursors)
+            raw_reclosed, filt_reclosed = sample_pixels()
+            self.assertNotEqual(raw_reclosed, QColor("#f59e0b").name())
+            self.assertNotEqual(filt_reclosed, QColor("#22d3ee").name())
         finally:
             window.close()

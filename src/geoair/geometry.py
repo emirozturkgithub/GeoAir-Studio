@@ -164,10 +164,10 @@ def is_fist(
     depths: tuple[float, ...] = (),
     z_weight: float = 0.38,
 ) -> bool:
-    """Detect a closed fist (curled index finger or tightly curled fingers) to prevent false pinch draws."""
+    """Detect a closed fist when all four fingers are curled into the palm."""
     if len(landmarks) != 21 or not isfinite(aspect) or aspect <= 0:
         return False
-    indices = (0, 5, 6, 8, 9, 10, 12, 14, 16, 18, 20)
+    indices = (0, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20)
     if not all(isfinite(coord) for idx in indices for coord in landmarks[idx]):
         return False
     valid_depths = (
@@ -176,14 +176,8 @@ def is_fist(
         else ()
     )
     palm = _iso_distance(landmarks, valid_depths, 0, 9, aspect, z_weight)
-    if all(isfinite(coord) for coord in landmarks[17]):
-        width_depths = (
-            valid_depths
-            if valid_depths and isfinite(depths[5]) and isfinite(depths[17])
-            else ()
-        )
-        palm_w = _iso_distance(landmarks, width_depths, 5, 17, aspect, z_weight)
-        palm = max(palm, palm_w * 1.15)
+    palm_w = _iso_distance(landmarks, valid_depths, 5, 17, aspect, z_weight)
+    palm = max(palm, palm_w * 1.15)
     if palm < 0.012:
         return False
 
@@ -199,13 +193,23 @@ def is_fist(
     ring_ext = d(0, 16) / max(d(0, 14), 1e-6)
     pinky_ext = d(0, 20) / max(d(0, 18), 1e-6)
 
-    if index_ext < 1.08:
-        return True
-    return (
-        middle_ext < 1.08
+    all_curled = (
+        index_ext < 1.08
+        and middle_ext < 1.08
         and ring_ext < 1.08
         and pinky_ext < 1.08
-        and index_ext < 1.15
+    )
+    if not all_curled:
+        return False
+    return (
+        d(5, 8) < 0.72 * palm
+        and d(9, 12) < 0.72 * palm
+        and d(13, 16) < 0.72 * palm
+        and d(17, 20) < 0.72 * palm
+        and d(0, 8) < 1.35 * palm
+        and d(0, 12) < 1.35 * palm
+        and d(0, 16) < 1.35 * palm
+        and d(0, 20) < 1.35 * palm
     )
 
 

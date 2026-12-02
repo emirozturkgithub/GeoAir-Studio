@@ -22,6 +22,7 @@ JUMP_LIMIT = 0.12 * max(BOARD_SIZE)
 REAPPEAR_RESET_LIMIT = 0.10 * max(BOARD_SIZE)
 DEFAULT_PINCH_START = 0.26
 DEFAULT_PINCH_END = 0.36
+FIST_END_FRAMES = 3
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ class GestureEngine:
         self.close_since = self.open_since = self.last_time = None
         self.close_point = None
         self.cursor = None
+        self.raw_cursor: Point | None = None
         self.prev_ratio = None
         self.prev_ratio_time_ns = None
         self.last_ratio = None
@@ -75,13 +77,16 @@ class GestureEngine:
         self._loss_since = None
         self._loss_frames = 0
         self._open_streak = 0
+        self._fist_streak = 0
         self.filter.reset()
         return events
 
     def _handle_missing(self, time_ns: int, events: tuple[PenEvent, ...]) -> tuple[PenEvent, ...]:
         self.cursor = None
+        self.raw_cursor = None
         self.close_since = self.close_point = None
         self._open_streak = 0
+        self._fist_streak = 0
         self.last_ratio = None
         self.last_fist = False
         if self._loss_since is None:
@@ -141,6 +146,7 @@ class GestureEngine:
             events += self.reset(time_ns)
             self.last_time = time_ns
             self.cursor = self.filter.update(raw_cursor, time_ns)
+            self.raw_cursor = raw_cursor
             self.prev_cursor = self.cursor
             self.prev_raw_cursor = raw_cursor
             if self.mode == "pinch":
@@ -154,6 +160,7 @@ class GestureEngine:
             distance(self.prev_cursor, filtered_cursor) if self.prev_cursor is not None else 0.0,
         )
         self.cursor = filtered_cursor
+        self.raw_cursor = raw_cursor
 
         if self.mode == "index":
             assert posture is not None
@@ -187,6 +194,7 @@ class GestureEngine:
         self.last_ratio = ratio
         fist = is_fist(observation.landmarks, aspect, observation.depths)
         self.last_fist = fist
+        self._fist_streak = self._fist_streak + 1 if fist else 0
         start, end = self.thresholds
         dr = (ratio - self.prev_ratio) if self.prev_ratio is not None else 0.0
         dt_s = (
@@ -205,26 +213,35 @@ class GestureEngine:
         fast_opening = self._open_streak >= 2
         opening_tendency = (ratio > start) or (self.prev_ratio is not None and dr >= 0.03)
 
-        if fist:
-            self.close_since = self.close_point = None
-            self._open_streak = 0
-            if self.active:
-                self.active = False
-                self.open_since = None
-                events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
-        elif not self.armed:
-            self.armed = ratio >= end
+        if not self.armed:
+            if fist:
+                self.close_since = self.close_point = None
+                self._open_streak = 0
+            else:
+                self.armed = ratio >= end
         elif self.active:
             if ratio >= end or fast_opening or (jump_dist > JUMP_LIMIT and opening_tendency):
                 self.active = False
                 self.open_since = None
                 self._open_streak = 0
+                self._fist_streak = 0
                 events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
+            elif fist:
+                if self._fist_streak >= FIST_END_FRAMES:
+                    self.active = False
+                    self.open_since = None
+                    self._open_streak = 0
+                    self._fist_streak = 0
+                    events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
+                # Otherwise hold active stroke on ambiguous single/brief fist without appending a point
             else:
                 self.open_since = None
                 events += (PenEvent("point", time_ns, self.cursor, ratio),)
         else:
-            if ratio > start:
+            if fist:
+                self.close_since = self.close_point = None
+                self._open_streak = 0
+            elif ratio > start:
                 self.close_since = self.close_point = None
             elif self.close_since is None:
                 self.close_since = time_ns

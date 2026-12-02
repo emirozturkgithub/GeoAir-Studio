@@ -1114,7 +1114,7 @@ class MainWindow(QMainWindow):
             self.accept_from = perf_counter_ns()
         self.last_observation_wall_ns = None
         self.board.drawing_active = False
-        self.board.cursor = self.board.observation = None
+        self.board.cursor = self.board.raw_cursor = self.board.observation = None
         self.board.update()
 
     def _save_user_settings(self):
@@ -1390,7 +1390,7 @@ class MainWindow(QMainWindow):
             if self.input_mode == "pointer_only":
                 if self.gesture.active:
                     self.gesture.reset()
-                self.board.cursor = None
+                self.board.cursor = self.board.raw_cursor = None
                 self.board.observation = observation
                 self.board.drawing_active = self._pointer_active and self.drawing.tool != "pointer"
                 render = True
@@ -1447,6 +1447,7 @@ class MainWindow(QMainWindow):
             else:
                 self.toolbar.clear_hover()
             self.board.cursor = None if self._pointer_active else self.gesture.cursor
+            self.board.raw_cursor = None if self._pointer_active else self.gesture.raw_cursor
             self.board.observation = observation
             self.board.drawing_active = bool(
                 self.drawing.has_active
@@ -1575,6 +1576,8 @@ class MainWindow(QMainWindow):
 
     def _developer_toggled(self, checked):
         self.developer.setVisible(checked)
+        self.board.show_debug_cursors = bool(checked)
+        self.board.update()
         if checked:
             if not self.settings_toggle.isChecked():
                 self.settings_toggle.setChecked(True)

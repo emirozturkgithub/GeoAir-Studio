@@ -243,6 +243,27 @@ def draw_cursor(
     painter.restore()
 
 
+def draw_debug_cursors(painter, raw_cursor: Point, filtered_cursor: Point):
+    """Render raw (pre-filter) and filtered cursor diagnostic markers in developer mode."""
+    painter.save()
+    raw_pt = QPointF(*raw_cursor)
+    filt_pt = QPointF(*filtered_cursor)
+    if hypot(raw_cursor[0] - filtered_cursor[0], raw_cursor[1] - filtered_cursor[1]) > 1.0:
+        link_pen = QPen(QColor(245, 158, 11, 175), 1.2)
+        link_pen.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(link_pen)
+        painter.drawLine(raw_pt, filt_pt)
+
+    outline = QPen(QColor(15, 23, 42, 220), 1.2)
+    painter.setPen(outline)
+    painter.setBrush(QColor("#f59e0b"))
+    painter.drawEllipse(raw_pt, 4.0, 4.0)
+
+    painter.setBrush(QColor("#22d3ee"))
+    painter.drawEllipse(filt_pt, 3.2, 3.2)
+    painter.restore()
+
+
 def _build_smooth_path(pts: list[Point]) -> QPainterPath:
     """Build a quadratic Bezier path through midpoint knots for jitter-free curves."""
     path = QPainterPath()

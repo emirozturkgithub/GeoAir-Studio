@@ -6,9 +6,9 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPointingDevice
 from PySide6.QtWidgets import QWidget
 
-from .config import BOARD_SIZE
+from .config import BOARD_SIZE, Point
 from .geometry import Fit
-from .raster import GuideKind, RasterCache, draw_cursor
+from .raster import GuideKind, RasterCache, draw_cursor, draw_debug_cursors
 from .toolbar import draw_toolbar
 
 BoardMode = Literal[
@@ -146,11 +146,13 @@ class Board(QWidget):
         self.on_pointer_event = on_pointer_event
         self.cache = RasterCache()
         self.frame = self.image = self.observation = self.cursor = None
+        self.raw_cursor: Point | None = None
         self._raw_pixels = None
         self._pixels = None
         self._backdrop_cache: dict = {}
         self.mirror = True
         self.show_landmarks = False
+        self.show_debug_cursors = False
         self.drawing_active = False
         self.camera_status_pill: str | None = None
         self.camera_pill_active: bool = False
@@ -326,6 +328,8 @@ class Board(QWidget):
                 self.toolbar.current_theme if self.toolbar is not None else None,
                 self.toolbar.dwell_progress if self.toolbar is not None else 0.0,
             )
+            if self.show_debug_cursors and self.raw_cursor is not None:
+                draw_debug_cursors(painter, self.raw_cursor, self.cursor)
         if self.camera_status_pill:
             area = self.toolbar.area if self.toolbar is not None else Fit(0, 0, *BOARD_SIZE)
             pill_w, pill_h = 132.0, 30.0

@@ -95,6 +95,7 @@ class Stroke:
     angle: float = 0.0
     label: str | None = None
     label_point: Point | None = None
+    is_graph: bool = False
 
     @classmethod
     def finish(cls, active: "ActiveStroke", samples: list[Sample]):
@@ -522,6 +523,7 @@ class StrokeEngine:
                 shape=None,
                 label=label if idx == 0 else None,
                 label_point=label_point if idx == 0 else None,
+                is_graph=True,
             )
             self.strokes.append(stroke)
             added.append(stroke)
@@ -530,6 +532,42 @@ class StrokeEngine:
             self._remember(UndoAction(added_many=tuple(added)))
             self.revision += 1
         return added
+
+    def classify_roi(self, roi_rect: tuple[float, float, float, float]) -> Literal["empty", "graph_only", "handwriting"]:
+        """Classify whether roi_rect contains user handwriting, only plotted graphs, or nothing."""
+        left, right = sorted((roi_rect[0], roi_rect[2]))
+        top, bottom = sorted((roi_rect[1], roi_rect[3]))
+        has_graph = False
+        for stroke in self.strokes:
+            sx, sy, ex, ey = stroke.bounds
+            if ex < left or sx > right or ey < top or sy > bottom:
+                continue
+            pts = (
+                [pt for seg in shape_segments(stroke.shape, stroke.samples[0].point, stroke.samples[-1].point, stroke.samples, stroke.angle) for pt in seg]
+                if stroke.shape is not None
+                else [sample.point for sample in stroke.samples]
+            )
+            hit = any(left <= pt[0] <= right and top <= pt[1] <= bottom for pt in pts)
+            if not hit and len(pts) >= 2:
+                pad = max(1.0, stroke.width * 0.5)
+                for a, b in zip(pts, pts[1:]):
+                    if (
+                        max(a[0], b[0]) + pad >= left
+                        and min(a[0], b[0]) - pad <= right
+                        and max(a[1], b[1]) + pad >= top
+                        and min(a[1], b[1]) - pad <= bottom
+                    ):
+                        mx, my = (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5
+                        if left <= mx <= right and top <= my <= bottom:
+                            hit = True
+                            break
+            if not hit:
+                continue
+            if getattr(stroke, "is_graph", False):
+                has_graph = True
+            else:
+                return "handwriting"
+        return "graph_only" if has_graph else "empty"
 
     def _erase(self, a: Point, b: Point):
         radius = self.eraser_radius

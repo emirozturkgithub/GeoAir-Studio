@@ -401,6 +401,50 @@ def draw_shape(
     painter.restore()
 
 
+def layout_label_rects(
+    strokes,
+    board_size: tuple[int, int] = BOARD_SIZE,
+) -> dict[int, tuple[float, float, float, float]]:
+    """Compute non-overlapping equation label rectangles (x, y, w, h) for graph strokes."""
+    bw, bh = board_size
+    placed: list[tuple[float, float, float, float]] = []
+    rects: dict[int, tuple[float, float, float, float]] = {}
+
+    def _overlaps(a: tuple[float, float, float, float], b: tuple[float, float, float, float], pad: float = 4.0) -> bool:
+        return not (
+            a[0] + a[2] + pad <= b[0]
+            or b[0] + b[2] + pad <= a[0]
+            or a[1] + a[3] + pad <= b[1]
+            or b[1] + b[3] + pad <= a[1]
+        )
+
+    for stroke in strokes:
+        lbl = getattr(stroke, "label", None)
+        lpt = getattr(stroke, "label_point", None)
+        if not lbl or lpt is None:
+            continue
+        tw = min(230.0, max(64.0, len(lbl) * 7.5 + 16.0))
+        th = 24.0
+        lx = max(12.0, min(bw - tw - 12.0, lpt[0] - 6.0))
+        ly = max(10.0, min(bh - th - 10.0, lpt[1] - 18.0))
+        candidate = (lx, ly, tw, th)
+        for _ in range(24):
+            blocker = next((r for r in placed if _overlaps(candidate, r)), None)
+            if blocker is None:
+                break
+            ny = blocker[1] + blocker[3] + 6.0
+            if ny + th <= bh - 10.0:
+                candidate = (candidate[0], ny, tw, th)
+            else:
+                nx = candidate[0] + tw + 10.0
+                if nx + tw > bw - 12.0:
+                    nx = 12.0
+                candidate = (nx, 14.0, tw, th)
+        placed.append(candidate)
+        rects[stroke.uid] = candidate
+    return rects
+
+
 class RasterCache:
     def __init__(self, size=BOARD_SIZE):
         self.size = size
@@ -459,6 +503,7 @@ class RasterCache:
             self.guide_light = guide_light
             self.camera_backdrop = camera_backdrop
         if self.static_count < len(drawing.strokes):
+            label_rects = layout_label_rects(drawing.strokes)
             painter = self._painter(self.static)
             try:
                 for stroke in drawing.strokes[self.static_count:]:
@@ -484,16 +529,13 @@ class RasterCache:
                             pen_type=stroke.pen_type,
                         )
                     lbl = getattr(stroke, "label", None)
-                    lpt = getattr(stroke, "label_point", None)
-                    if lbl and lpt is not None:
+                    rect_tuple = label_rects.get(stroke.uid)
+                    if lbl and rect_tuple is not None:
                         painter.save()
                         font = QFont("Segoe UI", 10)
                         font.setBold(True)
                         painter.setFont(font)
-                        lx = max(12.0, min(BOARD_SIZE[0] - 180.0, lpt[0]))
-                        ly = max(24.0, min(BOARD_SIZE[1] - 16.0, lpt[1]))
-                        tw = min(220.0, max(64.0, len(lbl) * 7.5 + 16.0))
-                        pill = QRectF(lx - 6.0, ly - 18.0, tw, 24.0)
+                        pill = QRectF(*rect_tuple)
                         painter.setPen(QPen(QColor(stroke.color if stroke.color != "rainbow" else "#38bdf8"), 1.2))
                         painter.setBrush(QColor(12, 12, 14, 210))
                         painter.drawRoundedRect(pill, 6, 6)

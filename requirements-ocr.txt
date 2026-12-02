@@ -1,3 +1,10 @@
 # Opsiyonel cevrimdisi el yazisi denklem OCR destegi (calisma zamaninda indirilmez)
-# Kurmak icin: .\.venv\Scripts\python.exe -m pip install -r requirements-ocr.txt
-rapid-latex-ocr>=0.0.10
+# Kurmak icin: setup.bat --with-ocr
+onnxruntime==1.20.1
+tokenizers==0.23.3
+PyYAML==6.0.4
+chardet==7.7.0
+requests==2.34.2
+tqdm==4.70.1
+# rapid-latex-ocr==0.0.9 paketi setup.bat --with-ocr icinde --no-deps ile kurulur
+# (opencv-contrib-python paketinin ustune ikinci bir cv2 paketi yazilmamasi icin)

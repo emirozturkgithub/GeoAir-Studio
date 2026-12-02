@@ -16,14 +16,21 @@ from .camera import CameraEngine, CameraFormat, list_cameras
 from .config import BOARD_SIZE, MODEL_PATH, TRACKING_GAP_NS
 from .drawing import StrokeEngine
 from .geometry import Fit
-from .gestures import BRIEF_LOSS_NS, GESTURE_MODES, GESTURE_MODE_LABELS, GestureEngine, PenEvent
+from .gestures import (
+    BRIEF_LOSS_NS, DEFAULT_PINCH_END, DEFAULT_PINCH_START,
+    GESTURE_MODES, GESTURE_MODE_LABELS, GestureEngine, PenEvent,
+)
 from .icons import app_logo_icon, tool_icon
-from .math_engine import EquationParseError, MathCoordinateSystem, extract_roi_bw_image, parse_equation, sample_equation
+from .math_engine import (
+    EquationParseError, MathCoordinateSystem, extract_roi_bw_image,
+    parse_equation, render_handwriting_roi_bw, sample_equation,
+)
 from .math_engine.panel import EquationPanel
 from .math_engine.worker import OcrWorker
 from .pipeline import CameraPipeline
 from .profiles import CAMERA_SIZES, PROFILES
 from .raster import GUIDE_LABELS, GUIDE_ORDER
+from .settings import DEFAULT_SETTINGS_PATH, load_settings, save_settings
 from .telemetry import ProcessMeter, Telemetry, resident_bytes
 from .toolbar import AirToolbar, THEME_ORDER, THEMES
 from .tracking import require_model
@@ -217,14 +224,38 @@ def _build_qss(light: bool) -> str:
 
 class MainWindow(QMainWindow):
     def __init__(self, camera_lookup=list_cameras, pipeline_factory=CameraPipeline,
-                 model_path=MODEL_PATH, auto_scan=True):
+                 model_path=MODEL_PATH, auto_scan=True, settings_path=DEFAULT_SETTINGS_PATH):
         super().__init__()
         self.setWindowTitle("GeoAir Studio")
         self.resize(1160, 760)
         self.camera_lookup = camera_lookup
         self.pipeline_factory = pipeline_factory
         self.model_path = model_path
-        self.gesture = GestureEngine()
+        self.settings_path = settings_path
+        self._loading_settings = True
+        saved = load_settings(settings_path) if settings_path is not None else {}
+        init_start = max(0.12, min(0.45, float(saved.get("pinch_start", DEFAULT_PINCH_START))))
+        init_end = max(init_start + 0.04, min(0.60, float(saved.get("pinch_end", DEFAULT_PINCH_END))))
+        init_sens = max(0.60, min(1.50, float(saved.get("sensitivity", 1.0))))
+        init_cutoff = max(0.30, min(8.00, float(saved.get("min_cutoff", 1.35))))
+        init_beta = max(0.00, min(0.25, float(saved.get("beta", 0.005))))
+        init_mirror = bool(saved.get("mirror", True))
+        init_gmode = saved.get("gesture_mode", "pinch")
+        if init_gmode not in GESTURE_MODES:
+            init_gmode = "pinch"
+        init_imode = saved.get("input_mode", "hybrid")
+        if init_imode not in INPUT_MODES:
+            init_imode = "hybrid"
+
+        self.gesture = GestureEngine(
+            sensitivity=init_sens,
+            mirror=init_mirror,
+            min_cutoff=init_cutoff,
+            beta=init_beta,
+            mode=init_gmode,
+            pinch_start=init_start,
+            pinch_end=init_end,
+        )
         self.drawing = StrokeEngine()
         self.drawing.color = STUDIO_COLORS[0]
         self.toolbar = AirToolbar()
@@ -238,7 +269,7 @@ class MainWindow(QMainWindow):
         self._toolbar_captured = False
         self._pointer_active = False
         self._pointer_saved_tool = None
-        self.input_mode: InputMode = "hybrid"
+        self.input_mode: InputMode = init_imode
         self.roi_mode = False
         self._roi_anchor = None
         self._roi_hand_active = False
@@ -527,16 +558,18 @@ class MainWindow(QMainWindow):
         for width, height in CAMERA_SIZES:
             self.size_select.addItem(f"{width} × {height}")
         self.mirror = QCheckBox("Aynala")
-        self.mirror.setChecked(True)
+        self.mirror.setChecked(self.gesture.mirror)
 
         self.gesture_mode_select = QComboBox()
         for mode in GESTURE_MODES:
             self.gesture_mode_select.addItem(GESTURE_MODE_LABELS[mode], mode)
+        self.gesture_mode_select.setCurrentIndex(GESTURE_MODES.index(self.gesture.mode))
         self.gesture_mode_select.currentIndexChanged.connect(self._gesture_mode_changed)
 
         self.input_mode_select = QComboBox()
         for mode in INPUT_MODES:
             self.input_mode_select.addItem(INPUT_MODE_LABELS[mode], mode)
+        self.input_mode_select.setCurrentIndex(INPUT_MODES.index(self.input_mode))
         self.input_mode_select.currentIndexChanged.connect(self._input_mode_changed)
 
         self.board_mode_select = QComboBox()
@@ -594,15 +627,21 @@ class MainWindow(QMainWindow):
         self.developer = QGroupBox("El takibi ve performans")
         dev = QGridLayout(self.developer)
         dev.setSpacing(6)
-        self.sensitivity = self._decimal(0.60, 1.50, 1.00, 0.05)
-        self.cutoff = self._decimal(0.30, 8.00, 1.35, 0.10)
-        self.beta = self._decimal(0.00, 0.25, 0.005, 0.001, 3)
+        self.pinch_start_spin = self._decimal(0.12, 0.45, self.gesture.pinch_start, 0.01, 2)
+        self.pinch_end_spin = self._decimal(0.20, 0.60, self.gesture.pinch_end, 0.01, 2)
+        self.sensitivity = self._decimal(0.60, 1.50, self.gesture.sensitivity, 0.05)
+        self.cutoff = self._decimal(0.30, 8.00, self.gesture.filter.min_cutoff, 0.10)
+        self.beta = self._decimal(0.00, 0.25, self.gesture.filter.beta, 0.001, 3)
+        self.live_ratio_label = QLabel("Canlı pinch: —")
+        self.live_ratio_label.setObjectName("MutedLabel")
         self.landmarks = QCheckBox("21 referans noktasını göster")
         self.landmarks.toggled.connect(self._landmarks_toggled)
         self.readout = QLabel()
         self.readout.setWordWrap(True)
         self.readout.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         for row_idx, (label, widget) in enumerate((
+            ("Başlangıç eşiği", self.pinch_start_spin),
+            ("Bırakma eşiği", self.pinch_end_spin),
             ("Pinch hassasiyeti", self.sensitivity),
             ("Kesim frekansı (Hz)", self.cutoff),
             ("Hıza duyarlılık (β)", self.beta),
@@ -610,8 +649,9 @@ class MainWindow(QMainWindow):
             dev.addWidget(QLabel(label), row_idx, 0)
             dev.addWidget(widget, row_idx, 1)
             widget.valueChanged.connect(self._gesture_settings)
-        dev.addWidget(self.landmarks, 3, 0, 1, 2)
-        dev.addWidget(self.readout, 4, 0, 1, 2)
+        dev.addWidget(self.live_ratio_label, 5, 0, 1, 2)
+        dev.addWidget(self.landmarks, 6, 0, 1, 2)
+        dev.addWidget(self.readout, 7, 0, 1, 2)
         drawer_layout.addWidget(self.developer)
         self.developer.hide()
         drawer_layout.addStretch(1)
@@ -654,8 +694,10 @@ class MainWindow(QMainWindow):
         self.metrics_timer = QTimer(self)
         self.metrics_timer.timeout.connect(self._metrics_tick)
 
+        self.board.mirror = self.gesture.mirror
         self.set_layout_mode("studio")
         self._sync_controls_from_drawing()
+        self._loading_settings = False
         self.statusBar().showMessage("Kamera kapalı")
         if auto_scan:
             QTimer.singleShot(0, self._scan_cameras)
@@ -888,6 +930,7 @@ class MainWindow(QMainWindow):
         self._reset_gesture()
         if self.session is not None:
             self.session.output.drain()
+        self._save_user_settings()
         self.statusBar().showMessage(f"Giriş kaynağı: {INPUT_MODE_LABELS[mode]} · {self._gesture_hint()}")
         self.board.update()
 
@@ -936,13 +979,26 @@ class MainWindow(QMainWindow):
         if abs(x1 - x0) < 12.0 or abs(y1 - y0) < 12.0:
             self.equation_panel.set_status("Seçilen alan çok küçük; biraz daha büyük bir kutu çizin.")
             return
-        self.board.cache.update(
-            self.drawing,
-            guide=self.board.guide,
-            guide_light=False,
-            camera_backdrop=False,
-        )
-        bw = extract_roi_bw_image(self.board.cache.static, roi_rect)
+        roi_kind = self.drawing.classify_roi(roi_rect)
+        if roi_kind == "graph_only":
+            msg = (
+                "Bu alan yalnızca çizilmiş grafik içeriyor; lütfen tahtaya elle yazdığın "
+                "denklemi seç (grafikten denklem bulma V0.5'te eklenecek)."
+            )
+            if not self.equation_panel.isVisible():
+                self._toggle_equation_panel()
+            self.equation_panel.set_status(msg)
+            self.statusBar().showMessage(msg)
+            return
+        if roi_kind == "empty":
+            msg = "Seçilen alanda el yazısı bulunamadı; lütfen denklemin etrafını seçin."
+            if not self.equation_panel.isVisible():
+                self._toggle_equation_panel()
+            self.equation_panel.set_status(msg)
+            self.statusBar().showMessage(msg)
+            return
+
+        bw = render_handwriting_roi_bw(self.drawing.strokes, roi_rect)
         if self._ocr_worker is not None and self._ocr_worker.isRunning():
             self._ocr_worker.wait(500)
         self.equation_panel.set_status("Yerel OCR çalışıyor…")
@@ -1061,6 +1117,33 @@ class MainWindow(QMainWindow):
         self.board.cursor = self.board.observation = None
         self.board.update()
 
+    def _save_user_settings(self):
+        if getattr(self, "_loading_settings", False) or self.settings_path is None:
+            return
+        save_settings(
+            {
+                "pinch_start": round(self.pinch_start_spin.value(), 3),
+                "pinch_end": round(self.pinch_end_spin.value(), 3),
+                "sensitivity": round(self.sensitivity.value(), 3),
+                "min_cutoff": round(self.cutoff.value(), 3),
+                "beta": round(self.beta.value(), 4),
+                "mirror": bool(self.mirror.isChecked()),
+                "gesture_mode": self.gesture.mode,
+                "input_mode": self.input_mode,
+            },
+            self.settings_path,
+        )
+
+    def _update_live_ratio_label(self):
+        if self.gesture.last_ratio is None:
+            self.live_ratio_label.setText("Canlı pinch: —")
+        else:
+            fist_tag = " [Yumruk]" if self.gesture.last_fist else ""
+            s_th, e_th = self.gesture.thresholds
+            self.live_ratio_label.setText(
+                f"Canlı pinch: {self.gesture.last_ratio:.3f} (Baş≤{s_th:.2f} / Bırak≥{e_th:.2f}){fist_tag}"
+            )
+
     def _gesture_mode_changed(self, *_):
         mode = self.gesture_mode_select.currentData()
         if not mode:
@@ -1069,6 +1152,7 @@ class MainWindow(QMainWindow):
         if self.session is not None:
             self.session.output.drain()
         self.gesture.mode = mode
+        self._save_user_settings()
         if mode == "index":
             self.statusBar().showMessage(
                 "Çizim Jesti: Tek Parmak — yalnızca işaret parmağını açık tutarak çiz."
@@ -1082,10 +1166,21 @@ class MainWindow(QMainWindow):
         self._reset_gesture()
         if self.session is not None:
             self.session.output.drain()
+        start_val = self.pinch_start_spin.value()
+        end_val = self.pinch_end_spin.value()
+        if end_val < start_val + 0.04:
+            end_val = round(min(0.60, start_val + 0.04), 2)
+            self.pinch_end_spin.blockSignals(True)
+            self.pinch_end_spin.setValue(end_val)
+            self.pinch_end_spin.blockSignals(False)
+        self.gesture.pinch_start = start_val
+        self.gesture.pinch_end = end_val
         self.gesture.mirror = self.board.mirror = self.mirror.isChecked()
         self.gesture.sensitivity = self.sensitivity.value()
         self.gesture.filter.min_cutoff = self.cutoff.value()
         self.gesture.filter.beta = self.beta.value()
+        self._save_user_settings()
+        self._update_live_ratio_label()
 
     def _sync_controls_from_drawing(self):
         tool_labels = {
@@ -1361,6 +1456,7 @@ class MainWindow(QMainWindow):
                     and self.drawing.tool != "pointer"
                 )
             )
+            self._update_live_ratio_label()
             render = True
         if not observations and self.toolbar.hovered_id is not None and (
             self.last_observation_wall_ns is None
@@ -1497,6 +1593,7 @@ class MainWindow(QMainWindow):
         duration = lambda n: f"{n:.2f}" if n is not None else "—"
         overwritten = self.session.frames.overwritten if self.session is not None else 0
         hand = self.board.observation is not None and self.board.observation.detected
+        self._update_live_ratio_label()
         self.readout.setText(
             f"Kamera {data['capture_fps']:.1f} FPS · Takip {data['tracking_fps']:.1f} FPS · "
             f"Render {data['render_fps']:.1f} FPS · El {'algılandı' if hand else 'algılanmadı'}\n"

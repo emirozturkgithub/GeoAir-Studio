@@ -5,7 +5,7 @@ GeoAir Studio, başparmağınla işaret parmağını birleştirerek veya yalnız
 ## Windows kurulumu
 
 1. Arşivi bir klasöre çıkar. [Python 3.12 x64](https://www.python.org/downloads/windows/) kurulu olmalı (`setup.bat` eksikse `winget` ile otomatik kurulum da önerir).
-2. Proje klasöründe `setup.bat` çalıştır. Betik yerel bir `.venv` oluşturur, sabitlenmiş paketleri kurar ve yaklaşık 7,5 MiB boyutundaki Google modelini indirip SHA-256 ile doğrular.
+2. Proje klasöründe `setup.bat` çalıştır (isteğe bağlı yerel denklem OCR ağırlıkları için `setup.bat --with-ocr` kullanabilirsin). Betik yerel bir `.venv` oluşturur, sabitlenmiş paketleri kurar ve yaklaşık 7,5 MiB boyutundaki Google modelini indirip SHA-256 ile doğrular.
 3. `run.bat` dosyasını aç. İlk açılışta seçicinin dolmasını bekle, ardından **Kamerayı aç** düğmesine bas.
 4. Elini kameraya göster ve parmaklarını ayır. İmleci görmek için işaret parmağını hareket ettir. Yazmak için parmak uçlarını birleştir (veya **Çizim Jesti** olarak **Tek Parmak** modunu seçip yalnızca işaret parmağını aç), durmak için bırak.
    - İmleç **gezinirken** içi boş halka, **çizim aktifken** içi aktif kalem rengiyle dolu parlak nokta olarak görünür.
@@ -60,7 +60,8 @@ Kurulumdan sonra internet bağlantısını keserek de kullanabilirsin. Python 3.
 ## Fare, Grafik Kalemi ve Matematik Motoru
 
 - **Doğrudan Fare & Stylus Girişi (`I`):** `Hibrit`, `Yalnızca Fare/Kalem` (kamera kapalıyken sıfır gecikmeyle) ve `Yalnızca Kamera` modları arasından seçim yapılabilir. Grafik kaleminin arka silgi ucu (`PointerType.Eraser`) otomatik silgi olarak çalışır; fare ve el takibi aynı anda çakışmaz ve araç çubuğu tıklamaları tuvale sızmaz.
-- **Denklem → Grafik (`M` ve `R`):** [math_engine](src/geoair/math_engine/__init__.py) paketi `SymPy` tabanlı güvenli ayrıştırma (`eval()` yok, örtük çarpma ve LaTeX `\frac`, `\sqrt`, `sin/cos/tan/cot/ln/exp` desteği) ile `1/x` ve `tan(x)` gibi asimptotları bölerek grafiği tahtaya çizer; `R` ile seçilen alandan opsiyonel yerel çevrimdışı OCR çalıştırılabilir ([requirements-ocr.txt](requirements-ocr.txt)).
+- **Denklem → Grafik (`M` ve `R`):** [math_engine](src/geoair/math_engine/__init__.py) paketi `SymPy` tabanlı güvenli ayrıştırma (`eval()` yok, örtük çarpma ve LaTeX `\frac`, `\sqrt`, `sin/cos/tan/cot/ln/exp` desteği) ile `1/x` ve `tan(x)` gibi asimptotları bölerek grafiği tahtaya çizer; çakışan denklem etiketleri otomatik olarak boş yuvalara hizalanır. `R` ile seçilen alanda yalnızca el yazısı çizgileri okunur ve grafik seçimi korunur (`setup.bat --with-ocr` ile çevrimdışı `rapid-latex-ocr==0.0.9` ağırlıkları `assets/models/latex_ocr/` altına kurulabilir).
+- **Yumruk Koruması & Kalıcı Eşik Ayarı:** Kapalı yumrukta yanlış çizim engellenir; Geliştirici Paneli’nden anlık `pinch_ratio` canlı izlenebilir ve ayrı **Başlangıç / Bırakma eşikleri** yerel JSON yapılandırmasına kaydedilir.
 
 | Profil | İstenen kamera biçimi | Takip girdisi en fazla | Önizleme zamanlayıcısı |
 | --- | --- | --- | --- |

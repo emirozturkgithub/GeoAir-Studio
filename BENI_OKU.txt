@@ -16,6 +16,8 @@ calisir; goruntuler disariya gonderilmez.
    (Onemli: Dogrudan ZIP dosyasinin icinden calistirmayin.)
 
 2) Cikardiginiz klasorde "setup.bat" dosyasina cift tiklayin.
+   (Opsiyonel cevrimdisi el yazisi denklem OCR destegini de kurmak
+   isterseniz komut isteminden "setup.bat --with-ocr" calistirin.)
    - Uygulama icin Python 3.12 (64-bit) gereklidir.
    - Bilgisayarinizda Python 3.12 (64-bit) yoksa setup.bat size
      winget ile otomatik kurulum sorar: kurmak icin "E" tusuna basin.
@@ -100,8 +102,10 @@ Ust basliktan veya klavyeden "V" tusuna basarak 3 mod arasinda gecin:
 - Denklem -> Grafik (M ve R tuslari):
   "M" veya arac cubugundaki "f(x)" ile denklem panelini acip
   `x^2 - 4`, `2sin(x)`, `\frac{1}{x}` gibi ifadelerin grafigini
-  cizdirebilirsiniz. "R" tusu ile yazili denklemi secip cevrimdisi
-  OCR deneyebilirsiniz (OCR kurulu degilse elle yazim her zaman aktiftir).
+  cizdirebilirsiniz. "R" tusu ile yazili denklemin etrafina kutu
+  secip cevrimdisi OCR deneyebilirsiniz (yalnizca grafik secilirse
+  uygulama uyari verir; OCR kurulu degilse "setup.bat --with-ocr" ile
+  kurulur veya elle yazim her zaman aktiftir).
 
 
 5. KLAVYE KISAYOLLARI

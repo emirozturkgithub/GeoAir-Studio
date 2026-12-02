@@ -1,7 +1,20 @@
 from dataclasses import dataclass
 from importlib.util import find_spec
+from pathlib import Path
 
 import numpy as np
+
+from ..config import BOARD_SIZE, ROOT
+from ..raster import draw_samples, draw_shape, pen_for
+
+OCR_MODEL_DIR = ROOT / "assets" / "models" / "latex_ocr"
+OCR_MODEL_FILES = (
+    "image_resizer.onnx",
+    "encoder.onnx",
+    "decoder.onnx",
+    "tokenizer.json",
+)
+_OCR_CACHE: dict[Path, object] = {}
 
 
 @dataclass(frozen=True)
@@ -9,6 +22,21 @@ class OcrResult:
     text: str
     ok: bool
     message: str
+
+
+def is_ocr_ready(model_dir: Path = OCR_MODEL_DIR) -> tuple[bool, str]:
+    if find_spec("rapid_latex_ocr") is None:
+        return (
+            False,
+            "Yerel OCR paketi kurulu değil. Kurmak için: setup.bat --with-ocr (veya denklemi elle yazın).",
+        )
+    missing = [name for name in OCR_MODEL_FILES if not (model_dir / name).is_file() or (model_dir / name).stat().st_size <= 0]
+    if missing:
+        return (
+            False,
+            "Yerel OCR model ağırlıkları eksik. Kurmak için: setup.bat --with-ocr (veya denklemi elle yazın).",
+        )
+    return True, ""
 
 
 def extract_roi_bw_image(layer_image, roi_rect: tuple[float, float, float, float]) -> np.ndarray:
@@ -29,10 +57,9 @@ def extract_roi_bw_image(layer_image, roi_rect: tuple[float, float, float, float
 
     cropped = layer_image.copy(crop_rect)
     rgb_img = QImage(cropped.size(), QImage.Format.Format_RGBA8888)
-    rgb_img.fill(QColor(255, 255, 255, 255))
+    rgb_img.fill(QColor(0, 0, 0, 255))
     painter = QPainter(rgb_img)
     try:
-        # Render any bright ink strokes over dark, then convert to dark ink on white paper
         painter.fillRect(rgb_img.rect(), QColor(0, 0, 0, 255))
         painter.drawImage(0, 0, cropped)
     finally:
@@ -51,7 +78,7 @@ def extract_roi_bw_image(layer_image, roi_rect: tuple[float, float, float, float
 
     bw = np.where(ink_mask, 0, 255).astype(np.uint8)
     ys, xs = np.where(ink_mask)
-    pad = 12
+    pad = 14
     by0 = max(0, int(ys.min()) - pad)
     by1 = min(bw.shape[0], int(ys.max()) + pad + 1)
     bx0 = max(0, int(xs.min()) - pad)
@@ -59,38 +86,90 @@ def extract_roi_bw_image(layer_image, roi_rect: tuple[float, float, float, float
     return np.ascontiguousarray(bw[by0:by1, bx0:bx1], dtype=np.uint8)
 
 
-def recognize_equation_image(bw_image: np.ndarray) -> OcrResult:
-    """Run local offline equation OCR if installed; never downloads models at runtime."""
+def render_handwriting_roi_bw(
+    strokes,
+    roi_rect: tuple[float, float, float, float],
+    board_size: tuple[int, int] = BOARD_SIZE,
+) -> np.ndarray:
+    """Render only freehand/user strokes inside roi_rect onto a clean black-on-white uint8 array."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage, QPainter
+
+    layer = QImage(*board_size, QImage.Format.Format_ARGB32_Premultiplied)
+    layer.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(layer)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for stroke in strokes:
+            if getattr(stroke, "is_graph", False):
+                continue
+            if stroke.shape is not None:
+                draw_shape(
+                    painter,
+                    stroke.shape,
+                    stroke.samples[0].point,
+                    stroke.samples[-1].point,
+                    "#ffffff",
+                    max(4, stroke.width),
+                    "marker",
+                    stroke.samples,
+                    getattr(stroke, "angle", 0.0),
+                )
+            else:
+                draw_samples(
+                    painter,
+                    stroke.samples,
+                    pen_for("#ffffff", max(4, stroke.width)),
+                    color="#ffffff",
+                    width=max(4, stroke.width),
+                    pen_type="marker",
+                )
+    finally:
+        painter.end()
+    return extract_roi_bw_image(layer, roi_rect)
+
+
+def recognize_equation_image(
+    bw_image: np.ndarray,
+    model_dir: Path = OCR_MODEL_DIR,
+) -> OcrResult:
+    """Run strictly local offline LaTeX OCR; never triggers network downloads at runtime."""
     if bw_image is None or bw_image.size == 0 or not np.any(bw_image < 128):
         return OcrResult(
             text="",
             ok=False,
-            message="Seçilen alanda okunabilir çizim bulunamadı.",
+            message="Seçilen alanda okunabilir el yazısı bulunamadı.",
         )
 
-    if find_spec("rapid_latex_ocr") is None:
-        return OcrResult(
-            text="",
-            ok=False,
-            message="Çevrimdışı OCR paketi (rapid-latex-ocr) kurulu değil; denklemi kutuya elle yazabilirsin.",
-        )
+    ready, reason = is_ocr_ready(model_dir)
+    if not ready:
+        return OcrResult(text="", ok=False, message=reason)
 
     try:
         from io import BytesIO
         from PIL import Image
-        from rapid_latex_ocr import LatexOCR
+        from rapid_latex_ocr import LaTeXOCR
+
+        engine = _OCR_CACHE.get(model_dir)
+        if engine is None:
+            engine = LaTeXOCR(
+                image_resizer_path=str(model_dir / "image_resizer.onnx"),
+                encoder_path=str(model_dir / "encoder.onnx"),
+                decoder_path=str(model_dir / "decoder.onnx"),
+                tokenizer_json=str(model_dir / "tokenizer.json"),
+            )
+            _OCR_CACHE[model_dir] = engine
 
         buf = BytesIO()
         Image.fromarray(bw_image).save(buf, format="PNG")
-        model = LatexOCR()
-        result, _ = model(buf.getvalue())
+        result, _ = engine(buf.getvalue())
         text = str(result).strip()
         if not text:
             return OcrResult(text="", ok=False, message="Denklem okunamadı; elle düzenleyin.")
-        return OcrResult(text=text, ok=True, message="Denklem OCR ile okundu.")
+        return OcrResult(text=text, ok=True, message="Denklem yerel OCR ile okundu.")
     except Exception as error:
         return OcrResult(
             text="",
             ok=False,
-            message=f"Yerel OCR çalıştırılamadı ({error}); elle denklem yazabilirsiniz.",
+            message=f"Yerel OCR çalıştırılamadı ({error}); denklemi elle yazabilirsiniz.",
         )

@@ -1,10 +1,17 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+set "WITH_OCR="
+:parse_args
+if "%~1"=="" goto args_done
 if /i "%~1"=="--no-pause" set "GEOAIR_NO_PAUSE=1"
+if /i "%~1"=="--with-ocr" set "WITH_OCR=1"
+shift
+goto parse_args
+:args_done
 set "VENV_PY=.venv\Scripts\python.exe"
 
-echo GeoAir Studio v0.4 kurulumu baslatiliyor...
+echo GeoAir Studio v0.4.1 kurulumu baslatiliyor...
 echo.
 
 if exist "%VENV_PY%" goto install
@@ -64,6 +71,21 @@ if errorlevel 1 goto failed
 echo El takip modeli indiriliyor ve dogrulaniyor...
 "%VENV_PY%" tools\install_model.py
 if errorlevel 1 goto failed
+
+if defined WITH_OCR (
+    echo Opsiyonel yerel OCR paketleri kuruluyor...
+    "%VENV_PY%" -m pip install --disable-pip-version-check --only-binary=:all: -r requirements-ocr.txt
+    if errorlevel 1 goto failed
+    "%VENV_PY%" -m pip check
+    if errorlevel 1 goto failed
+    "%VENV_PY%" -m pip install --disable-pip-version-check --no-deps --only-binary=:all: rapid-latex-ocr==0.0.9
+    if errorlevel 1 goto failed
+    "%VENV_PY%" -c "import cv2, onnxruntime, rapid_latex_ocr"
+    if errorlevel 1 goto failed
+    echo Yerel LaTeX OCR agirliklari indiriliyor...
+    "%VENV_PY%" tools\install_ocr_model.py
+    if errorlevel 1 goto failed
+)
 
 echo.
 echo Kurulum bitti. GeoAir Studio icin run.bat dosyasini ac.

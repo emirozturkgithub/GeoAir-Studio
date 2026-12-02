@@ -109,7 +109,31 @@ class MathEngineCoreTests(unittest.TestCase):
             img[20:40, 30:90] = 0
             res = recognize_equation_image(img)
             self.assertFalse(res.ok)
-            self.assertIn("kurulu değil", res.message)
+            self.assertIn("setup.bat --with-ocr", res.message)
+
+    def test_multiple_parabola_labels_do_not_overlap(self):
+        from geoair.raster import layout_label_rects
+
+        coords = MathCoordinateSystem(BOARD_SIZE, (-10.0, 10.0))
+        drawing = StrokeEngine()
+        for eq in ("x^2", "x^2 - 4"):
+            branches = sample_equation(parse_equation(eq), coords)
+            drawing.add_graph_strokes(
+                branches,
+                label=f"y = {eq}",
+                label_point=(650.0, 300.0),
+            )
+
+        rects = layout_label_rects(drawing.strokes)
+        self.assertEqual(len(rects), 2)
+        a, b = list(rects.values())
+        overlaps = not (
+            a[0] + a[2] <= b[0]
+            or b[0] + b[2] <= a[0]
+            or a[1] + a[3] <= b[1]
+            or b[1] + b[3] <= a[1]
+        )
+        self.assertFalse(overlaps, f"Labels overlapped: {a} vs {b}")
 
 
 @unittest.skipUnless(find_spec("PySide6"), "PySide6-Essentials kurulu değil.")
@@ -142,12 +166,85 @@ class MathAndPointerQtTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0].text, "x^2 + 1")
 
+    def test_offline_ocr_with_blocked_network(self):
+        import inspect
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import numpy as np
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QColor, QFont, QImage, QPainter
+        import rapid_latex_ocr
+        from geoair.math_engine.ocr import OCR_MODEL_FILES, _OCR_CACHE, is_ocr_ready
+
+        # 1. Verify LaTeXOCR constructor accepts explicit local file paths (zero runtime download)
+        sig = inspect.signature(rapid_latex_ocr.LaTeXOCR.__init__)
+        for param in ("image_resizer_path", "encoder_path", "decoder_path", "tokenizer_json"):
+            self.assertIn(param, sig.parameters)
+
+        img = QImage(280, 96, QImage.Format.Format_Grayscale8)
+        img.fill(QColor(255, 255, 255))
+        painter = QPainter(img)
+        try:
+            painter.setPen(QColor(0, 0, 0))
+            painter.setFont(QFont("Times New Roman", 34))
+            painter.drawText(img.rect(), Qt.AlignmentFlag.AlignCenter, "2x + 3")
+        finally:
+            painter.end()
+
+        arr = np.frombuffer(img.constBits(), dtype=np.uint8).reshape((img.height(), img.bytesPerLine()))
+        bw = np.ascontiguousarray(arr[:, :img.width()], dtype=np.uint8)
+
+        def _block_network(*_args, **_kwargs):
+            raise OSError("Network blocked in offline test")
+
+        # 2. Missing local weights must fail gracefully offline and point to setup.bat --with-ocr
+        with TemporaryDirectory() as empty_dir, patch("socket.socket", side_effect=_block_network):
+            res_missing = recognize_equation_image(bw, model_dir=Path(empty_dir))
+            self.assertFalse(res_missing.ok)
+            self.assertIn("setup.bat --with-ocr", res_missing.message)
+
+        # 3. Local weights present -> runs offline (real weights if installed, mocked session otherwise)
+        ready, _ = is_ocr_ready()
+        if ready:
+            with patch("socket.socket", side_effect=_block_network):
+                res = recognize_equation_image(bw)
+            self.assertTrue(res.ok, res.message)
+            self.assertTrue(any(ch in res.text for ch in ("2", "x", "3")), f"Unexpected OCR output: {res.text!r}")
+        else:
+            with TemporaryDirectory() as model_tmp:
+                mdir = Path(model_tmp)
+                for fname in OCR_MODEL_FILES:
+                    (mdir / fname).write_bytes(b"stub")
+                calls = []
+
+                class FakeLaTeXOCR:
+                    def __init__(self, **kw):
+                        calls.append(kw)
+
+                    def __call__(self, _png_bytes):
+                        return "2x + 3", 0.02
+
+                _OCR_CACHE.pop(mdir, None)
+                try:
+                    with patch("socket.socket", side_effect=_block_network), patch.object(
+                        rapid_latex_ocr, "LaTeXOCR", FakeLaTeXOCR
+                    ):
+                        res1 = recognize_equation_image(bw, model_dir=mdir)
+                        res2 = recognize_equation_image(bw, model_dir=mdir)
+                    self.assertTrue(res1.ok)
+                    self.assertEqual(res1.text, "2x + 3")
+                    self.assertEqual(res2.text, "2x + 3")
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(Path(calls[0]["encoder_path"]).parent, mdir)
+                finally:
+                    _OCR_CACHE.pop(mdir, None)
+
     def test_pointer_only_draws_offline_toolbar_consumes_and_mutual_lock(self):
         from PySide6.QtCore import QPointF, Qt
         from PySide6.QtGui import QMouseEvent, QPointingDevice, QTabletEvent
         from geoair.ui import MainWindow
 
-        window = MainWindow(auto_scan=False)
+        window = MainWindow(auto_scan=False, settings_path=None)
         try:
             window.resize(1280, 760)
             window.set_layout_mode("odak")
@@ -261,5 +358,16 @@ class MathAndPointerQtTests(unittest.TestCase):
             self.assertEqual(window.tool.text(), "İmleç")
             window.gesture_mode_select.setCurrentIndex(1)
             self.assertIn("işaret parmağını", window._gesture_hint())
+
+            # 7. ROI graph-only protection: selecting only plotted graph shows clear warning & skips OCR
+            window.drawing.clear()
+            window.equation_panel.input_edit.setText("x^2")
+            window.equation_panel.plot_btn.click()
+            graph_pt = window.drawing.strokes[0].samples[len(window.drawing.strokes[0].samples) // 2].point
+            roi = (graph_pt[0] - 40.0, graph_pt[1] - 40.0, graph_pt[0] + 40.0, graph_pt[1] + 40.0)
+            with patch("geoair.ui.OcrWorker") as mock_worker:
+                window._run_roi_ocr(roi)
+                mock_worker.assert_not_called()
+            self.assertIn("grafik içeriyor", window.equation_panel.status_label.text())
         finally:
             window.close()

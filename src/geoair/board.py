@@ -283,6 +283,18 @@ class Board(QWidget):
             painter.setBrush(QColor("#47dfcb"))
             for point in points:
                 painter.drawEllipse(point, 2, 2)
+        if self.roi_mode and self.roi_rect is None:
+            painter.save()
+            hint_rect = QRectF((BOARD_SIZE[0] - 250.0) / 2, 16.0, 250.0, 30.0)
+            painter.setPen(QPen(QColor("#38bdf8"), 1.4))
+            painter.setBrush(QColor(12, 12, 14, 224))
+            painter.drawRoundedRect(hint_rect, 15, 15)
+            font = QFont("Segoe UI", 9)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(QColor("#fafafa"))
+            painter.drawText(hint_rect, Qt.AlignmentFlag.AlignCenter, "El yazısı denklemi seç")
+            painter.restore()
         if self.roi_rect is not None:
             rx0, ry0, rx1, ry1 = self.roi_rect
             rect = QRectF(QPointF(rx0, ry0), QPointF(rx1, ry1)).normalized()
@@ -292,11 +304,18 @@ class Board(QWidget):
             painter.setPen(pen)
             painter.setBrush(QColor(56, 189, 248, 32))
             painter.drawRoundedRect(rect, 6, 6)
+            badge_w, badge_h = 166.0, 24.0
+            badge_x = max(8.0, min(BOARD_SIZE[0] - badge_w - 8.0, rect.left()))
+            badge_y = rect.top() - badge_h - 6.0 if rect.top() >= badge_h + 12.0 else rect.top() + 6.0
+            badge_rect = QRectF(badge_x, badge_y, badge_w, badge_h)
+            painter.setPen(QPen(QColor("#38bdf8"), 1.2))
+            painter.setBrush(QColor(12, 12, 14, 226))
+            painter.drawRoundedRect(badge_rect, 6, 6)
             font = QFont("Segoe UI", 9)
             font.setBold(True)
             painter.setFont(font)
             painter.setPen(QColor("#fafafa"))
-            painter.drawText(rect.adjusted(6, 4, -6, -4), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft, "OCR Alanı")
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, "El yazısı denklemi seç")
             painter.restore()
         if self.cursor is not None:
             draw_cursor(

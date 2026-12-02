@@ -3,7 +3,7 @@ from typing import Literal
 
 from .config import BOARD_SIZE, TRACKING_GAP_NS, Point
 from .filtering import OneEuroFilter
-from .geometry import Fit, distance, finger_posture, pinch_ratio
+from .geometry import Fit, distance, finger_posture, is_fist, pinch_ratio
 from .observations import HandObservation
 
 EventKind = Literal["begin", "point", "end"]
@@ -20,6 +20,8 @@ BRIEF_LOSS_NS = 80_000_000
 MAX_BRIEF_LOSS_FRAMES = 2
 JUMP_LIMIT = 0.12 * max(BOARD_SIZE)
 REAPPEAR_RESET_LIMIT = 0.10 * max(BOARD_SIZE)
+DEFAULT_PINCH_START = 0.26
+DEFAULT_PINCH_END = 0.36
 
 
 @dataclass(frozen=True)
@@ -39,17 +41,23 @@ class GestureEngine:
         min_cutoff: float = 1.35,
         beta: float = 0.005,
         mode: GestureMode = "pinch",
+        pinch_start: float = DEFAULT_PINCH_START,
+        pinch_end: float = DEFAULT_PINCH_END,
     ):
         self.filter = OneEuroFilter(min_cutoff, beta)
         self.mirror = mirror
         self.sensitivity = sensitivity
+        self.pinch_start = pinch_start
+        self.pinch_end = pinch_end
         self.mode: GestureMode = mode if mode in GESTURE_MODES else "pinch"
         self.active = False
         self.reset()
 
     @property
     def thresholds(self):
-        return 0.30 * self.sensitivity, 0.43 * self.sensitivity
+        start = self.pinch_start * self.sensitivity
+        end = max(start + 0.04, self.pinch_end * self.sensitivity)
+        return start, end
 
     def reset(self, time_ns: int = 0) -> tuple[PenEvent, ...]:
         events = (PenEvent("end", time_ns),) if self.active else ()
@@ -60,6 +68,8 @@ class GestureEngine:
         self.cursor = None
         self.prev_ratio = None
         self.prev_ratio_time_ns = None
+        self.last_ratio = None
+        self.last_fist = False
         self.prev_cursor = None
         self.prev_raw_cursor = None
         self._loss_since = None
@@ -72,6 +82,8 @@ class GestureEngine:
         self.cursor = None
         self.close_since = self.close_point = None
         self._open_streak = 0
+        self.last_ratio = None
+        self.last_fist = False
         if self._loss_since is None:
             self._loss_since = time_ns
         self._loss_frames += 1
@@ -172,6 +184,9 @@ class GestureEngine:
             return events
 
         assert ratio is not None
+        self.last_ratio = ratio
+        fist = is_fist(observation.landmarks, aspect, observation.depths)
+        self.last_fist = fist
         start, end = self.thresholds
         dr = (ratio - self.prev_ratio) if self.prev_ratio is not None else 0.0
         dt_s = (
@@ -183,14 +198,21 @@ class GestureEngine:
         opening_step = (
             self.prev_ratio is not None
             and ratio >= start + 0.65 * (end - start)
-            and dr >= 0.04
-            and opening_rate >= 1.4
+            and dr >= 0.025
+            and opening_rate >= 1.2
         )
         self._open_streak = self._open_streak + 1 if opening_step else 0
         fast_opening = self._open_streak >= 2
         opening_tendency = (ratio > start) or (self.prev_ratio is not None and dr >= 0.03)
 
-        if not self.armed:
+        if fist:
+            self.close_since = self.close_point = None
+            self._open_streak = 0
+            if self.active:
+                self.active = False
+                self.open_since = None
+                events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
+        elif not self.armed:
             self.armed = ratio >= end
         elif self.active:
             if ratio >= end or fast_opening or (jump_dist > JUMP_LIMIT and opening_tendency):

@@ -80,13 +80,13 @@ def _pose_obs(
 
 class FastReleaseAndDepthTests(unittest.TestCase):
     def test_fast_release_on_threshold_and_opening_velocity(self):
-        # 1. Instant cut when ratio reaches end threshold
+        # 1. Instant cut when ratio reaches tightened end threshold (0.36)
         engine = GestureEngine()
         for ms, ratio in ((0, 0.7), (10, 0.18), (38, 0.18)):
             engine.update(_pinch_obs(ms, ratio))
         self.assertTrue(engine.active)
 
-        end_ev = engine.update(_pinch_obs(54, 0.44))
+        end_ev = engine.update(_pinch_obs(54, 0.37))
         self.assertEqual([e.kind for e in end_ev], ["end"])
         self.assertTrue(end_ev[0].opening)
         self.assertFalse(engine.active)
@@ -96,21 +96,95 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         for ms, ratio in ((0, 0.7), (10, 0.18), (38, 0.18)):
             engine2.update(_pinch_obs(ms, ratio))
         self.assertTrue(engine2.active)
-        spike_ev = engine2.update(_pinch_obs(54, 0.39))
+        spike_ev = engine2.update(_pinch_obs(54, 0.34))
         self.assertEqual([e.kind for e in spike_ev], ["point"])
         self.assertTrue(engine2.active)
-        recover_ev = engine2.update(_pinch_obs(70, 0.20))
+        recover_ev = engine2.update(_pinch_obs(70, 0.19))
         self.assertEqual([e.kind for e in recover_ev], ["point"])
         self.assertTrue(engine2.active)
 
         # 3. Two consecutive fast-opening frames cut cleanly below hard end threshold
-        ev_open1 = engine2.update(_pinch_obs(86, 0.386))
+        ev_open1 = engine2.update(_pinch_obs(86, 0.326))
         self.assertEqual([e.kind for e in ev_open1], ["point"])
         self.assertTrue(engine2.active)
-        ev_open2 = engine2.update(_pinch_obs(102, 0.427))
+        ev_open2 = engine2.update(_pinch_obs(102, 0.354))
         self.assertEqual([e.kind for e in ev_open2], ["end"])
         self.assertTrue(ev_open2[0].opening)
         self.assertFalse(engine2.active)
+
+    def test_fist_guard_blocks_draw_and_5_open_carry_fist_return_leaves_only_5(self):
+        from geoair.geometry import is_fist
+
+        def _pinch_skel(ms, x, y, pinched=True, fist=False):
+            obs = _pose_obs(
+                ms,
+                index_ext=not fist,
+                middle_ext=not fist,
+                ring_ext=not fist,
+                pinky_ext=not fist,
+                x=x,
+                y=y + 0.38,
+            )
+            pts = list(obs.landmarks)
+            if pinched or fist:
+                # Place thumb tip close to index tip (simulates touching thumb in pinch or fist)
+                pts[4] = (pts[8][0] + 0.015, pts[8][1])
+            else:
+                pts[4] = (pts[8][0] - 0.12, pts[8][1] + 0.06)
+            return HandObservation(ms * 1_000_000, BOARD_SIZE, tuple(pts))
+
+        fist_sample = _pinch_skel(0, 0.3, 0.4, pinched=True, fist=True)
+        self.assertTrue(is_fist(fist_sample.landmarks, 16 / 9))
+
+        engine, strokes = GestureEngine(mirror=False), StrokeEngine()
+
+        def step(obs):
+            for ev in engine.update(obs):
+                strokes.handle(ev, engine.thresholds[0])
+
+        # Arm with open hand
+        step(_pinch_skel(0, 0.25, 0.25, pinched=False, fist=False))
+        # Draw digit '5' with pinched extended index
+        pts_5 = [
+            (0.28, 0.25), (0.24, 0.25), (0.24, 0.34),
+            (0.29, 0.36), (0.29, 0.44), (0.23, 0.46),
+        ]
+        t = 10
+        step(_pinch_skel(t, pts_5[0][0], pts_5[0][1], pinched=True, fist=False))
+        t += 30
+        for px, py in pts_5:
+            step(_pinch_skel(t, px, py, pinched=True, fist=False))
+            t += 25
+        self.assertTrue(engine.active)
+
+        # Open fingers ("C" / release) and carry hand right
+        step(_pinch_skel(t, 0.45, 0.40, pinched=False, fist=False))
+        self.assertFalse(engine.active)
+        t += 30
+        step(_pinch_skel(t, 0.65, 0.40, pinched=False, fist=False))
+        t += 30
+
+        # Make a fist (thumb near curled index tip -> small 2D ratio!) and sweep left
+        for fx in (0.60, 0.48, 0.35, 0.22):
+            step(_pinch_skel(t, fx, 0.42, pinched=True, fist=True))
+            self.assertFalse(engine.active)
+            t += 30
+
+        # Only the original '5' stroke exists — zero drag or fist smear lines
+        self.assertEqual(len(strokes.strokes), 1)
+        self.assertIsNone(strokes.active)
+
+        # Also: curling into a fist mid-stroke ends the stroke immediately
+        step(_pinch_skel(t, 0.25, 0.25, pinched=False, fist=False))
+        t += 20
+        step(_pinch_skel(t, 0.25, 0.25, pinched=True, fist=False))
+        t += 30
+        step(_pinch_skel(t, 0.28, 0.25, pinched=True, fist=False))
+        self.assertTrue(engine.active)
+        t += 20
+        step(_pinch_skel(t, 0.30, 0.26, pinched=True, fist=True))
+        self.assertFalse(engine.active)
+        self.assertEqual(len(strokes.strokes), 2)
 
     def test_brief_single_frame_dropout_bridges_without_breaking_stroke(self):
         engine = GestureEngine(mirror=False)
@@ -404,7 +478,7 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
     def test_ui_gesture_mode_selector_switches_engine_mode(self):
         from geoair.ui import MainWindow
 
-        window = MainWindow(auto_scan=False)
+        window = MainWindow(auto_scan=False, settings_path=None)
         try:
             self.assertEqual(window.gesture.mode, "pinch")
             window.gesture_mode_select.setCurrentIndex(1)
@@ -413,6 +487,36 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
             self.assertEqual(window.gesture.mode, "pinch")
         finally:
             window.close()
+
+    def test_persistent_separate_pinch_thresholds_and_live_ratio_readout(self):
+        from geoair.ui import MainWindow
+
+        with TemporaryDirectory() as directory:
+            cfg = Path(directory) / "geoair_settings.json"
+            w1 = MainWindow(auto_scan=False, settings_path=cfg)
+            try:
+                w1.pinch_start_spin.setValue(0.24)
+                w1.pinch_end_spin.setValue(0.35)
+                self.assertEqual(w1.gesture.thresholds, (0.24, 0.35))
+                self.assertTrue(cfg.is_file())
+
+                # Live ratio readout updates on pinch evaluation
+                obs = _pinch_obs(100, 0.29)
+                w1.gesture.update(obs)
+                w1._update_live_ratio_label()
+                self.assertIn("0.290", w1.live_ratio_label.text())
+            finally:
+                w1.close()
+
+            # Reload in a fresh MainWindow -> persisted start & end must restore
+            w2 = MainWindow(auto_scan=False, settings_path=cfg)
+            try:
+                self.assertAlmostEqual(w2.pinch_start_spin.value(), 0.24, places=2)
+                self.assertAlmostEqual(w2.pinch_end_spin.value(), 0.35, places=2)
+                self.assertAlmostEqual(w2.gesture.thresholds[0], 0.24, places=2)
+                self.assertAlmostEqual(w2.gesture.thresholds[1], 0.35, places=2)
+            finally:
+                w2.close()
 
     def test_toolbar_dwell_does_not_complete_without_tracking_data(self):
         from geoair.camera import Camera
@@ -455,7 +559,7 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
             def join(self, _):
                 return True
 
-        window = MainWindow(pipeline_factory=FakePipeline, auto_scan=False)
+        window = MainWindow(pipeline_factory=FakePipeline, auto_scan=False, settings_path=None)
         try:
             window.set_layout_mode("odak")
             window.camera_select.addItem("Test", Camera(0, "DSHOW"))

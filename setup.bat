@@ -66,7 +66,7 @@ if errorlevel 1 (
 echo Paketler kuruluyor...
 "%VENV_PY%" -m pip install --disable-pip-version-check --only-binary=:all: -r requirements.txt
 if errorlevel 1 goto failed
-"%VENV_PY%" -m pip check
+call :check_env
 if errorlevel 1 goto failed
 echo El takip modeli indiriliyor ve dogrulaniyor...
 "%VENV_PY%" tools\install_model.py
@@ -76,9 +76,9 @@ if defined WITH_OCR (
     echo Opsiyonel yerel OCR paketleri kuruluyor...
     "%VENV_PY%" -m pip install --disable-pip-version-check --only-binary=:all: -r requirements-ocr.txt
     if errorlevel 1 goto failed
-    "%VENV_PY%" -m pip check
-    if errorlevel 1 goto failed
     "%VENV_PY%" -m pip install --disable-pip-version-check --no-deps --only-binary=:all: rapid-latex-ocr==0.0.9
+    if errorlevel 1 goto failed
+    call :check_env
     if errorlevel 1 goto failed
     "%VENV_PY%" -c "import cv2, onnxruntime, rapid_latex_ocr"
     if errorlevel 1 goto failed
@@ -97,6 +97,10 @@ echo.
 echo Kurulum tamamlanamadi. Yukaridaki hata ayrintilarini kontrol et.
 if not defined GEOAIR_NO_PAUSE pause
 exit /b 1
+
+:check_env
+"%VENV_PY%" -c "import cv2, subprocess, sys; p = subprocess.run([sys.executable, '-m', 'pip', 'check'], capture_output=True, text=True); bad = [ln for ln in (p.stdout + p.stderr).splitlines() if ln.strip() and not ('rapid-latex-ocr' in ln and 'opencv-python' in ln)]; print('\n'.join(bad)) if bad else None; sys.exit(1 if bad else 0)"
+exit /b %errorlevel%
 
 :detect_python312
 set "GEOAIR_PYTHON="

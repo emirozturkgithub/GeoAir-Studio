@@ -8,6 +8,7 @@ class HandObservation:
     time_ns: int
     frame_size: tuple[int, int]
     landmarks: tuple[Point, ...] = ()
+    depths: tuple[float, ...] = ()
 
     @property
     def detected(self) -> bool:

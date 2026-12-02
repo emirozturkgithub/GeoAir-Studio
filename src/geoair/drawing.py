@@ -10,6 +10,7 @@ from .shapes import RecognizedShape, recognize_shape
 
 TAIL_NS = 55_000_000
 TAIL_POINTS = 6
+RELEASE_TRIM_NS = 50_000_000
 MAX_STROKE_POINTS = 4096
 MAX_HISTORY_POINTS = 40_000
 MAX_HISTORY_ACTIONS = 32
@@ -180,10 +181,21 @@ class ActiveStroke:
         if last is None or distance(last.point, sample.point) >= 0.65:
             self.tail.append(sample)
 
-    def finalized(self, opening: bool, start_ratio: float) -> list[Sample]:
+    def finalized(self, opening: bool, start_ratio: float, end_time_ns: int | None = None) -> list[Sample]:
         tail = list(self.tail)
+        # Pass 1: Trim tail samples falling within the release-fling window (40-60 ms).
+        if opening and tail:
+            ref_ns = end_time_ns if end_time_ns is not None else tail[-1].time_ns
+            while (
+                tail
+                and len(self.stable) + len(tail) > 2
+                and ref_ns - tail[-1].time_ns <= RELEASE_TRIM_NS
+                and (tail[-1].ratio is None or tail[-1].ratio > start_ratio)
+            ):
+                tail.pop()
+
         best_trim = 0
-        # Discard only a short reversing tip (1..N points, <= 9 px) with evidence of an opening pinch.
+        # Pass 2: Discard any remaining short reversing tip (1..N points, <= 9 px).
         if opening and tail:
             max_trim = min(len(tail), len(self.stable) + len(tail) - 3)
             for k in range(1, max_trim + 1):
@@ -311,7 +323,7 @@ class StrokeEngine:
 
     def handle(self, event: PenEvent, start_ratio: float):
         if event.kind == "end":
-            self.finish(event.opening, start_ratio)
+            self.finish(event.opening, start_ratio, event.time_ns)
             return
         if self.tool == "pointer":
             return
@@ -361,9 +373,9 @@ class StrokeEngine:
     def limit_reached(self):
         return self.point_count >= MAX_HISTORY_POINTS
 
-    def finish(self, opening: bool = False, start_ratio: float = 0.28):
+    def finish(self, opening: bool = False, start_ratio: float = 0.28, end_time_ns: int | None = None):
         if self.active is not None:
-            samples = self.active.finalized(opening, start_ratio)
+            samples = self.active.finalized(opening, start_ratio, end_time_ns)
             if samples:
                 recognized = (
                     recognize_shape([s.point for s in samples], aspect_ratio=1.0)

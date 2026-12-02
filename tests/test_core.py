@@ -73,10 +73,11 @@ class GestureTests(unittest.TestCase):
             self.assertFalse(engine.update(hand(ms, ratio)))
         self.assertEqual([e.kind for e in engine.update(hand(68, 0.19))], ["begin", "point"])
         self.assertEqual(engine.update(hand(75, 0.35))[0].kind, "point")
-        self.assertFalse(engine.update(hand(81, 0.48)))
-        self.assertEqual(engine.update(hand(96, 0.35))[0].kind, "point")
-        self.assertFalse(engine.update(hand(104, 0.48)))
-        self.assertTrue(engine.update(hand(130, 0.52))[0].opening)
+        # Fast-release cuts immediately once ratio crosses end threshold (0.43)
+        end_events = engine.update(hand(81, 0.48))
+        self.assertEqual([e.kind for e in end_events], ["end"])
+        self.assertTrue(end_events[0].opening)
+        self.assertFalse(engine.active)
 
     def test_loss_finishes_and_rearms_only_after_open(self):
         engine, strokes = GestureEngine(), StrokeEngine()

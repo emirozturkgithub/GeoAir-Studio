@@ -14,7 +14,7 @@ from .camera import CameraEngine, CameraFormat, list_cameras
 from .config import BOARD_SIZE, MODEL_PATH, TRACKING_GAP_NS
 from .drawing import StrokeEngine
 from .geometry import Fit
-from .gestures import GestureEngine
+from .gestures import GESTURE_MODES, GESTURE_MODE_LABELS, GestureEngine
 from .pipeline import CameraPipeline
 from .profiles import CAMERA_SIZES, PROFILES
 from .raster import GUIDE_LABELS, GUIDE_ORDER
@@ -146,6 +146,13 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.theme_select, 2, 6)
         grid.addWidget(self.smart_shape_toggle, 2, 7)
         grid.addWidget(convert_shape, 2, 8)
+
+        self.gesture_mode_select = QComboBox()
+        for mode in GESTURE_MODES:
+            self.gesture_mode_select.addItem(GESTURE_MODE_LABELS[mode], mode)
+        self.gesture_mode_select.currentIndexChanged.connect(self._gesture_mode_changed)
+        grid.addWidget(QLabel("Çizim Jesti"), 3, 0)
+        grid.addWidget(self.gesture_mode_select, 3, 1, 1, 2)
 
         self.board = Board(self.drawing, self.metrics, self.toolbar, self._handle_toolbar_click)
         layout.addWidget(self.board, 1)
@@ -316,8 +323,26 @@ class MainWindow(QMainWindow):
         if discard_inflight:
             self.accept_from = perf_counter_ns()
         self.last_observation_wall_ns = None
+        self.board.drawing_active = False
         self.board.cursor = self.board.observation = None
         self.board.update()
+
+    def _gesture_mode_changed(self, *_):
+        mode = self.gesture_mode_select.currentData()
+        if not mode:
+            return
+        self._reset_gesture()
+        if self.session is not None:
+            self.session.output.drain()
+        self.gesture.mode = mode
+        if mode == "index":
+            self.statusBar().showMessage(
+                "Çizim Jesti: Tek Parmak — yalnızca işaret parmağını açık tutarak çiz."
+            )
+        else:
+            self.statusBar().showMessage(
+                "Çizim Jesti: Çimdik (Pinch) — başparmakla işaret parmağını birleştirerek çiz."
+            )
 
     def _gesture_settings(self, *_):
         self._reset_gesture()
@@ -530,6 +555,14 @@ class MainWindow(QMainWindow):
                 self._activate_toolbar_button(dwell_hit)
             self.board.cursor = self.gesture.cursor
             self.board.observation = observation
+            self.board.drawing_active = bool(
+                self.drawing.has_active
+                or (
+                    self.gesture.active
+                    and not self._toolbar_captured
+                    and self.drawing.tool != "pointer"
+                )
+            )
             render = True
         if not observations and self.gesture.cursor is not None:
             dwell_hit = self.toolbar.hover(

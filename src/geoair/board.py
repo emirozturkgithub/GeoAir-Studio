@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QWidget
 
 from .config import BOARD_SIZE
 from .geometry import Fit
-from .raster import GuideKind, RasterCache
+from .raster import GuideKind, RasterCache, draw_cursor
 from .toolbar import draw_toolbar
 
 BoardMode = Literal[
@@ -150,6 +150,7 @@ class Board(QWidget):
         self._backdrop_cache: dict = {}
         self.mirror = True
         self.show_landmarks = False
+        self.drawing_active = False
         self.board_mode: BoardMode = "camera"
         self.board_opacity: float = 0.75
         self.guide: GuideKind = "none"
@@ -270,29 +271,14 @@ class Board(QWidget):
             for point in points:
                 painter.drawEllipse(point, 2, 2)
         if self.cursor is not None:
-            center = QPointF(*self.cursor)
-            tool = getattr(self.drawing, "tool", "eraser" if self.drawing.eraser else "pen")
-            if tool == "pointer":
-                radius = 12
-                ring_color = "#38bdf8"
-            elif tool == "eraser":
-                radius = self.drawing.eraser_radius
-                ring_color = "#ffffff"
-            else:
-                radius = max(5, self.drawing.width / 2 + 2)
-                ring_color = "#38bdf8" if self.drawing.color == "rainbow" else self.drawing.color
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor("#172027"), 4))
-            painter.drawEllipse(center, radius, radius)
-            painter.setPen(QPen(QColor(ring_color), 2))
-            painter.drawEllipse(center, radius, radius)
-            if self.toolbar is not None and self.toolbar.dwell_progress > 0:
-                dwell_r = max(radius + 6, 16)
-                dwell_rect = QRectF(center.x() - dwell_r, center.y() - dwell_r, dwell_r * 2, dwell_r * 2)
-                dwell_pen = QPen(QColor(self.toolbar.current_theme.accent), 3.0)
-                dwell_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                painter.setPen(dwell_pen)
-                painter.drawArc(dwell_rect, 90 * 16, -round(self.toolbar.dwell_progress * 360 * 16))
+            draw_cursor(
+                painter,
+                self.cursor,
+                self.drawing,
+                self.drawing_active,
+                self.toolbar.current_theme if self.toolbar is not None else None,
+                self.toolbar.dwell_progress if self.toolbar is not None else 0.0,
+            )
 
     def mousePressEvent(self, event):
         if (

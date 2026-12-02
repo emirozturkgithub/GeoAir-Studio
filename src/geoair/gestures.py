@@ -3,10 +3,20 @@ from typing import Literal
 
 from .config import BOARD_SIZE, TRACKING_GAP_NS, Point
 from .filtering import OneEuroFilter
-from .geometry import Fit, pinch_ratio
+from .geometry import Fit, distance, finger_posture, pinch_ratio
 from .observations import HandObservation
 
 EventKind = Literal["begin", "point", "end"]
+GestureMode = Literal["pinch", "index"]
+
+GESTURE_MODES: tuple[GestureMode, ...] = ("pinch", "index")
+GESTURE_MODE_LABELS: dict[GestureMode, str] = {
+    "pinch": "Çimdik (Pinch)",
+    "index": "Tek Parmak (İşaret)",
+}
+
+CLOSE_CONFIRM_NS = 24_000_000
+JUMP_LIMIT = 0.12 * max(BOARD_SIZE)
 
 
 @dataclass(frozen=True)
@@ -19,11 +29,18 @@ class PenEvent:
 
 
 class GestureEngine:
-    def __init__(self, sensitivity: float = 1.0, mirror: bool = True,
-                 min_cutoff: float = 1.7, beta: float = 0.045):
+    def __init__(
+        self,
+        sensitivity: float = 1.0,
+        mirror: bool = True,
+        min_cutoff: float = 1.7,
+        beta: float = 0.045,
+        mode: GestureMode = "pinch",
+    ):
         self.filter = OneEuroFilter(min_cutoff, beta)
         self.mirror = mirror
         self.sensitivity = sensitivity
+        self.mode: GestureMode = mode if mode in GESTURE_MODES else "pinch"
         self.active = False
         self.reset()
 
@@ -38,6 +55,10 @@ class GestureEngine:
         self.close_since = self.open_since = self.last_time = None
         self.close_point = None
         self.cursor = None
+        self.prev_ratio = None
+        self.prev_ratio_time_ns = None
+        self.prev_cursor = None
+        self.prev_raw_cursor = None
         self.filter.reset()
         return events
 
@@ -45,46 +66,108 @@ class GestureEngine:
         time_ns = observation.time_ns
         if self.last_time is not None and time_ns <= self.last_time:
             return ()
-        events = ()
+        events: tuple[PenEvent, ...] = ()
         if self.last_time is not None and time_ns - self.last_time > TRACKING_GAP_NS:
             events = self.reset(time_ns)
         width, height = observation.frame_size
-        if width <= 0 or height <= 0:
+        if width <= 0 or height <= 0 or not observation.detected:
             return events + self.reset(time_ns)
-        ratio = pinch_ratio(observation.landmarks, width / height)
-        if ratio is None:
-            return events + self.reset(time_ns)
+
+        aspect = width / height
+        if self.mode == "index":
+            posture = finger_posture(observation.landmarks, aspect, observation.depths)
+            if posture is None:
+                return events + self.reset(time_ns)
+            ratio = None
+        else:
+            ratio = pinch_ratio(observation.landmarks, aspect, observation.depths)
+            if ratio is None:
+                return events + self.reset(time_ns)
+            posture = None
 
         self.last_time = time_ns
         index = observation.landmarks[8]
         fit = Fit.inside(observation.frame_size, BOARD_SIZE)
         index = tuple(max(0.0, min(1.0, coordinate)) for coordinate in index)
-        self.cursor = self.filter.update(fit.project(index, self.mirror), time_ns)
-        start, end = self.thresholds
-        if not self.armed:
-            self.armed = ratio >= end
-            return events
-        if self.active:
-            if ratio >= end:
-                if self.open_since is None:
-                    self.open_since = time_ns
-                elif time_ns - self.open_since >= 24_000_000:
+        raw_cursor = fit.project(index, self.mirror)
+        filtered_cursor = self.filter.update(raw_cursor, time_ns)
+        jump_dist = max(
+            distance(self.prev_raw_cursor, raw_cursor) if self.prev_raw_cursor is not None else 0.0,
+            distance(self.prev_cursor, filtered_cursor) if self.prev_cursor is not None else 0.0,
+        )
+        self.cursor = filtered_cursor
+
+        if self.mode == "index":
+            assert posture is not None
+            if not self.armed:
+                self.armed = posture.release_now
+            elif self.active:
+                if posture.release_now or (jump_dist > JUMP_LIMIT and posture.opening_tendency):
                     self.active = False
                     self.open_since = None
-                    return events + (PenEvent("end", time_ns, ratio=ratio, opening=True),)
-                return events
-            self.open_since = None
-            return events + (PenEvent("point", time_ns, self.cursor, ratio),)
-        if ratio > start:
-            self.close_since = self.close_point = None
+                    events += (PenEvent("end", time_ns, opening=True),)
+                else:
+                    events += (PenEvent("point", time_ns, self.cursor, None),)
+            else:
+                if not posture.only_index_start:
+                    self.close_since = self.close_point = None
+                elif self.close_since is None:
+                    self.close_since = time_ns
+                    self.close_point = self.cursor
+                elif time_ns - self.close_since >= CLOSE_CONFIRM_NS:
+                    self.active = True
+                    events += (
+                        PenEvent("begin", self.close_since, self.close_point, None),
+                        PenEvent("point", time_ns, self.cursor, None),
+                    )
+                    self.close_since = self.close_point = None
+            self.prev_cursor = self.cursor
+            self.prev_raw_cursor = raw_cursor
             return events
-        if self.close_since is None:
-            self.close_since = time_ns
-            self.close_point = self.cursor
-            return events
-        if time_ns - self.close_since >= 24_000_000:
-            self.active = True
-            events += (PenEvent("begin", self.close_since, self.close_point, ratio),
-                       PenEvent("point", time_ns, self.cursor, ratio))
-            self.close_since = self.close_point = None
+
+        assert ratio is not None
+        start, end = self.thresholds
+        dr = (ratio - self.prev_ratio) if self.prev_ratio is not None else 0.0
+        dt_s = (
+            (time_ns - self.prev_ratio_time_ns) * 1e-9
+            if self.prev_ratio_time_ns is not None
+            else 0.0
+        )
+        opening_rate = dr / dt_s if dt_s > 0 else 0.0
+        fast_opening = (
+            self.prev_ratio is not None
+            and ratio >= start + 0.65 * (end - start)
+            and dr >= 0.06
+            and opening_rate >= 1.8
+        )
+        opening_tendency = (ratio > start) or (self.prev_ratio is not None and dr >= 0.03)
+
+        if not self.armed:
+            self.armed = ratio >= end
+        elif self.active:
+            if ratio >= end or fast_opening or (jump_dist > JUMP_LIMIT and opening_tendency):
+                self.active = False
+                self.open_since = None
+                events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
+            else:
+                self.open_since = None
+                events += (PenEvent("point", time_ns, self.cursor, ratio),)
+        else:
+            if ratio > start:
+                self.close_since = self.close_point = None
+            elif self.close_since is None:
+                self.close_since = time_ns
+                self.close_point = self.cursor
+            elif time_ns - self.close_since >= CLOSE_CONFIRM_NS:
+                self.active = True
+                events += (
+                    PenEvent("begin", self.close_since, self.close_point, ratio),
+                    PenEvent("point", time_ns, self.cursor, ratio),
+                )
+                self.close_since = self.close_point = None
+
+        self.prev_ratio = ratio
+        self.prev_ratio_time_ns = time_ns
+        self.prev_cursor = self.cursor
+        self.prev_raw_cursor = raw_cursor
         return events

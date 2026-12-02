@@ -30,20 +30,108 @@ class Fit:
         return (1 - x if mirror else x, y)
 
 
+@dataclass(frozen=True)
+class FingerPosture:
+    only_index_start: bool
+    release_now: bool
+    opening_tendency: bool
+    index_ext: float
+    thumb_spread: float
+
+
 def distance(a: Point, b: Point) -> float:
     return hypot(a[0] - b[0], a[1] - b[1])
 
 
-def pinch_ratio(landmarks: tuple[Point, ...], aspect: float) -> float | None:
+def _iso_distance(
+    landmarks: tuple[Point, ...],
+    depths: tuple[float, ...],
+    i: int,
+    j: int,
+    aspect: float,
+    z_weight: float = 0.75,
+) -> float:
+    a, b = landmarks[i], landmarks[j]
+    dx = (a[0] - b[0]) * aspect
+    dy = a[1] - b[1]
+    if len(depths) == 21:
+        dz = (depths[i] - depths[j]) * aspect * z_weight
+        return hypot(dx, dy, dz)
+    return hypot(dx, dy)
+
+
+def pinch_ratio(
+    landmarks: tuple[Point, ...],
+    aspect: float,
+    depths: tuple[float, ...] = (),
+    z_weight: float = 0.75,
+) -> float | None:
     if len(landmarks) != 21 or not isfinite(aspect) or aspect <= 0:
         return None
-    wrist, thumb, index, middle = (landmarks[i] for i in (0, 4, 8, 9))
-    if not all(isfinite(coord) for point in (wrist, thumb, index, middle) for coord in point):
+    indices = (0, 4, 8, 9)
+    if not all(isfinite(coord) for idx in indices for coord in landmarks[idx]):
         return None
-    palm = hypot((wrist[0] - middle[0]) * aspect, wrist[1] - middle[1])
+    valid_depths = (
+        depths
+        if len(depths) == 21 and all(isfinite(depths[idx]) for idx in indices)
+        else ()
+    )
+    palm = _iso_distance(landmarks, valid_depths, 0, 9, aspect, z_weight)
     if palm < 0.012:
         return None
-    return hypot((thumb[0] - index[0]) * aspect, thumb[1] - index[1]) / palm
+    return _iso_distance(landmarks, valid_depths, 4, 8, aspect, z_weight) / palm
+
+
+def finger_posture(
+    landmarks: tuple[Point, ...],
+    aspect: float,
+    depths: tuple[float, ...] = (),
+    z_weight: float = 0.75,
+) -> FingerPosture | None:
+    if len(landmarks) != 21 or not isfinite(aspect) or aspect <= 0:
+        return None
+    indices = (0, 3, 4, 5, 6, 8, 9, 10, 12, 14, 16, 18, 20)
+    if not all(isfinite(coord) for idx in indices for coord in landmarks[idx]):
+        return None
+    valid_depths = (
+        depths
+        if len(depths) == 21 and all(isfinite(depths[idx]) for idx in indices)
+        else ()
+    )
+    palm = _iso_distance(landmarks, valid_depths, 0, 9, aspect, z_weight)
+    if palm < 0.012:
+        return None
+
+    def d(i: int, j: int) -> float:
+        return _iso_distance(landmarks, valid_depths, i, j, aspect, z_weight)
+
+    index_ext = d(0, 8) / max(d(0, 6), 1e-6)
+    middle_ext = d(0, 12) / max(d(0, 10), 1e-6)
+    ring_ext = d(0, 16) / max(d(0, 14), 1e-6)
+    pinky_ext = d(0, 20) / max(d(0, 18), 1e-6)
+    thumb_ext = d(0, 4) / max(d(0, 3), 1e-6)
+    thumb_spread = d(4, 5) / palm
+
+    thumb_open = thumb_spread >= 0.72 and thumb_ext >= 1.15
+    thumb_closed_start = not (thumb_spread >= 0.64 and thumb_ext >= 1.12)
+    other_open = any(ext >= 1.18 for ext in (middle_ext, ring_ext, pinky_ext)) or thumb_open
+    other_closed_start = all(ext <= 1.10 for ext in (middle_ext, ring_ext, pinky_ext)) and thumb_closed_start
+
+    only_index_start = (index_ext >= 1.22) and other_closed_start
+    release_now = (index_ext < 1.12) or other_open
+    opening_tendency = (
+        release_now
+        or index_ext < 1.18
+        or any(ext >= 1.12 for ext in (middle_ext, ring_ext, pinky_ext))
+        or (thumb_spread >= 0.64 and thumb_ext >= 1.10)
+    )
+    return FingerPosture(
+        only_index_start=only_index_start,
+        release_now=release_now,
+        opening_tendency=opening_tendency,
+        index_ext=index_ext,
+        thumb_spread=thumb_spread,
+    )
 
 
 def point_segment_distance(p: Point, a: Point, b: Point) -> float:

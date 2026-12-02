@@ -16,9 +16,11 @@ MediaPipe 0.10.32’nin bağımlılık bildirimi `opencv-contrib-python` ister. 
 
 ## Pinch, filtre ve kuyruk
 
-Pinch oranının payı başparmak ucu (4) ile işaret ucu (8) arası, paydası bilek (0) ile orta parmak kökü (9) arasıdır. Her iki uzaklıkta da normalize x farkı görüntü en-boy oranıyla çarpılır. Böylece yatay ve dikey farklar aynı birimde hesaplanır. El boyutuna bölmek kameraya uzaklığın etkisini azaltır. Aşırı küçük veya geçersiz avuç ölçümü takip kaybı olarak ele alınır.
+Pinch oranının payı başparmak ucu (4) ile işaret ucu (8) arası, paydası bilek (0) ile orta parmak kökü (9) arasıdır. Her iki uzaklıkta da normalize x farkı görüntü en-boy oranıyla çarpılır ve MediaPipe’ın sağladığı `z` derinlik farkı ağırlıklandırılmış (`0.75`) olarak 3B Öklid mesafesine katılır; böylece parmaklar kameraya doğru açıldığında 2B örtüşmeden dolayı çizgi takılı kalmaz. El boyutuna bölmek kameraya uzaklığın etkisini azaltır. Aşırı küçük veya geçersiz avuç ölçümü takip kaybı olarak ele alınır.
 
-Varsayılan kapanma eşiği 0,28, açılma eşiği 0,43. Aradaki bölge aktif çizgiyi devam ettirir. Eşiğin en az 24 ms boyunca korunduğu iki gözlemle görüldüğünde geçiş işlenir. Kapanma onaylanınca ilk kapanma noktasından çizilir. Açılma adayı görülünce çizgi yeni nokta almayı bekletir. El kaybı, geçersiz ölçüm veya 250 ms takip boşluğu aktif çizgiyi bitirir ve filtreyi sıfırlar.
+Varsayılan kapanma eşiği 0,28, açılma eşiği 0,43. Aradaki bölge aktif çizgiyi devam ettirir. Başlangıçta 24 ms’lik kısa onay süresi korunur; bırakmada ise eşik aşıldığında veya açılma hızı yükseldiğinde bekleme olmadan anında kesilir. Bırakma anında son 50 ms içindeki kuyruk noktaları kırpılır ve ardışık iki kare arasında mantıksal tahtanın %12’sini aşan ani sıçrama ile birlikte bırakma eğilimi varsa sıçrama noktası eklenmeden çizgi sonlandırılır. El kaybı, geçersiz ölçüm veya 250 ms takip boşluğu aktif çizgiyi bitirir ve filtreyi sıfırlar.
+
+İkinci çizim modu olarak **Tek Parmak (İşaret)** modu bilekten parmak ucu/PIP eklemi oranlarıyla elin eğimine dayanıklı çalışır: yalnızca işaret parmağı açıkken çizer, diğer herhangi bir parmak açıldığında veya işaret parmağı kapandığında anında bırakır. İmleç gezinirken içi boş halka, çizim aktifken kalem rengiyle dolu parlak nokta olarak çizilir.
 
 Kalem ucu olarak işaret parmağı seçildi. Pinch’in orta noktası kısa hareketlerde titreşimi azaltabilir. Başparmağın açılma hareketi o noktayı da kaydıracağından, işaret ucu hem havada gezinirken hem yazarken aynı referansı sağlıyor. Kamera ile fiziksel kalibrasyon henüz yapılmadı.
 

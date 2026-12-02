@@ -2,7 +2,10 @@ from math import hypot
 from typing import Literal
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (
+    QBrush, QColor, QConicalGradient, QFont, QImage, QLinearGradient,
+    QPainter, QPainterPath, QPen,
+)
 
 from .config import BOARD_SIZE, Point
 from .drawing import shape_segments
@@ -98,6 +101,93 @@ def draw_guides(painter, guide: GuideKind, light_background: bool = False):
         painter.setFont(font)
         painter.drawText(QPointF(width - 42, cy - 12), "X")
         painter.drawText(QPointF(cx + 12, 32), "Y")
+
+    painter.restore()
+
+
+def draw_cursor(
+    painter,
+    cursor: Point,
+    drawing,
+    active: bool,
+    theme=None,
+    dwell_progress: float = 0.0,
+):
+    center = QPointF(*cursor)
+    tool = getattr(drawing, "tool", "eraser" if drawing.eraser else "pen")
+    ring_color = QColor(theme.icon) if theme is not None else QColor("#F8FAFC")
+    accent_color = QColor(theme.accent) if theme is not None else QColor("#38BDF8")
+    halo_color = QColor(15, 23, 42, 165)
+
+    painter.save()
+    if tool == "pointer":
+        outer_r = 11.0
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(halo_color, 3.4))
+        painter.drawEllipse(center, outer_r, outer_r)
+        painter.setPen(QPen(accent_color, 1.8))
+        painter.drawEllipse(center, outer_r, outer_r)
+    elif tool == "eraser":
+        outer_r = float(drawing.eraser_radius)
+        if active:
+            painter.setBrush(QColor(255, 255, 255, 42))
+            painter.setPen(QPen(halo_color, 3.4))
+            painter.drawEllipse(center, outer_r, outer_r)
+            painter.setPen(QPen(ring_color, 2.0))
+            painter.drawEllipse(center, outer_r, outer_r)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(ring_color)
+            painter.drawEllipse(center, 3.0, 3.0)
+        else:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(halo_color, 3.4))
+            painter.drawEllipse(center, outer_r, outer_r)
+            dash_pen = QPen(ring_color, 1.8)
+            dash_pen.setStyle(Qt.PenStyle.DashLine)
+            painter.setPen(dash_pen)
+            painter.drawEllipse(center, outer_r, outer_r)
+    elif active:
+        dot_r = max(5.5, drawing.width / 2 + 2.5)
+        outer_r = dot_r + 4.5
+        if drawing.color == "rainbow":
+            grad = QConicalGradient(center, 0)
+            for stop, hex_c in (
+                (0.0, "#e53935"),
+                (0.25, "#f59e0b"),
+                (0.5, "#22c55e"),
+                (0.75, "#38bdf8"),
+                (1.0, "#e53935"),
+            ):
+                grad.setColorAt(stop, QColor(hex_c))
+            fill_brush = QBrush(grad)
+        else:
+            dot_color = QColor(drawing.color)
+            dot_color.setAlpha(255)
+            fill_brush = QBrush(dot_color)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(fill_brush)
+        painter.drawEllipse(center, dot_r, dot_r)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(halo_color, 3.0))
+        painter.drawEllipse(center, outer_r, outer_r)
+        painter.setPen(QPen(ring_color, 1.6))
+        painter.drawEllipse(center, outer_r, outer_r)
+    else:
+        outer_r = max(7.5, drawing.width / 2 + 4.0)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(halo_color, 3.4))
+        painter.drawEllipse(center, outer_r, outer_r)
+        painter.setPen(QPen(ring_color, 1.8))
+        painter.drawEllipse(center, outer_r, outer_r)
+
+    if dwell_progress > 0:
+        dwell_r = max(outer_r + 5.0, 16.0)
+        dwell_rect = QRectF(center.x() - dwell_r, center.y() - dwell_r, dwell_r * 2, dwell_r * 2)
+        dwell_pen = QPen(accent_color, 3.0)
+        dwell_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(dwell_pen)
+        painter.drawArc(dwell_rect, 90 * 16, -round(dwell_progress * 360 * 16))
 
     painter.restore()
 

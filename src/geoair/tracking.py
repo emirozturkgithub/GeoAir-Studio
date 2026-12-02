@@ -83,6 +83,10 @@ class HandTrackingEngine:
         model_ms = (perf_counter_ns() - started) / 1_000_000
         hand = result.hand_landmarks[0] if result.hand_landmarks else ()
         landmarks = tuple((point.x, point.y) for point in hand)
+        depths = tuple(float(getattr(point, "z", 0.0)) for point in hand)
         if not all(isfinite(x) and isfinite(y) for x, y in landmarks):
             landmarks = ()
-        return HandObservation(time_ns, (width, height), landmarks), model_ms
+            depths = ()
+        elif not landmarks or not all(isfinite(z) for z in depths):
+            depths = ()
+        return HandObservation(time_ns, (width, height), landmarks, depths), model_ms

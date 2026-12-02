@@ -7,7 +7,8 @@ GeoAir Studio, başparmağınla işaret parmağını birleştirerek kamera gör�
 1. Arşivi bir klasöre çıkar. [Python 3.12 x64](https://www.python.org/downloads/windows/) kurulu olmalı (`setup.bat` eksikse `winget` ile otomatik kurulum da önerir).
 2. Proje klasöründe `setup.bat` çalıştır. Betik yerel bir `.venv` oluşturur, sabitlenmiş paketleri kurar ve yaklaşık 7,5 MiB boyutundaki Google modelini indirip SHA-256 ile doğrular.
 3. `run.bat` dosyasını aç. İlk açılışta seçicinin dolmasını bekle, ardından **Kamerayı aç** düğmesine bas.
-4. Elini kameraya göster ve parmaklarını ayır. İmleci görmek için işaret parmağını hareket ettir. Yazmak için parmak uçlarını birleştir, durmak için ayır.
+4. Elini kameraya göster ve parmaklarını ayır. İmleci görmek için işaret parmağını hareket ettir. Yazmak için parmak uçlarını birleştir (veya **Çizim Jesti** olarak **Tek Parmak** modunu seçip yalnızca işaret parmağını aç), durmak için bırak.
+   - İmleç **gezinirken** içi boş halka, **çizim aktifken** içi aktif kalem rengiyle dolu parlak nokta olarak görünür.
 5. **Geliştirici** panelinden pinch hassasiyetini ve filtreyi ayarlayabilirsin.
 
 Kurulumdan sonra internet bağlantısını keserek de kullanabilirsin. Python 3.12 farklı bir konumdaysa PowerShell’de `$env:GEOAIR_PYTHON = 'C:\yol\python.exe'` ayarlayıp `.\setup.bat` çalıştır. Eksik model için [yerel model yönergesine](assets/models/README.md) bak.

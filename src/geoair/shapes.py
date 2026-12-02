@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from math import acos, atan2, degrees, hypot, isfinite, pi
+from math import acos, atan2, cos, degrees, hypot, isfinite, pi, radians, sin
 from typing import Literal, Sequence
 
 from .config import Point
@@ -14,6 +14,7 @@ class RecognizedShape:
     points: tuple[Point, ...]
     center: Point | None = None
     radii: tuple[float, float] | None = None
+    angle: float = 0.0
     confidence: float = 1.0
 
 
@@ -198,10 +199,38 @@ def recognize_shape(points: Sequence[Point], aspect_ratio: float = 1.0) -> Recog
     if circularity < 0.25 or area / (bw * bh) < 0.25:
         return None
 
-    # 3. Evaluate Circle / Ellipse candidate in isotropic space
-    cx, cy = (min_x + max_x) / 2, (min_y + max_y) / 2
-    rx, ry = bw / 2, bh / 2
-    devs = sorted(abs(hypot((x - cx) / rx, (y - cy) / ry) - 1.0) for x, y in m_pts)
+    # 3. Evaluate Circle / Oriented Ellipse candidate in isotropic space (PCA rotation-invariant)
+    n_pts = len(m_pts)
+    weights = [
+        0.5 * (
+            (_dist(m_pts[i - 1], m_pts[i]) if i > 0 else gap)
+            + (_dist(m_pts[i], m_pts[i + 1]) if i + 1 < n_pts else gap)
+        )
+        for i in range(n_pts)
+    ]
+    w_sum = sum(weights) or float(n_pts)
+    wcx = sum(w * pt[0] for w, pt in zip(weights, m_pts)) / w_sum
+    wcy = sum(w * pt[1] for w, pt in zip(weights, m_pts)) / w_sum
+    cxx = sum(w * (pt[0] - wcx) ** 2 for w, pt in zip(weights, m_pts)) / w_sum
+    cyy = sum(w * (pt[1] - wcy) ** 2 for w, pt in zip(weights, m_pts)) / w_sum
+    cxy = sum(w * (pt[0] - wcx) * (pt[1] - wcy) for w, pt in zip(weights, m_pts)) / w_sum
+
+    theta = 0.5 * atan2(2.0 * cxy, cxx - cyy)
+    if (
+        abs(theta) <= radians(8.0)
+        or abs(abs(theta) - pi / 2) <= radians(8.0)
+        or abs(abs(theta) - pi) <= radians(8.0)
+    ):
+        theta = 0.0
+
+    ca, sa = cos(theta), sin(theta)
+    us = [x * ca + y * sa for x, y in m_pts]
+    vs = [-x * sa + y * ca for x, y in m_pts]
+    cu, cv = (min(us) + max(us)) / 2, (min(vs) + max(vs)) / 2
+    rx, ry = max((max(us) - min(us)) / 2, 1e-6), max((max(vs) - min(vs)) / 2, 1e-6)
+    cx = cu * ca - cv * sa
+    cy = cu * sa + cv * ca
+    devs = sorted(abs(hypot((u - cu) / rx, (v - cv) / ry) - 1.0) for u, v in zip(us, vs))
     mean_dev = sum(devs) / len(devs)
     p90_dev = devs[int(0.9 * (len(devs) - 1))]
     ellipse_area_ratio = area / (pi * rx * ry)
@@ -209,7 +238,7 @@ def recognize_shape(points: Sequence[Point], aspect_ratio: float = 1.0) -> Recog
         mean_dev <= 0.12
         and p90_dev <= 0.24
         and 0.78 <= ellipse_area_ratio <= 1.22
-        and circularity >= 0.48
+        and circularity >= 0.44
     )
     ellipse_err = mean_dev * ((rx + ry) / 2)
 
@@ -263,6 +292,7 @@ def recognize_shape(points: Sequence[Point], aspect_ratio: float = 1.0) -> Recog
                 _unscale(box, aspect_ratio),
                 center=(cx / aspect_ratio, cy),
                 radii=(r / aspect_ratio, r),
+                angle=0.0,
                 confidence=conf,
             )
         box = ((cx - rx, cy - ry), (cx + rx, cy + ry))
@@ -271,6 +301,7 @@ def recognize_shape(points: Sequence[Point], aspect_ratio: float = 1.0) -> Recog
             _unscale(box, aspect_ratio),
             center=(cx / aspect_ratio, cy),
             radii=(rx / aspect_ratio, ry),
+            angle=theta,
             confidence=conf,
         )
 

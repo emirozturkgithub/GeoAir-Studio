@@ -213,25 +213,27 @@ class AirToolbar:
 
         dock_w = 76.0
         header_h = 40.0
-        btn_w, btn_h, gap = 62.0, 58.0, 6.0
+        btn_w, btn_h, gap = 62.0, 52.0, 6.0
         mini_h = 38.0
-        dock_h = 8.0 + header_h + 8.0 + (4 * btn_h + 3 * gap) + 8.0 + mini_h + 10.0
+        dock_h = 8.0 + header_h + 8.0 + (5 * btn_h + 4 * gap) + 8.0 + mini_h + 10.0
         dock_y = max(area.y + 8.0, area.y + (area.height - dock_h) / 2)
         self.dock_rect = Rect(dock_x, dock_y, dock_w, dock_h)
 
         bx = dock_x + (dock_w - btn_w) / 2
         cur_y = dock_y + 8.0 + header_h + 8.0
         dock_items = (
-            ("pointer", "İmleç (çizimsiz)"),
-            ("pen", "Kalem seçenekleri"),
-            ("eraser", "Silgi ve işlemler"),
-            ("shape", "Şekiller"),
+            ("dock:pointer", "dock", "pointer", "İmleç (çizimsiz)"),
+            ("dock:pen", "dock", "pen", "Kalem seçenekleri"),
+            ("dock:eraser", "dock", "eraser", "Silgi ve işlemler"),
+            ("dock:shape", "dock", "shape", "Şekiller"),
+            ("action:math", "action", "math", "Denklem → Grafik (M)"),
         )
         anchor_centers: dict[str, float] = {}
-        for key, label in dock_items:
+        for bid, kind, key, label in dock_items:
             rect = Rect(bx, cur_y, btn_w, btn_h)
-            self.dock_buttons.append(ToolbarButton(f"dock:{key}", rect, "dock", key, label))
-            anchor_centers[key] = rect.center[1]
+            self.dock_buttons.append(ToolbarButton(bid, rect, kind, key, label))
+            if kind == "dock":
+                anchor_centers[key] = rect.center[1]
             cur_y += btn_h + gap
 
         mini_y = cur_y - gap + 8.0
@@ -268,13 +270,13 @@ class AirToolbar:
             )
             return
 
-        dock_w, dock_h = 400.0, 56.0
+        dock_w, dock_h = 444.0, 56.0
         dock_x = area.x + (area.width - dock_w) / 2
         dock_y = area.y + area.height - dock_h - 16.0
         self.dock_rect = Rect(dock_x, dock_y, dock_w, dock_h)
 
         cur_x = dock_x + 12.0
-        btn_w, btn_h, gap = 46.0, 42.0, 6.0
+        btn_w, btn_h, gap = 44.0, 42.0, 6.0
         by = dock_y + (dock_h - btn_h) / 2
         anchor_x: dict[str, float] = {}
         for bid, kind, val, label in (
@@ -282,6 +284,7 @@ class AirToolbar:
             ("dock:eraser", "dock", "eraser", "Silgi ve işlemler"),
             ("dock:shape", "dock", "shape", "Şekiller"),
             ("action:undo", "action", "undo", "Geri al"),
+            ("action:math", "action", "math", "Denklem → Grafik (M)"),
         ):
             rect = Rect(cur_x, by, btn_w, btn_h)
             self.dock_buttons.append(ToolbarButton(bid, rect, kind, val, label))
@@ -779,14 +782,20 @@ def _draw_shape_icon(painter, rect: Rect, shape: str, stroke_color: str):
 
 def _draw_action_icon(painter, rect: Rect, action: str, theme: ToolbarTheme, enabled: bool = True):
     from PySide6.QtCore import QPointF, QRectF, Qt
-    from PySide6.QtGui import QPainterPath
+    from PySide6.QtGui import QColor, QFont, QPainterPath
 
     cx, cy = rect.center
     tint = theme.icon if enabled else theme.muted_text
     painter.save()
     painter.setPen(_studio_pen(tint, 1.8))
     painter.setBrush(Qt.BrushStyle.NoBrush)
-    if action in ("undo", "redo"):
+    if action == "math":
+        font = QFont("Segoe UI", 11)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(tint))
+        painter.drawText(QRectF(rect.x, rect.y, rect.w, rect.h), Qt.AlignmentFlag.AlignCenter, "f(x)")
+    elif action in ("undo", "redo"):
         direction = -1 if action == "undo" else 1
         arc = QPainterPath()
         arc.moveTo(cx + direction * 9, cy + 5)
@@ -852,8 +861,10 @@ def draw_toolbar(painter, toolbar: AirToolbar, drawing):
                 _draw_shapes_dock_icon(painter, btn.rect, icon_color)
             elif btn.id == "action:undo":
                 _draw_action_icon(painter, btn.rect, "undo", theme, enabled=drawing.can_undo)
+            elif btn.id == "action:math":
+                _draw_action_icon(painter, btn.rect, "math", theme, enabled=True)
         # Vertical separator before color swatches
-        sep_x = toolbar.dock_rect.x + 220.0
+        sep_x = toolbar.dock_rect.x + 264.0
         painter.setPen(QPen(QColor(*theme.divider), 1.0))
         painter.drawLine(
             QPointF(sep_x, toolbar.dock_rect.y + 12),
@@ -900,6 +911,8 @@ def draw_toolbar(painter, toolbar: AirToolbar, drawing):
                 _draw_shapes_dock_icon(painter, btn.rect, icon_color)
             elif btn.id == "action:undo":
                 _draw_action_icon(painter, btn.rect, "undo", theme, enabled=drawing.can_undo)
+            elif btn.id == "action:math":
+                _draw_action_icon(painter, btn.rect, "math", theme, enabled=True)
             elif btn.id == "dock:collapse":
                 cx, cy = btn.rect.center
                 painter.setPen(_studio_pen(theme.icon, 1.8))

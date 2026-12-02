@@ -3,7 +3,7 @@ from typing import Literal
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPointingDevice
 from PySide6.QtWidgets import QWidget
 
 from .config import BOARD_SIZE
@@ -137,12 +137,13 @@ def apply_chroma_key(
 
 
 class Board(QWidget):
-    def __init__(self, drawing, telemetry, toolbar=None, on_toolbar_click=None):
+    def __init__(self, drawing, telemetry, toolbar=None, on_toolbar_click=None, on_pointer_event=None):
         super().__init__()
         self.drawing = drawing
         self.telemetry = telemetry
         self.toolbar = toolbar
         self.on_toolbar_click = on_toolbar_click
+        self.on_pointer_event = on_pointer_event
         self.cache = RasterCache()
         self.frame = self.image = self.observation = self.cursor = None
         self._raw_pixels = None
@@ -156,6 +157,11 @@ class Board(QWidget):
         self.board_mode: BoardMode = "camera"
         self.board_opacity: float = 0.75
         self.guide: GuideKind = "none"
+        self.roi_rect: tuple[float, float, float, float] | None = None
+        self.roi_mode: bool = False
+        self._pointer_down: bool = False
+        self._pointer_is_eraser: bool = False
+        self._mouse_captured_by_ui: bool = False
         self.setMinimumSize(300, 200)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
 
@@ -186,9 +192,8 @@ class Board(QWidget):
         self._raw_pixels = pixels
         self.frame = frame
         self._rebuild_display_image()
-        height, width = pixels.shape[:2]
         if self.toolbar is not None:
-            self.toolbar.set_bounds(Fit.inside((width, height), BOARD_SIZE))
+            self.toolbar.set_bounds(Fit(0.0, 0.0, float(BOARD_SIZE[0]), float(BOARD_SIZE[1])))
 
     def _rebuild_display_image(self):
         if self._raw_pixels is None:
@@ -216,7 +221,13 @@ class Board(QWidget):
             and self.toolbar is not None
             and self.toolbar.theme == "nordic"
         )
-        self.cache.update(self.drawing, guide=self.guide, guide_light=light_bg)
+        camera_backdrop = self.board_mode == "camera" and self.image is not None
+        self.cache.update(
+            self.drawing,
+            guide=self.guide,
+            guide_light=light_bg,
+            camera_backdrop=camera_backdrop,
+        )
         painter = QPainter(self)
         try:
             painter.fillRect(self.rect(), QColor("#09090b"))
@@ -253,7 +264,7 @@ class Board(QWidget):
         self.telemetry.rendered(perf_counter_ns())
 
     def _paint_camera(self, painter):
-        fit = Fit.inside((self.image.width(), self.image.height()), BOARD_SIZE)
+        fit = Fit.cover((self.image.width(), self.image.height()), BOARD_SIZE)
         painter.save()
         if self.mirror:
             painter.translate(BOARD_SIZE[0], 0)
@@ -264,7 +275,7 @@ class Board(QWidget):
     def _paint_indicators(self, painter):
         observation = self.observation
         if self.show_landmarks and observation and observation.detected:
-            fit = Fit.inside(observation.frame_size, BOARD_SIZE)
+            fit = Fit.cover(observation.frame_size, BOARD_SIZE)
             points = [QPointF(*fit.project(point, self.mirror)) for point in observation.landmarks]
             painter.setPen(QPen(QColor("#47dfcb"), 2))
             for a, b in HAND_EDGES:
@@ -272,6 +283,21 @@ class Board(QWidget):
             painter.setBrush(QColor("#47dfcb"))
             for point in points:
                 painter.drawEllipse(point, 2, 2)
+        if self.roi_rect is not None:
+            rx0, ry0, rx1, ry1 = self.roi_rect
+            rect = QRectF(QPointF(rx0, ry0), QPointF(rx1, ry1)).normalized()
+            painter.save()
+            pen = QPen(QColor("#38bdf8"), 2.0)
+            pen.setStyle(Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(QColor(56, 189, 248, 32))
+            painter.drawRoundedRect(rect, 6, 6)
+            font = QFont("Segoe UI", 9)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(QColor("#fafafa"))
+            painter.drawText(rect.adjusted(6, 4, -6, -4), Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft, "OCR Alanı")
+            painter.restore()
         if self.cursor is not None:
             draw_cursor(
                 painter,
@@ -305,17 +331,91 @@ class Board(QWidget):
             )
             painter.restore()
 
+    def _board_point(self, widget_pos) -> tuple[float, float] | None:
+        window = Fit.inside(BOARD_SIZE, (max(1, self.width()), max(1, self.height())))
+        if window.width <= 0 or window.height <= 0:
+            return None
+        nx, ny = window.unproject((widget_pos.x(), widget_pos.y()))
+        px, py = nx * BOARD_SIZE[0], ny * BOARD_SIZE[1]
+        return (
+            max(0.0, min(float(BOARD_SIZE[0]), px)),
+            max(0.0, min(float(BOARD_SIZE[1]), py)),
+        )
+
+    def _consume_toolbar(self, board_point: tuple[float, float]) -> bool:
+        if self.toolbar is None:
+            return False
+        if self.on_toolbar_click is not None and self.on_toolbar_click(board_point):
+            return True
+        return self.toolbar.contains_panel(board_point)
+
+    def _begin_pointer(self, board_point: tuple[float, float], is_eraser: bool, event) -> bool:
+        if self._consume_toolbar(board_point):
+            self._mouse_captured_by_ui = True
+            event.accept()
+            return True
+        if self.on_pointer_event is not None:
+            self._pointer_down = True
+            self._pointer_is_eraser = is_eraser
+            self.on_pointer_event("begin", board_point, is_eraser, perf_counter_ns())
+            event.accept()
+            return True
+        return False
+
+    def _move_pointer(self, board_point: tuple[float, float], is_eraser: bool, event) -> bool:
+        if self._mouse_captured_by_ui:
+            event.accept()
+            return True
+        if self._pointer_down and self.on_pointer_event is not None:
+            self.on_pointer_event("point", board_point, is_eraser or self._pointer_is_eraser, perf_counter_ns())
+            event.accept()
+            return True
+        return False
+
+    def _end_pointer(self, board_point: tuple[float, float], is_eraser: bool, event) -> bool:
+        if self._mouse_captured_by_ui:
+            self._mouse_captured_by_ui = False
+            event.accept()
+            return True
+        if self._pointer_down and self.on_pointer_event is not None:
+            self._pointer_down = False
+            eraser_flag = is_eraser or self._pointer_is_eraser
+            self._pointer_is_eraser = False
+            self.on_pointer_event("end", board_point, eraser_flag, perf_counter_ns())
+            event.accept()
+            return True
+        return False
+
     def mousePressEvent(self, event):
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self.toolbar is not None
-            and self.on_toolbar_click is not None
-        ):
-            window = Fit.inside(BOARD_SIZE, (max(1, self.width()), max(1, self.height())))
-            if window.width > 0 and window.height > 0:
-                pos = event.position()
-                board_point = window.unproject((pos.x(), pos.y()))
-                if self.on_toolbar_click(board_point):
-                    event.accept()
-                    return
+        if event.button() == Qt.MouseButton.LeftButton:
+            bp = self._board_point(event.position())
+            if bp is not None and self._begin_pointer(bp, False, event):
+                return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            bp = self._board_point(event.position())
+            if bp is not None and self._move_pointer(bp, False, event):
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            bp = self._board_point(event.position())
+            if bp is not None and self._end_pointer(bp, False, event):
+                return
+        super().mouseReleaseEvent(event)
+
+    def tabletEvent(self, event):
+        bp = self._board_point(event.position())
+        if bp is None:
+            return
+        is_eraser = event.pointerType() == QPointingDevice.PointerType.Eraser
+        t = event.type()
+        if t == event.Type.TabletPress:
+            self._begin_pointer(bp, is_eraser, event)
+        elif t == event.Type.TabletMove:
+            self._move_pointer(bp, is_eraser, event)
+        elif t == event.Type.TabletRelease:
+            self._end_pointer(bp, is_eraser, event)

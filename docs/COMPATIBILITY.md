@@ -21,6 +21,8 @@ Qt arayüzü QWidget/QPainter ile CPU raster kullanır. MediaPipe CPU delegesi a
 | OpenCV contrib 4.11.0.86 | CPU wheel seçildi. Çalışan wheel’in baseline/dispatch bilgisi `tools/check_native.py` ile alınabilir. Çıktıda `Baseline` ve varsa sonradan seçilen `Dispatched` özellikleri ayrı değerlendirilir. |
 | NumPy 1.26.4 | Python 3.12 x64 için NumPy 1.x tekerleği hedefleniyor. Native test küçük bir `dot` işlemi çalıştırır. |
 | Qt 6.8.3 ve Shiboken 6.8.3 | Yalnızca Essentials kurulur. Qt offscreen testi QWidget, QImage ve QPainter kullanır. Hazır wheel’in X230 testi bekliyor. |
+| SymPy 1.14.0 ve mpmath 1.3.0 | Saf Python paketleri (AVX2 gereksinimi yok). Güvenli denklem ayrıştırma için zorunlu çekirdeğe eklendi. |
+| Opsiyonel OCR (`requirements-ocr.txt`) | `rapid-latex-ocr` isteğe bağlıdır; kurulu olmasa da uygulama ve manuel denklem çizimi çalışır. Çalışma zamanında indirme yapılmaz. |
 | psutil, CFFI, sounddevice, contourpy, matplotlib, kiwisolver, Pillow | Pinned wheel’ler kullanılır. Native test yerel uzantıları yükler. Sürüme bağlı donanım çalışma koşulları AVX2’siz sistemde henüz doğrulanmadı. |
 
 `setup.bat` yalnız hazır wheel kurar. Python sürümü 3.12 x64, paketlerin sürümleri [requirements.txt](../requirements.txt) içindedir. `pip check` dağıtım uyuşmazlıklarını gösterir. MediaPipe’ın Windows x64 paket etiketi uygulamanın X230’da çalışacağını tek başına göstermez. [MediaPipe wheel listesi](https://pypi.org/project/mediapipe/0.10.32/), [PySide6-Essentials wheel listesi](https://pypi.org/project/PySide6-Essentials/6.8.3/)

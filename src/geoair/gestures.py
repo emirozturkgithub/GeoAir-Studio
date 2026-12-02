@@ -113,9 +113,13 @@ class GestureEngine:
 
         self.last_time = time_ns
         index = observation.landmarks[8]
-        fit = Fit.inside(observation.frame_size, BOARD_SIZE)
+        fit = Fit.cover(observation.frame_size, BOARD_SIZE)
         index = tuple(max(0.0, min(1.0, coordinate)) for coordinate in index)
-        raw_cursor = fit.project(index, self.mirror)
+        projected = fit.project(index, self.mirror)
+        raw_cursor = (
+            max(0.0, min(float(BOARD_SIZE[0]), projected[0])),
+            max(0.0, min(float(BOARD_SIZE[1]), projected[1])),
+        )
         if (
             was_lost
             and self.active

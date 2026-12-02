@@ -42,17 +42,25 @@ Kurulumdan sonra internet bağlantısını keserek de kullanabilirsin. Python 3.
 | Kısayol | İşlem |
 | --- | --- |
 | `V` | Arayüz görünümünü değiştir (Studio / Ders / Odak) |
+| `I` | Giriş kaynağını değiştir (Hibrit / Yalnızca Fare-Kalem / Yalnızca Kamera) |
+| `M` | `f(x)` Denklem → Grafik panelini aç veya kapat |
+| `R` | El yazısı denklem için OCR alan seçimini (ROI) başlat / iptal et |
 | `T` | Araç çubuğu temasını değiştir (Obsidian / Emerald / Nordic) |
 | `B` | Tahta ortam modunu değiştir (Kamera / Lightboard / Tahta / Perde) |
 | `K` | Tahta kılavuzunu değiştir (Yok / Kareli / Çizgili / Eksen) |
-| `S` | Akıllı Şekil Düzeltme modunu aç / kapat |
+| `S` | Akıllı Şekil Düzeltme modunu aç / kapat (ilk `Ctrl+Z` ham çizgiye döner) |
 | `G` | En son tamamlanan çizgiyi akıllı şekle dönüştür |
-| `Ctrl+Z` | Son çizgiyi, şekli, şekil dönüşümünü, silinenleri veya temizlemeyi geri al |
+| `Ctrl+Z` | Son çizgiyi, şekli, grafiği, şekil dönüşümünü, silinenleri veya temizlemeyi geri al |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Geri alınan işlemi ileri al |
 | `E` | Kalem ve silgi arasında geçiş yap |
 | `Ctrl+Shift+Delete` | Tahtayı temizle |
 | `F11` / `Esc` | Tam ekranı aç veya kapat |
 | `F8` | Geliştirici panelini aç veya kapat |
+
+## Fare, Grafik Kalemi ve Matematik Motoru
+
+- **Doğrudan Fare & Stylus Girişi (`I`):** `Hibrit`, `Yalnızca Fare/Kalem` (kamera kapalıyken sıfır gecikmeyle) ve `Yalnızca Kamera` modları arasından seçim yapılabilir. Grafik kaleminin arka silgi ucu (`PointerType.Eraser`) otomatik silgi olarak çalışır; fare ve el takibi aynı anda çakışmaz ve araç çubuğu tıklamaları tuvale sızmaz.
+- **Denklem → Grafik (`M` ve `R`):** [math_engine](src/geoair/math_engine/__init__.py) paketi `SymPy` tabanlı güvenli ayrıştırma (`eval()` yok, örtük çarpma ve LaTeX `\frac`, `\sqrt`, `sin/cos/tan/cot/ln/exp` desteği) ile `1/x` ve `tan(x)` gibi asimptotları bölerek grafiği tahtaya çizer; `R` ile seçilen alandan opsiyonel yerel çevrimdışı OCR çalıştırılabilir ([requirements-ocr.txt](requirements-ocr.txt)).
 
 | Profil | İstenen kamera biçimi | Takip girdisi en fazla | Önizleme zamanlayıcısı |
 | --- | --- | --- | --- |

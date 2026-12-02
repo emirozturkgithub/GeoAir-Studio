@@ -19,6 +19,14 @@ class Fit:
         width, height = sw * scale, sh * scale
         return cls((tw - width) / 2, (th - height) / 2, width, height)
 
+    @classmethod
+    def cover(cls, source: tuple[int, int], target: tuple[int, int]):
+        sw, sh = source
+        tw, th = target
+        scale = max(tw / sw, th / sh)
+        width, height = sw * scale, sh * scale
+        return cls((tw - width) / 2, (th - height) / 2, width, height)
+
     def project(self, point: Point, mirror: bool = False) -> Point:
         x, y = point
         return (self.x + (1 - x if mirror else x) * self.width,

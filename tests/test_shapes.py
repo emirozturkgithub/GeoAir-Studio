@@ -123,9 +123,14 @@ class SmartShapeRecognitionTests(unittest.TestCase):
         engine.finish()
         self.assertIsNone(engine.strokes[-1].shape)
 
-        # Undo removes circle / M cleanly
+        # Undo removes M, 2nd Undo restores circle raw handwriting, 3rd Undo removes circle
         self.assertTrue(engine.undo())
         self.assertEqual(len(engine.strokes), 1)
+        self.assertEqual(engine.strokes[0].shape, "ellipse")
+        self.assertTrue(engine.undo())
+        self.assertEqual(len(engine.strokes), 1)
+        self.assertIsNone(engine.strokes[0].shape)
+        self.assertEqual(len(engine.strokes[0].samples), len(circ))
         self.assertTrue(engine.undo())
         self.assertEqual(len(engine.strokes), 0)
 
@@ -160,6 +165,25 @@ class SmartShapeRecognitionTests(unittest.TestCase):
         engine.handle(PenEvent("point", 3_016_000_000, (210.0, 260.0), 0.18), 0.28)
         engine.finish()
         self.assertEqual(engine.strokes, [])
+
+    def test_tilted_ellipses_recognized_at_various_angles(self):
+        from math import radians
+
+        for aspect in (16 / 9, 4 / 3):
+            for deg in (15.0, 30.0, 45.0, 60.0):
+                ang = radians(deg)
+                ca, sa = cos(ang), sin(ang)
+                pts = []
+                for i in range(49):
+                    t = 2 * pi * i / 48
+                    lx, ly = 0.28 * cos(t), 0.11 * sin(t)
+                    mx = 0.5 * aspect + lx * ca - ly * sa
+                    my = 0.5 + lx * sa + ly * ca
+                    pts.append((mx / aspect, my))
+                res = recognize_shape(pts, aspect_ratio=aspect)
+                self.assertIsNotNone(res, f"Tilted ellipse failed at {deg} deg, aspect {aspect}")
+                self.assertEqual(res.kind, "ellipse")
+                self.assertGreater(abs(res.angle), 0.1)
 
 
 @unittest.skipUnless(find_spec("PySide6") and find_spec("numpy") and find_spec("cv2"),

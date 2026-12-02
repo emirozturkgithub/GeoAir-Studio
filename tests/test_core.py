@@ -109,6 +109,16 @@ class GestureTests(unittest.TestCase):
                          [0, 1, 2, 21])
         self.assertEqual(VideoTimestamps().next(50_000_000), 0)
 
+    def test_lite_4_3_camera_cursor_reaches_full_board_edges(self):
+        lite_size = (640, 480)
+        engine_left = GestureEngine(mirror=False)
+        engine_left.update(hand(0, 0.7, size=lite_size, x=0.0))
+        self.assertAlmostEqual(engine_left.cursor[0], 0.0, places=3)
+
+        engine_right = GestureEngine(mirror=False)
+        engine_right.update(hand(0, 0.7, size=lite_size, x=1.0))
+        self.assertAlmostEqual(engine_right.cursor[0], float(BOARD_SIZE[0]), places=3)
+
 
 class DrawingTests(unittest.TestCase):
     def test_tail_rejects_small_opening_hook_only(self):
@@ -163,6 +173,23 @@ class DrawingTests(unittest.TestCase):
             self.assertTrue(drawing.undo())
         self.assertFalse(drawing.undo())
         self.assertEqual(len(drawing.strokes), 28)
+
+    def test_clear_undo_restores_at_40k_point_limit(self):
+        drawing = StrokeEngine()
+        # Fill board right up to MAX_HISTORY_POINTS (40,000 points across 10 strokes of 4,000 pts each)
+        for s_idx in range(10):
+            base_ns = s_idx * 10_000_000_000
+            drawing.handle(PenEvent("begin", base_ns, (10.0, 20.0), 0.18), 0.30)
+            for p_idx in range(1, 4000):
+                drawing.handle(PenEvent("point", base_ns + p_idx * 1000, (10.0 + p_idx * 0.2, 20.0 + (p_idx % 2)), 0.18), 0.30)
+            drawing.finish()
+        self.assertEqual(drawing.point_count, 40_000)
+        drawing.clear()
+        self.assertEqual(drawing.strokes, [])
+        self.assertEqual(drawing.point_count, 0)
+        self.assertTrue(drawing.undo())
+        self.assertEqual(len(drawing.strokes), 10)
+        self.assertEqual(drawing.point_count, 40_000)
 
     def test_tail_rejects_multi_point_opening_hooks(self):
         # 2-point opening hook

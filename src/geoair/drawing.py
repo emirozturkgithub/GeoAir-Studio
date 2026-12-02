@@ -33,6 +33,7 @@ def shape_segments(
     start: Point,
     end: Point,
     samples: Sequence["Sample"] | None = None,
+    angle: float = 0.0,
 ) -> list[tuple[Point, Point]]:
     if shape == "polygon" or (shape in ("triangle", "rect") and samples is not None and len(samples) >= 3):
         if samples is not None and len(samples) >= 3:
@@ -66,7 +67,12 @@ def shape_segments(
     cy = (start[1] + end[1]) / 2
     rx = abs(end[0] - start[0]) / 2
     ry = abs(end[1] - start[1]) / 2
-    vertices = [(cx + rx * cos(2 * pi * i / 24), cy + ry * sin(2 * pi * i / 24)) for i in range(24)]
+    ca, sa = cos(angle), sin(angle)
+    vertices = []
+    for i in range(24):
+        lx = rx * cos(2 * pi * i / 24)
+        ly = ry * sin(2 * pi * i / 24)
+        vertices.append((cx + lx * ca - ly * sa, cy + lx * sa + ly * ca))
     return [(vertices[i], vertices[(i + 1) % 24]) for i in range(24)]
 
 
@@ -86,6 +92,9 @@ class Stroke:
     bounds: tuple[float, float, float, float]
     pen_type: PenType = "marker"
     shape: ShapeKind | None = None
+    angle: float = 0.0
+    label: str | None = None
+    label_point: Point | None = None
 
     @classmethod
     def finish(cls, active: "ActiveStroke", samples: list[Sample]):
@@ -148,7 +157,7 @@ class Stroke:
             Sample(pt, start_time_ns if idx == 0 else end_time_ns)
             for idx, pt in enumerate(pts)
         )
-        segments = shape_segments(shape, samples[0].point, samples[-1].point, samples)
+        segments = shape_segments(shape, samples[0].point, samples[-1].point, samples, recognized.angle)
         all_pts = [pt for seg in segments for pt in seg]
         x, y = zip(*all_pts)
         radius = effective_width(width, pen_type) / 2
@@ -160,6 +169,7 @@ class Stroke:
             (min(x) - radius, min(y) - radius, max(x) + radius, max(y) + radius),
             pen_type=pen_type,
             shape=shape,
+            angle=recognized.angle,
         )
 
 
@@ -279,6 +289,7 @@ class ActiveShape:
 class UndoAction:
     added: Stroke | None = None
     removed: tuple[Stroke, ...] = ()
+    added_many: tuple[Stroke, ...] = ()
 
     @property
     def added_uid(self) -> int | None:
@@ -287,7 +298,8 @@ class UndoAction:
     @property
     def weight(self) -> int:
         added_weight = len(self.added.samples) if self.added is not None else 0
-        return added_weight + sum(len(stroke.samples) for stroke in self.removed)
+        many_weight = sum(len(stroke.samples) for stroke in self.added_many)
+        return added_weight + many_weight + sum(len(stroke.samples) for stroke in self.removed)
 
 
 class StrokeEngine:
@@ -342,13 +354,17 @@ class StrokeEngine:
     def _push_history(self, action: UndoAction):
         self.history.append(action)
         self.history_weight += action.weight
-        while len(self.history) > MAX_HISTORY_ACTIONS or self.history_weight > MAX_HISTORY_POINTS:
+        while len(self.history) > 1 and (
+            len(self.history) > MAX_HISTORY_ACTIONS or self.history_weight > MAX_HISTORY_POINTS
+        ):
             self.history_weight -= self.history.popleft().weight
 
     def _push_redo(self, action: UndoAction):
         self.redo_stack.append(action)
         self.redo_weight += action.weight
-        while len(self.redo_stack) > MAX_HISTORY_ACTIONS or self.redo_weight > MAX_HISTORY_POINTS:
+        while len(self.redo_stack) > 1 and (
+            len(self.redo_stack) > MAX_HISTORY_ACTIONS or self.redo_weight > MAX_HISTORY_POINTS
+        ):
             self.redo_weight -= self.redo_stack.popleft().weight
 
     def _remember(self, action: UndoAction):
@@ -418,8 +434,10 @@ class StrokeEngine:
                     else None
                 )
                 if recognized is not None:
-                    stroke = Stroke.from_recognized(
-                        self.active.uid,
+                    raw_stroke = Stroke.finish(self.active, samples)
+                    self.next_uid += 1
+                    shape_stroke = Stroke.from_recognized(
+                        self.next_uid,
                         recognized,
                         self.active.color,
                         self.active.width,
@@ -427,11 +445,15 @@ class StrokeEngine:
                         samples[0].time_ns,
                         samples[-1].time_ns,
                     )
+                    self.strokes.append(shape_stroke)
+                    self.point_count += len(shape_stroke.samples)
+                    self._remember(UndoAction(added=raw_stroke))
+                    self._remember(UndoAction(added=shape_stroke, removed=(raw_stroke,)))
                 else:
                     stroke = Stroke.finish(self.active, samples)
-                self.strokes.append(stroke)
-                self.point_count += len(stroke.samples)
-                self._remember(UndoAction(added=stroke))
+                    self.strokes.append(stroke)
+                    self.point_count += len(stroke.samples)
+                    self._remember(UndoAction(added=stroke))
             self.active = None
         if self.active_shape is not None:
             if distance(self.active_shape.start, self.active_shape.end) >= 4.0:
@@ -469,6 +491,46 @@ class StrokeEngine:
         self.revision += 1
         return recognized
 
+    def add_graph_strokes(
+        self,
+        branches: list[list[Point]],
+        label: str | None = None,
+        label_point: Point | None = None,
+        color: str | None = None,
+        width: int | None = None,
+        time_ns: int = 0,
+    ) -> list[Stroke]:
+        self.finish()
+        use_color = color if color is not None else self.color
+        use_width = width if width is not None else max(3, min(6, self.width))
+        added: list[Stroke] = []
+        radius = effective_width(use_width, "marker") / 2
+        for idx, branch in enumerate(branches):
+            if len(branch) < 2:
+                continue
+            self.next_uid += 1
+            samples = tuple(Sample(pt, time_ns) for pt in branch)
+            xs = [pt[0] for pt in branch]
+            ys = [pt[1] for pt in branch]
+            stroke = Stroke(
+                uid=self.next_uid,
+                samples=samples,
+                color=use_color,
+                width=use_width,
+                bounds=(min(xs) - radius, min(ys) - radius, max(xs) + radius, max(ys) + radius),
+                pen_type="marker",
+                shape=None,
+                label=label if idx == 0 else None,
+                label_point=label_point if idx == 0 else None,
+            )
+            self.strokes.append(stroke)
+            added.append(stroke)
+            self.point_count += len(samples)
+        if added:
+            self._remember(UndoAction(added_many=tuple(added)))
+            self.revision += 1
+        return added
+
     def _erase(self, a: Point, b: Point):
         radius = self.eraser_radius
         left, right = sorted((a[0], b[0]))
@@ -496,6 +558,7 @@ class StrokeEngine:
                 stroke.samples[0].point,
                 stroke.samples[-1].point,
                 stroke.samples,
+                stroke.angle,
             ):
                 if segment_distance(p1, p2, a, b) <= radius:
                     return True
@@ -521,8 +584,11 @@ class StrokeEngine:
             return False
         action = self.history.pop()
         self.history_weight -= action.weight
+        added_uids = {stroke.uid for stroke in action.added_many}
         if action.added is not None:
-            self.strokes = [stroke for stroke in self.strokes if stroke.uid != action.added.uid]
+            added_uids.add(action.added.uid)
+        if added_uids:
+            self.strokes = [stroke for stroke in self.strokes if stroke.uid not in added_uids]
         if action.removed:
             self.strokes = sorted([*self.strokes, *action.removed], key=lambda stroke: stroke.uid)
         self._push_redo(action)
@@ -539,8 +605,11 @@ class StrokeEngine:
         if action.removed:
             removed_uids = {stroke.uid for stroke in action.removed}
             self.strokes = [stroke for stroke in self.strokes if stroke.uid not in removed_uids]
+        to_add = list(action.added_many)
         if action.added is not None:
-            self.strokes = sorted([*self.strokes, action.added], key=lambda stroke: stroke.uid)
+            to_add.append(action.added)
+        if to_add:
+            self.strokes = sorted([*self.strokes, *to_add], key=lambda stroke: stroke.uid)
         self._push_history(action)
         self.point_count = sum(len(stroke.samples) for stroke in self.strokes)
         self.revision += 1

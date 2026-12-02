@@ -92,9 +92,24 @@ Ust basliktan veya klavyeden "V" tusuna basarak 3 mod arasinda gecin:
   Silgi ile kismi silme veya Tahtayi Temizle ozelligini deneyin.
 
 
+- Fare ve Grafik Kalemi (I tusu):
+  "Hibrit", "Yalnizca Fare/Kalem" (kamera acmadan sifir gecikmeyle
+  yazim) ve "Yalnizca Kamera" arasinda gecis yapabilirsiniz. Grafik
+  kaleminin arka silgi ucu otomatik silgi olarak calisir.
+
+- Denklem -> Grafik (M ve R tuslari):
+  "M" veya arac cubugundaki "f(x)" ile denklem panelini acip
+  `x^2 - 4`, `2sin(x)`, `\frac{1}{x}` gibi ifadelerin grafigini
+  cizdirebilirsiniz. "R" tusu ile yazili denklemi secip cevrimdisi
+  OCR deneyebilirsiniz (OCR kurulu degilse elle yazim her zaman aktiftir).
+
+
 5. KLAVYE KISAYOLLARI
 ------------------------------------------------------------------------
   V                 : Gorunum degistir (Studio / Ders / Odak)
+  I                 : Giris kaynagi (Hibrit / Fare-Kalem / Kamera)
+  M                 : f(x) Denklem -> Grafik panelini ac / kapat
+  R                 : OCR icin alan secimi (ROI) baslat / iptal et
   T                 : Yuzen arac cubugu temasini degistir
   B                 : Tahta ortami degistir
   K                 : Kilavuz cizgilerini degistir

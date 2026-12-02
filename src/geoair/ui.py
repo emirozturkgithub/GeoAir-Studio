@@ -16,8 +16,11 @@ from .camera import CameraEngine, CameraFormat, list_cameras
 from .config import BOARD_SIZE, MODEL_PATH, TRACKING_GAP_NS
 from .drawing import StrokeEngine
 from .geometry import Fit
-from .gestures import BRIEF_LOSS_NS, GESTURE_MODES, GESTURE_MODE_LABELS, GestureEngine
+from .gestures import BRIEF_LOSS_NS, GESTURE_MODES, GESTURE_MODE_LABELS, GestureEngine, PenEvent
 from .icons import app_logo_icon, tool_icon
+from .math_engine import EquationParseError, MathCoordinateSystem, extract_roi_bw_image, parse_equation, sample_equation
+from .math_engine.panel import EquationPanel
+from .math_engine.worker import OcrWorker
 from .pipeline import CameraPipeline
 from .profiles import CAMERA_SIZES, PROFILES
 from .raster import GUIDE_LABELS, GUIDE_ORDER
@@ -34,6 +37,13 @@ LAYOUT_LABELS: dict[LayoutMode, str] = {
 }
 STUDIO_COLORS = ("#fafafa", "#e4f95b", "#fb923c", "#f472b6")
 DERS_COLORS = ("#1d4ed8", "#e53935", "#16a34a", "#0f172a")
+InputMode = Literal["hybrid", "pointer_only", "camera_only"]
+INPUT_MODES: tuple[InputMode, ...] = ("hybrid", "pointer_only", "camera_only")
+INPUT_MODE_LABELS: dict[InputMode, str] = {
+    "hybrid": "Hibrit (Kamera + Fare/Kalem)",
+    "pointer_only": "Yalnızca Fare/Kalem",
+    "camera_only": "Yalnızca Kamera",
+}
 
 _RECOGNIZED_TR = {
     "line": "Doğru Parçası",
@@ -226,6 +236,14 @@ class MainWindow(QMainWindow):
         self.paused = False
         self.closing = False
         self._toolbar_captured = False
+        self._pointer_active = False
+        self._pointer_saved_tool = None
+        self.input_mode: InputMode = "hybrid"
+        self.roi_mode = False
+        self._roi_anchor = None
+        self._roi_hand_active = False
+        self._ocr_worker = None
+        self.math_coords = MathCoordinateSystem(BOARD_SIZE, (-10.0, 10.0))
         self._dialog_open = False
         self._was_maximized = False
         self.layout_mode: LayoutMode = "studio"
@@ -312,6 +330,11 @@ class MainWindow(QMainWindow):
                 btn.clicked.connect(self._fullscreen)
             self.ders_tool_buttons[bid] = btn
             ders_layout.addWidget(btn)
+        math_ders_btn = QPushButton("f(x)")
+        math_ders_btn.setObjectName("SegBtn")
+        math_ders_btn.setToolTip("Denklem → Grafik (M)")
+        math_ders_btn.clicked.connect(self._toggle_equation_panel)
+        ders_layout.addWidget(math_ders_btn)
         ders_layout.addStretch(1)
         self.ders_color_buttons: dict[str, QPushButton] = {}
         for hex_c in DERS_COLORS:
@@ -366,8 +389,19 @@ class MainWindow(QMainWindow):
         rail_layout.addWidget(full_rail)
         body_layout.addWidget(self.studio_rail)
 
-        # Center Canvas Board
-        self.board = Board(self.drawing, self.metrics, self.toolbar, self._handle_toolbar_click)
+        # Center Canvas Board + Floating Equation Panel
+        self.board = Board(
+            self.drawing,
+            self.metrics,
+            self.toolbar,
+            self._handle_toolbar_click,
+            self._handle_pointer_event,
+        )
+        self.equation_panel = EquationPanel(self.board)
+        self.equation_panel.plot_requested.connect(self._plot_equation)
+        self.equation_panel.roi_requested.connect(self._toggle_roi_mode)
+        self.equation_panel.axes_requested.connect(self._ensure_axes_guide)
+        self.equation_panel.hide()
         body_layout.addWidget(self.board, 1)
 
         # Right Slim Studio Inspector (Studio Mode)
@@ -446,6 +480,10 @@ class MainWindow(QMainWindow):
         convert_shape.clicked.connect(self._convert_last_shape)
         insp.addWidget(convert_shape)
 
+        math_btn = QPushButton("f(x) Denklem → Grafik (M)")
+        math_btn.clicked.connect(self._toggle_equation_panel)
+        insp.addWidget(math_btn)
+
         env_row = QHBoxLayout()
         env_row.setSpacing(6)
         env_btn = QPushButton("Ortam (B)")
@@ -496,6 +534,11 @@ class MainWindow(QMainWindow):
             self.gesture_mode_select.addItem(GESTURE_MODE_LABELS[mode], mode)
         self.gesture_mode_select.currentIndexChanged.connect(self._gesture_mode_changed)
 
+        self.input_mode_select = QComboBox()
+        for mode in INPUT_MODES:
+            self.input_mode_select.addItem(INPUT_MODE_LABELS[mode], mode)
+        self.input_mode_select.currentIndexChanged.connect(self._input_mode_changed)
+
         self.board_mode_select = QComboBox()
         for mode in BOARD_MODES:
             self.board_mode_select.addItem(BOARD_MODE_LABELS[mode], mode)
@@ -530,6 +573,7 @@ class MainWindow(QMainWindow):
             ("", self.refresh),
             ("Profil", self.profile_select),
             ("Çözünürlük", self.size_select),
+            ("Giriş Kaynağı (I)", self.input_mode_select),
             ("Çizim Jesti", self.gesture_mode_select),
             ("Ortam (B)", self.board_mode_select),
             ("Kılavuz (K)", self.guide_select),
@@ -587,6 +631,9 @@ class MainWindow(QMainWindow):
             ("Ctrl+Shift+Z", self._redo),
             ("Ctrl+Shift+Delete", self._clear),
             ("E", self.tool.toggle),
+            ("I", self._cycle_input_mode),
+            ("M", self._toggle_equation_panel),
+            ("R", self._toggle_roi_mode),
             ("V", self._cycle_layout_mode),
             ("T", self._cycle_theme),
             ("B", self._cycle_board_mode),
@@ -660,6 +707,8 @@ class MainWindow(QMainWindow):
                 self.toolbar.set_theme(theme_id)
             self.toolbar._rebuild()
             self.board.camera_status_pill = None
+        self.equation_panel.apply_theme(self.toolbar.theme)
+        self._position_equation_panel()
         self.board.update()
 
     def _cycle_layout_mode(self):
@@ -824,10 +873,186 @@ class MainWindow(QMainWindow):
         else:
             self._reset_gesture()
 
+    def _gesture_hint(self) -> str:
+        if self.input_mode == "pointer_only":
+            return "Yalnızca Fare/Kalem modu aktif."
+        if self.gesture.mode == "index":
+            return "Yazmak için yalnızca işaret parmağını açık tut."
+        return "Yazmak için başparmakla işaret parmağını birleştir."
+
+    def _input_mode_changed(self, *_):
+        mode = self.input_mode_select.currentData()
+        if not mode:
+            return
+        self.input_mode = mode
+        self._reset_gesture()
+        if self.session is not None:
+            self.session.output.drain()
+        self.statusBar().showMessage(f"Giriş kaynağı: {INPUT_MODE_LABELS[mode]} · {self._gesture_hint()}")
+        self.board.update()
+
+    def _cycle_input_mode(self):
+        idx = (INPUT_MODES.index(self.input_mode) + 1) % len(INPUT_MODES)
+        self.input_mode_select.setCurrentIndex(idx)
+
+    def _position_equation_panel(self):
+        pw = self.equation_panel.width()
+        ph = self.equation_panel.sizeHint().height()
+        x = max(12, self.board.width() - pw - 16)
+        y = 54 if self.layout_mode == "odak" else 14
+        self.equation_panel.setGeometry(x, y, pw, ph)
+
+    def _toggle_equation_panel(self):
+        if self.equation_panel.isVisible():
+            self.equation_panel.hide()
+        else:
+            self.equation_panel.apply_theme(self.toolbar.theme)
+            self.equation_panel.show()
+            self._position_equation_panel()
+            self.equation_panel.raise_()
+            self.equation_panel.input_edit.setFocus()
+
+    def _toggle_roi_mode(self):
+        self.roi_mode = not self.roi_mode
+        self.board.roi_mode = self.roi_mode
+        self._roi_anchor = None
+        self._roi_hand_active = False
+        self.board.roi_rect = None
+        if self.roi_mode:
+            if not self.equation_panel.isVisible():
+                self._toggle_equation_panel()
+            self.equation_panel.set_status("Tahtadaki denklemin etrafına fare veya el ile kutu çizin.")
+            self.statusBar().showMessage("OCR Alan Seçimi aktif: denklemin etrafına kutu çizin.")
+        else:
+            self.statusBar().showMessage("OCR Alan Seçimi iptal edildi.")
+        self.board.update()
+
+    def _ensure_axes_guide(self):
+        idx = GUIDE_ORDER.index("axes")
+        self.guide_select.setCurrentIndex(idx)
+
+    def _run_roi_ocr(self, roi_rect: tuple[float, float, float, float]):
+        x0, y0, x1, y1 = roi_rect
+        if abs(x1 - x0) < 12.0 or abs(y1 - y0) < 12.0:
+            self.equation_panel.set_status("Seçilen alan çok küçük; biraz daha büyük bir kutu çizin.")
+            return
+        self.board.cache.update(
+            self.drawing,
+            guide=self.board.guide,
+            guide_light=False,
+            camera_backdrop=False,
+        )
+        bw = extract_roi_bw_image(self.board.cache.static, roi_rect)
+        if self._ocr_worker is not None and self._ocr_worker.isRunning():
+            self._ocr_worker.wait(500)
+        self.equation_panel.set_status("Yerel OCR çalışıyor…")
+        self._ocr_worker = OcrWorker(bw, parent=self)
+        self._ocr_worker.finished_ocr.connect(self._on_ocr_finished)
+        self._ocr_worker.start()
+
+    def _on_ocr_finished(self, result):
+        if not self.equation_panel.isVisible():
+            self._toggle_equation_panel()
+        if result.ok and result.text:
+            self.equation_panel.set_equation_text(result.text, result.message)
+        else:
+            self.equation_panel.set_status(result.message)
+        self.statusBar().showMessage(result.message)
+
+    def _plot_equation(self, raw_text: str):
+        try:
+            parsed = parse_equation(raw_text)
+        except EquationParseError as error:
+            self.equation_panel.set_status(str(error))
+            self.statusBar().showMessage(str(error))
+            return
+
+        branches = sample_equation(parsed, self.math_coords)
+        if not branches:
+            msg = "Bu aralıkta çizilebilir reel nokta bulunamadı."
+            self.equation_panel.set_status(msg)
+            self.statusBar().showMessage(msg)
+            return
+
+        if self.board.guide == "none":
+            self._ensure_axes_guide()
+
+        anchor = branches[0][len(branches[0]) // 2]
+        for pt in branches[0]:
+            if 120.0 <= pt[0] <= BOARD_SIZE[0] - 240.0 and 48.0 <= pt[1] <= BOARD_SIZE[1] - 48.0:
+                anchor = pt
+                break
+        label_text = f"y = {parsed.normalized}" if "=" not in parsed.raw else parsed.raw
+        self.drawing.add_graph_strokes(
+            branches,
+            label=label_text,
+            label_point=(anchor[0] + 10.0, anchor[1] - 10.0),
+            color=self.drawing.color,
+            width=max(3, min(5, self.drawing.width)),
+            time_ns=perf_counter_ns(),
+        )
+        self.equation_panel.set_status(f"Çizildi: {label_text} ({len(branches)} parça)")
+        self.statusBar().showMessage(f"Grafik çizildi: {label_text}")
+        self.board.update()
+
+    def _handle_pointer_event(
+        self,
+        phase: str,
+        board_point: tuple[float, float],
+        is_stylus_eraser: bool,
+        time_ns: int,
+    ):
+        if self.input_mode == "camera_only":
+            return
+        if self.roi_mode:
+            if phase == "begin":
+                self._roi_anchor = board_point
+                self.board.roi_rect = (*board_point, *board_point)
+                self.board.update()
+            elif phase == "point" and self._roi_anchor is not None:
+                self.board.roi_rect = (*self._roi_anchor, *board_point)
+                self.board.update()
+            elif phase == "end" and self._roi_anchor is not None:
+                rect = (*self._roi_anchor, *board_point)
+                self._roi_anchor = None
+                self.board.roi_rect = None
+                self.roi_mode = self.board.roi_mode = False
+                self._run_roi_ocr(rect)
+                self.board.update()
+            return
+
+        # Prevent conflict if camera hand tracking currently owns an active stroke
+        if self.gesture.active and self.drawing.has_active and not self._pointer_active:
+            return
+
+        if phase == "begin":
+            self._pointer_active = True
+            if self.toolbar.open_panel is not None:
+                self.toolbar.close_popover()
+            if is_stylus_eraser and self.drawing.tool != "eraser":
+                self._pointer_saved_tool = self.drawing.tool
+                self.drawing.tool = "eraser"
+            self.drawing.handle(PenEvent("begin", time_ns, board_point, None, opening=False), self.gesture.thresholds[0])
+            self.board.drawing_active = self.drawing.tool != "pointer"
+            self.board.update()
+        elif phase == "point" and self._pointer_active:
+            self.drawing.handle(PenEvent("point", time_ns, board_point, None, opening=False), self.gesture.thresholds[0])
+            self.board.update()
+        elif phase == "end" and self._pointer_active:
+            self.drawing.handle(PenEvent("end", time_ns, board_point, None, opening=False), self.gesture.thresholds[0])
+            self._pointer_active = False
+            if self._pointer_saved_tool is not None:
+                self.drawing.tool = self._pointer_saved_tool
+                self._pointer_saved_tool = None
+            self.board.drawing_active = False
+            self.board.update()
+
     def _reset_gesture(self, discard_inflight: bool = True):
         self.gesture.reset()
-        self.drawing.finish()
+        if not self._pointer_active:
+            self.drawing.finish()
         self._toolbar_captured = False
+        self._roi_hand_active = False
         self.toolbar.clear_hover()
         if discard_inflight:
             self.accept_from = perf_counter_ns()
@@ -863,9 +1088,15 @@ class MainWindow(QMainWindow):
         self.gesture.filter.beta = self.beta.value()
 
     def _sync_controls_from_drawing(self):
+        tool_labels = {
+            "pointer": "İmleç",
+            "pen": "Kalem",
+            "eraser": "Silgi",
+            "shape": "Şekil",
+        }
         self.tool.blockSignals(True)
         self.tool.setChecked(self.drawing.tool == "eraser")
-        self.tool.setText("Silgi" if self.drawing.tool == "eraser" else "Kalem")
+        self.tool.setText(tool_labels.get(self.drawing.tool, "Kalem"))
         self.tool.blockSignals(False)
 
         for bid in ("pen", "eraser", "shape"):
@@ -903,6 +1134,9 @@ class MainWindow(QMainWindow):
         if button_id == "action:custom_color":
             self._choose_color()
             return
+        if button_id == "action:math":
+            self._toggle_equation_panel()
+            return
         status = self.toolbar.apply(button_id, self.drawing)
         self._sync_controls_from_drawing()
         if status:
@@ -926,6 +1160,7 @@ class MainWindow(QMainWindow):
         theme_id = self.theme_select.currentData()
         if theme_id:
             self.toolbar.set_theme(theme_id)
+            self.equation_panel.apply_theme(theme_id)
             self.statusBar().showMessage(f"Tema: {THEMES[theme_id].name}")
             self.board.update()
 
@@ -934,6 +1169,7 @@ class MainWindow(QMainWindow):
         self.theme_select.blockSignals(True)
         self.theme_select.setCurrentIndex(THEME_ORDER.index(theme_id))
         self.theme_select.blockSignals(False)
+        self.equation_panel.apply_theme(theme_id)
         self.statusBar().showMessage(f"Tema: {THEMES[theme_id].name}")
         self.board.update()
 
@@ -1030,13 +1266,13 @@ class MainWindow(QMainWindow):
             if self.format_seen is not None:
                 self._reset_gesture()
             self.format_seen = actual
-            self.toolbar.set_bounds(Fit.inside(actual.size, BOARD_SIZE))
+            self.toolbar.set_bounds(Fit(0.0, 0.0, float(BOARD_SIZE[0]), float(BOARD_SIZE[1])))
             width, height = actual.size
             requested = session.camera.requested
             fps = f"{actual.fps:g} FPS" if actual.fps > 0 else "sürücü FPS bildirmedi"
             self.statusBar().showMessage(
                 f"İstenen {requested.size[0]}×{requested.size[1]} @ {requested.fps:g} | "
-                f"Kare {width}×{height} · {fps} | Yazmak için başparmakla işaret parmağını birleştir."
+                f"Kare {width}×{height} · {fps} | {self._gesture_hint()}"
             )
         render = False
         frame = session.frames.peek()
@@ -1054,9 +1290,35 @@ class MainWindow(QMainWindow):
                 continue
             if actual and observation.frame_size != actual.size:
                 continue
-            self.toolbar.set_bounds(Fit.inside(observation.frame_size, BOARD_SIZE))
+            self.toolbar.set_bounds(Fit(0.0, 0.0, float(BOARD_SIZE[0]), float(BOARD_SIZE[1])))
             self.last_observation_wall_ns = now
+            if self.input_mode == "pointer_only":
+                if self.gesture.active:
+                    self.gesture.reset()
+                self.board.cursor = None
+                self.board.observation = observation
+                self.board.drawing_active = self._pointer_active and self.drawing.tool != "pointer"
+                render = True
+                continue
             for event in self.gesture.update(observation):
+                if self._pointer_active:
+                    continue
+                if self.roi_mode:
+                    if event.kind == "begin" and event.point is not None:
+                        self._roi_hand_active = True
+                        self._roi_anchor = event.point
+                        self.board.roi_rect = (*event.point, *event.point)
+                    elif event.kind == "point" and self._roi_hand_active and self._roi_anchor is not None and event.point is not None:
+                        self.board.roi_rect = (*self._roi_anchor, *event.point)
+                    elif event.kind == "end" and self._roi_hand_active and self._roi_anchor is not None:
+                        end_pt = self.gesture.cursor or self._roi_anchor
+                        rect = (*self._roi_anchor, *end_pt)
+                        self._roi_hand_active = False
+                        self._roi_anchor = None
+                        self.board.roi_rect = None
+                        self.roi_mode = self.board.roi_mode = False
+                        self._run_roi_ocr(rect)
+                    continue
                 if event.kind == "begin":
                     hit = self.toolbar.hit_test(event.point)
                     if hit is not None:
@@ -1079,7 +1341,7 @@ class MainWindow(QMainWindow):
                         self._toolbar_captured = False
                     else:
                         self.drawing.handle(event, self.gesture.thresholds[0])
-            if observation.detected and self.gesture.cursor is not None:
+            if not self._pointer_active and not self.roi_mode and observation.detected and self.gesture.cursor is not None:
                 dwell_hit = self.toolbar.hover(
                     self.gesture.cursor,
                     now,
@@ -1089,7 +1351,7 @@ class MainWindow(QMainWindow):
                     self._activate_toolbar_button(dwell_hit)
             else:
                 self.toolbar.clear_hover()
-            self.board.cursor = self.gesture.cursor
+            self.board.cursor = None if self._pointer_active else self.gesture.cursor
             self.board.observation = observation
             self.board.drawing_active = bool(
                 self.drawing.has_active
@@ -1246,7 +1508,14 @@ class MainWindow(QMainWindow):
             f"Arayüzde atlanan {data['delivery_drops']}"
         )
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "equation_panel") and self.equation_panel.isVisible():
+            self._position_equation_panel()
+
     def closeEvent(self, event):
+        if self._ocr_worker is not None and self._ocr_worker.isRunning():
+            self._ocr_worker.wait(500)
         if self.session is None and self.scan is None:
             self.display_timer.stop()
             self.metrics_timer.stop()

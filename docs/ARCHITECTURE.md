@@ -16,9 +16,23 @@ MediaPipe 0.10.32’nin bağımlılık bildirimi `opencv-contrib-python` ister. 
 
 ## Pinch, filtre ve kuyruk
 
-Pinch oranının payı başparmak ucu (4) ile işaret ucu (8) arası, paydası bilek (0) ile orta parmak kökü (9) arasıdır. Her iki uzaklıkta da normalize x farkı görüntü en-boy oranıyla çarpılır ve MediaPipe’ın sağladığı `z` derinlik farkı ağırlıklandırılmış (`0.75`) olarak 3B Öklid mesafesine katılır; böylece parmaklar kameraya doğru açıldığında 2B örtüşmeden dolayı çizgi takılı kalmaz. El boyutuna bölmek kameraya uzaklığın etkisini azaltır. Aşırı küçük veya geçersiz avuç ölçümü takip kaybı olarak ele alınır.
+Pinch oranının payı başparmak ucu (4) ile işaret ucu (8) arası, paydası bilek (0) ile orta parmak kökü (9) arasındaki 3B uzaklık ile avuç genişliği (`5–17 × 1.15`) maksimumudur; `z` derinlik ağırlığı `0.38` olarak ayarlıdır. Başlangıçta 24 ms’lik kısa onay süresi korunur; 1–2 kare / `<= 80 ms` anlık el kayıpları köprülenir ve uzakta yeniden belirme çizgi çekmeden sıfırlanır.
 
-Varsayılan kapanma eşiği 0,28, açılma eşiği 0,43. Aradaki bölge aktif çizgiyi devam ettirir. Başlangıçta 24 ms’lik kısa onay süresi korunur; bırakmada ise eşik aşıldığında veya açılma hızı yükseldiğinde bekleme olmadan anında kesilir. Bırakma anında son 50 ms içindeki kuyruk noktaları kırpılır ve ardışık iki kare arasında mantıksal tahtanın %12’sini aşan ani sıçrama ile birlikte bırakma eğilimi varsa sıçrama noktası eklenmeden çizgi sonlandırılır. El kaybı, geçersiz ölçüm veya 250 ms takip boşluğu aktif çizgiyi bitirir ve filtreyi sıfırlar.
+Varsayılan kapanma eşiği 0,30, açılma eşiği 0,43. Eşik altı ani açılma için 2 ardışık açılma karesi aranır; sert eşik `>= 0,43` 1 karede keser. Bırakma anında son 50 ms içindeki yalnız savrulma/geri dönüş uçları kırpılır (`3`, `5` son kıvrımları korunur). One Euro Filter `1280×720` uzayına göre `min_cutoff=1.35`, `beta=0.005` ve `deadband=1.2 px` kullanır; serbest ve fosforlu kalem yolları kuadratik Bézier (`quadTo`) ile çizilir.
+
+Fare ve grafik kalemi (`tabletEvent`) girişleri 1-Euro filtresini atlayarak sıfır gecikmeyle doğrudan `StrokeEngine`’e bağlanır ve aktif el takibiyle karşılıklı kilitleme kullanır. `640×480` (4:3) kameralar `Fit.cover` projeksiyonuyla `1280×720` tahtanın tamamına erişir.
+
+## Bağımsız matematik motoru (`src/geoair/math_engine/`)
+
+`mediapipe` bağımlılığı olmayan `math_engine` alt paketi Denklem → Grafik ve opsiyonel yerel OCR akışını sağlar:
+- `coords.py`: `x ∈ [-10, 10]` varsayılan izotropik tahta ↔ matematiksel koordinat dönüşümü (`64 px/birim`, `Koordinat Ekseni (X-Y)` kılavuzundaki birim çentik ve sayılarla 1:1 hizalı).
+- `parser.py`: `eval()` kullanmadan yalnızca `SymPy` (`parse_expr` + `SAFE_LOCALS`, örtük çarpma, üs, LaTeX `\frac`/`\sqrt`, trigonometrik/logaritmik ifadeler ve kod enjeksiyonu reddi).
+- `sampler.py`: NumPy vektörel örnekleme ve `1/x`, `tan(x)` gibi düşey asimptot sıçramalarında dal bölme; grafikler tek adımda geri alınabilir statik `Stroke` olarak eklenir.
+- `ocr.py` & `worker.py` & `panel.py`: `R` ile seçilen alandan siyah-beyaz kırpma, `QThread` üzerinden internet bağlantısı gerektirmeyen yerel OCR çağrısı (kurulu değilse Türkçe bilgi verip manuel girişi açık bırakır) ve 3 temaya uyumlu `EquationPanel`.
+
+## Akıllı şekil tanıma (`shapes.py`)
+
+`shapes.py`, `aspect_ratio` ile izotropik uzayda doğru (`±5°` hizalı), üçgen, kare, dikdörtgen ve **PCA tabanlı dönme-değişmez eğik elips / çember** tanıma yapar. Akıllı Şekil (`S`) otomatik dönüştürdüğünde ilk `Ctrl+Z` ham el yazısına, ikinci `Ctrl+Z` boş hâle döner. 40.000 nokta sınırında `Temizle → Geri Al` son geri alma kaydını korur.
 
 İkinci çizim modu olarak **Tek Parmak (İşaret)** modu bilekten parmak ucu/PIP eklemi oranlarıyla elin eğimine dayanıklı çalışır: yalnızca işaret parmağı açıkken çizer, diğer herhangi bir parmak açıldığında veya işaret parmağı kapandığında anında bırakır. İmleç gezinirken içi boş halka, çizim aktifken kalem rengiyle dolu parlak nokta olarak çizilir.
 

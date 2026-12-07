@@ -22,7 +22,14 @@ JUMP_LIMIT = 0.12 * max(BOARD_SIZE)
 REAPPEAR_RESET_LIMIT = 0.10 * max(BOARD_SIZE)
 DEFAULT_PINCH_START = 0.26
 DEFAULT_PINCH_END = 0.36
+# A ratio this far above the release threshold is an unambiguous open hand and cuts instantly.
+# Borderline readings (end <= ratio < end + margin) freeze the pen and must be confirmed by the
+# next frame, so a single noisy landmark frame no longer splits a stroke in two.
+RELEASE_CLEAR_MARGIN = 0.10
+# A fist seen during an active stroke only ends it once it persists this long (and for at least
+# FIST_END_FRAMES frames); shorter fist readings are usually landmark collapses during fast motion.
 FIST_END_FRAMES = 3
+FIST_END_NS = 150_000_000
 
 
 @dataclass(frozen=True)
@@ -78,6 +85,8 @@ class GestureEngine:
         self._loss_frames = 0
         self._open_streak = 0
         self._fist_streak = 0
+        self._fist_since = None
+        self._release_pending = False
         self.filter.reset()
         return events
 
@@ -87,6 +96,8 @@ class GestureEngine:
         self.close_since = self.close_point = None
         self._open_streak = 0
         self._fist_streak = 0
+        self._fist_since = None
+        self._release_pending = False
         self.last_ratio = None
         self.last_fist = False
         if self._loss_since is None:
@@ -194,7 +205,13 @@ class GestureEngine:
         self.last_ratio = ratio
         fist = is_fist(observation.landmarks, aspect, observation.depths)
         self.last_fist = fist
-        self._fist_streak = self._fist_streak + 1 if fist else 0
+        if fist:
+            if self._fist_streak == 0:
+                self._fist_since = time_ns
+            self._fist_streak += 1
+        else:
+            self._fist_streak = 0
+            self._fist_since = None
         start, end = self.thresholds
         dr = (ratio - self.prev_ratio) if self.prev_ratio is not None else 0.0
         dt_s = (
@@ -220,21 +237,31 @@ class GestureEngine:
             else:
                 self.armed = ratio >= end
         elif self.active:
-            if ratio >= end or fast_opening or (jump_dist > JUMP_LIMIT and opening_tendency):
+            clear_open = ratio >= end + RELEASE_CLEAR_MARGIN
+            confirmed_open = ratio >= end and self._release_pending
+            jump_release = jump_dist > JUMP_LIMIT and opening_tendency
+            fist_confirmed = (
+                fist
+                and self._fist_streak >= FIST_END_FRAMES
+                and self._fist_since is not None
+                and time_ns - self._fist_since >= FIST_END_NS
+            )
+            if clear_open or confirmed_open or fast_opening or jump_release or fist_confirmed:
                 self.active = False
                 self.open_since = None
                 self._open_streak = 0
                 self._fist_streak = 0
+                self._fist_since = None
+                self._release_pending = False
                 events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
+            elif ratio >= end:
+                # Borderline opening: freeze the pen (no new point) until the next frame confirms it.
+                self._release_pending = True
             elif fist:
-                if self._fist_streak >= FIST_END_FRAMES:
-                    self.active = False
-                    self.open_since = None
-                    self._open_streak = 0
-                    self._fist_streak = 0
-                    events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
-                # Otherwise hold active stroke on ambiguous single/brief fist without appending a point
+                # Brief fist reading: hold the stroke without appending a point.
+                self._release_pending = False
             else:
+                self._release_pending = False
                 self.open_since = None
                 events += (PenEvent("point", time_ns, self.cursor, ratio),)
         else:

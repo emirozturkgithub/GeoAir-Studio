@@ -80,16 +80,27 @@ def _pose_obs(
 
 class FastReleaseAndDepthTests(unittest.TestCase):
     def test_fast_release_on_threshold_and_opening_velocity(self):
-        # 1. Instant cut when ratio reaches tightened end threshold (0.36)
+        # 1a. Clearly open hand (>= end + margin) cuts instantly in one frame
         engine = GestureEngine()
         for ms, ratio in ((0, 0.7), (10, 0.18), (38, 0.18)):
             engine.update(_pinch_obs(ms, ratio))
         self.assertTrue(engine.active)
 
-        end_ev = engine.update(_pinch_obs(54, 0.37))
+        end_ev = engine.update(_pinch_obs(54, 0.47))
         self.assertEqual([e.kind for e in end_ev], ["end"])
         self.assertTrue(end_ev[0].opening)
         self.assertFalse(engine.active)
+
+        # 1b. Borderline release (0.36 <= ratio < 0.46) freezes the pen, next frame confirms the cut
+        engine_b = GestureEngine()
+        for ms, ratio in ((0, 0.7), (10, 0.18), (38, 0.18)):
+            engine_b.update(_pinch_obs(ms, ratio))
+        self.assertEqual(engine_b.update(_pinch_obs(54, 0.37)), ())
+        self.assertTrue(engine_b.active)
+        confirm_ev = engine_b.update(_pinch_obs(70, 0.38))
+        self.assertEqual([e.kind for e in confirm_ev], ["end"])
+        self.assertTrue(confirm_ev[0].opening)
+        self.assertFalse(engine_b.active)
 
         # 2. Single-frame sub-threshold spike does NOT falsely cut an active stroke
         engine2 = GestureEngine()
@@ -174,7 +185,7 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         self.assertEqual(len(strokes.strokes), 1)
         self.assertIsNone(strokes.active)
 
-        # Also: 1 ambiguous fist frame holds without appending a sample; sustained fist ends cleanly
+        # Also: brief fist frames hold without appending a sample; a fist sustained >= 150 ms ends cleanly
         step(_pinch_skel(t, 0.25, 0.25, pinched=False, fist=False))
         t += 20
         step(_pinch_skel(t, 0.25, 0.25, pinched=True, fist=False))
@@ -184,13 +195,40 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         samples_before_fist = len(strokes.active.stable) + len(strokes.active.tail)
         t += 20
         step(_pinch_skel(t, 0.30, 0.26, pinched=True, fist=True))
+        fist_start = t
         self.assertTrue(engine.active)
         self.assertEqual(len(strokes.active.stable) + len(strokes.active.tail), samples_before_fist)
-        for step_idx in range(2):
-            t += 20
-            step(_pinch_skel(t, 0.31 + step_idx * 0.01, 0.26, pinched=True, fist=True))
+        while engine.active and t - fist_start < 400:
+            t += 30
+            step(_pinch_skel(t, 0.30, 0.26, pinched=True, fist=True))
+            if t - fist_start < 150:
+                self.assertTrue(engine.active)
         self.assertFalse(engine.active)
+        self.assertGreaterEqual(t - fist_start, 150)
         self.assertEqual(len(strokes.strokes), 2)
+
+    def test_single_frame_noise_and_brief_fist_do_not_split_stroke(self):
+        # Real-camera pattern: one noisy frame reads 0.36-0.37 (or collapses into a fist) mid-letter.
+        engine, strokes = GestureEngine(mirror=False), StrokeEngine()
+
+        def step(obs):
+            for ev in engine.update(obs):
+                strokes.handle(ev, engine.thresholds[0])
+
+        for ms, x, ratio in ((0, 0.30, 0.7), (10, 0.30, 0.2), (40, 0.31, 0.2), (73, 0.32, 0.21)):
+            step(_pinch_obs(ms, ratio, x=x))
+        self.assertTrue(engine.active)
+        # Single borderline spike, then back to a firm pinch -> same stroke continues
+        step(_pinch_obs(106, 0.366, x=0.33))
+        self.assertTrue(engine.active)
+        for ms, x in ((140, 0.34), (173, 0.35), (206, 0.36)):
+            step(_pinch_obs(ms, 0.19, x=x))
+        self.assertTrue(engine.active)
+        self.assertEqual(len(strokes.strokes), 0)
+        # Deliberate opening ends it
+        step(_pinch_obs(240, 0.6, x=0.36))
+        self.assertFalse(engine.active)
+        self.assertEqual(len(strokes.strokes), 1)
 
     def test_natural_bent_pinch_does_not_split_active_stroke(self):
         def _bent_pinch_obs(ms, x, y, index_bent=False, others="open"):

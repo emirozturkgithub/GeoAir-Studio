@@ -10,7 +10,7 @@ from .shapes import RecognizedShape, recognize_shape
 
 TAIL_NS = 55_000_000
 TAIL_POINTS = 6
-RELEASE_TRIM_NS = 50_000_000
+RELEASE_TRIM_NS = 140_000_000
 MAX_STROKE_POINTS = 4096
 MAX_HISTORY_POINTS = 40_000
 MAX_HISTORY_ACTIONS = 32
@@ -193,23 +193,19 @@ class ActiveStroke:
             self.tail.append(sample)
 
     def finalized(self, opening: bool, start_ratio: float, end_time_ns: int | None = None) -> list[Sample]:
-        tail = list(self.tail)
-        # Pass 1: Trim only release artifacts (flings, reversals, sharp opening kinks) within 50 ms
+        points = list(self.stable) + list(self.tail)
+        # Pass 1: Trim release artifacts (flings, reversals, sharp opening kinks) within 140 ms
         # while preserving smooth curved endings such as '3' and '5'.
-        if opening and tail:
-            ref_ns = end_time_ns if end_time_ns is not None else tail[-1].time_ns
+        if opening and points:
+            ref_ns = end_time_ns if end_time_ns is not None else points[-1].time_ns
             trimmed = 0
             while (
-                trimmed < 2
-                and tail
-                and len(self.stable) + len(tail) > 2
-                and ref_ns - tail[-1].time_ns <= RELEASE_TRIM_NS
-                and (tail[-1].ratio is None or tail[-1].ratio > start_ratio)
+                trimmed < 3
+                and len(points) > 2
+                and ref_ns - points[-1].time_ns <= RELEASE_TRIM_NS
+                and (points[-1].ratio is None or points[-1].ratio > start_ratio)
             ):
-                preceding = self.stable + tail[:-1]
-                if len(preceding) < 2:
-                    break
-                a, b, c = preceding[-2], preceding[-1], tail[-1]
+                a, b, c = points[-3], points[-2], points[-1]
                 prev_vx = b.point[0] - a.point[0]
                 prev_vy = b.point[1] - a.point[1]
                 cur_vx = c.point[0] - b.point[0]
@@ -231,46 +227,74 @@ class ActiveStroke:
                 is_reverse = cos_angle < 0.0
                 is_opening_kink = (
                     c.ratio is not None
-                    and c.ratio > start_ratio + 0.08
-                    and (cos_angle < 0.25 or (cur_len > 20.0 and cur_speed > 1.6 * prev_speed))
+                    and c.ratio > start_ratio + 0.05
+                    and (cos_angle < 0.25 or (cur_len > 18.0 and cur_speed > 1.65 * prev_speed))
                 )
                 if is_fling or is_reverse or is_opening_kink:
-                    tail.pop()
+                    points.pop()
                     trimmed += 1
                 else:
                     break
 
         best_trim = 0
-        # Pass 2: Discard any remaining short reversing tip (1..N points, <= 9 px).
-        if opening and tail:
-            max_trim = min(len(tail), len(self.stable) + len(tail) - 3)
-            for k in range(1, max_trim + 1):
-                suffix = tail[-k:]
-                if not all(s.ratio is not None and s.ratio > start_ratio for s in suffix):
-                    break
-                base = self.stable + tail[:-k]
-                a, b = base[-2].point, base[-1].point
-                ux, uy = b[0] - a[0], b[1] - a[1]
-                u_len = hypot(ux, uy)
-                total_len = 0.0
-                prev = b
-                all_reversing = u_len > 0
-                for sample in suffix:
-                    vx, vy = sample.point[0] - prev[0], sample.point[1] - prev[1]
-                    step = hypot(vx, vy)
-                    total_len += step
-                    if total_len > 9.0:
+        # Pass 2: Discard multi-point reversing hooks (<= 45 px) or post-pause opening flings.
+        if opening and len(points) > 3:
+            ref_ns = end_time_ns if end_time_ns is not None else points[-1].time_ns
+            if ref_ns - points[-1].time_ns <= RELEASE_TRIM_NS:
+                max_trim = min(TAIL_POINTS, len(points) - 3)
+                for k in range(1, max_trim + 1):
+                    suffix = points[-k:]
+                    if not all(
+                        s.ratio is not None
+                        and s.ratio > start_ratio
+                        and points[-1].time_ns - s.time_ns <= RELEASE_TRIM_NS
+                        for s in suffix
+                    ):
                         break
-                    if ux * vx + uy * vy >= -0.15 * u_len * step:
-                        all_reversing = False
-                    prev = sample.point
-                if total_len > 9.0:
-                    break
-                if all_reversing:
-                    best_trim = k
+                    base = points[:-k]
+                    b_sample = base[-1]
+                    b = b_sample.point
+                    a_sample = base[-2]
+                    for back in range(2, min(len(base), 5) + 1):
+                        cand = base[-back]
+                        if hypot(b[0] - cand.point[0], b[1] - cand.point[1]) >= 8.0:
+                            a_sample = cand
+                            break
+                    a = a_sample.point
+                    ux, uy = b[0] - a[0], b[1] - a[1]
+                    u_len = hypot(ux, uy)
+                    total_len = 0.0
+                    prev = b
+                    all_reversing = u_len > 0
+                    for sample in suffix:
+                        vx, vy = sample.point[0] - prev[0], sample.point[1] - prev[1]
+                        step = hypot(vx, vy)
+                        total_len += step
+                        if total_len > 45.0:
+                            break
+                        if ux * vx + uy * vy >= -0.15 * u_len * step:
+                            all_reversing = False
+                        prev = sample.point
+
+                    inst_prev = base[-2]
+                    inst_len = hypot(b[0] - inst_prev.point[0], b[1] - inst_prev.point[1])
+                    inst_dt = max((b_sample.time_ns - inst_prev.time_ns) * 1e-9, 1e-3)
+                    inst_speed = inst_len / inst_dt
+                    onset = suffix[0]
+                    onset_step = hypot(onset.point[0] - b[0], onset.point[1] - b[1])
+                    onset_dt = max((onset.time_ns - b_sample.time_ns) * 1e-9, 1e-3)
+                    onset_speed = onset_step / onset_dt
+                    is_opening_surge = (
+                        inst_len < 16.0
+                        and onset_step > 22.0
+                        and onset_speed > 2.5 * max(inst_speed, 1.0)
+                        and any(s.ratio is not None and s.ratio >= start_ratio + 0.07 for s in suffix)
+                    )
+                    if (total_len <= 45.0 and all_reversing) or is_opening_surge:
+                        best_trim = k
         if best_trim:
-            return self.stable + tail[:-best_trim]
-        return self.stable + tail
+            return points[:-best_trim]
+        return points
 
 
 @dataclass

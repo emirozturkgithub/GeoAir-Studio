@@ -338,6 +338,100 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         self.assertEqual([e.kind for e in end_ev], ["end"])
         self.assertFalse(engine.active)
 
+    def test_fist_disarms_pinch_so_unfolding_fist_leaves_zero_marks(self):
+        def _hand(ms, ratio, fist=False, x=0.5):
+            obs = _pose_obs(
+                ms,
+                index_ext=not fist,
+                middle_ext=not fist,
+                ring_ext=not fist,
+                pinky_ext=not fist,
+                x=x,
+                y=0.75,
+            )
+            pts = list(obs.landmarks)
+            palm = 0.20
+            aspect = BOARD_SIZE[0] / BOARD_SIZE[1]
+            pts[4] = (pts[8][0] + (ratio * palm) / aspect, pts[8][1])
+            return HandObservation(ms * 1_000_000, BOARD_SIZE, tuple(pts))
+
+        engine = GestureEngine(mirror=False)
+        # Arm with open hand, then close into a true fist -> engine disarms
+        engine.update(_hand(0, 0.65, fist=False))
+        self.assertTrue(engine.armed)
+        engine.update(_hand(20, 0.20, fist=True))
+        self.assertFalse(engine.armed)
+        self.assertFalse(engine.active)
+
+        # Unfolding fist where tips momentarily brush within pinch start threshold for 60 ms -> 0 events
+        for ms in (45, 75, 105):
+            ev = engine.update(_hand(ms, 0.18, fist=False))
+            self.assertEqual(ev, ())
+            self.assertFalse(engine.active)
+
+        # Open hand clearly re-arms; then a firm pinch starts normally
+        engine.update(_hand(135, 0.55, fist=False))
+        self.assertTrue(engine.armed)
+        engine.update(_hand(165, 0.18, fist=False))
+        ev = engine.update(_hand(195, 0.18, fist=False))
+        self.assertEqual([e.kind for e in ev], ["begin", "point"])
+        self.assertTrue(engine.active)
+
+    def test_marginal_flyby_overlap_and_fast_drift_do_not_trigger_false_start(self):
+        engine = GestureEngine(mirror=False)
+        engine.update(_pinch_obs(0, 0.70, x=0.20))
+
+        # 1. Shallow marginal graze (0.28 in 0.26..0.30) lasting only 28 ms does NOT start (< 55 ms)
+        self.assertEqual(engine.update(_pinch_obs(10, 0.28, x=0.20)), ())
+        self.assertEqual(engine.update(_pinch_obs(38, 0.28, x=0.20)), ())
+        self.assertFalse(engine.active)
+        self.assertEqual(engine.update(_pinch_obs(70, 0.55, x=0.20)), ())
+        self.assertFalse(engine.active)
+
+        # 2. Fast mid-carry jump (> 75 px) re-anchors confirmation instead of emitting a fly-by dot
+        self.assertEqual(engine.update(_pinch_obs(100, 0.18, x=0.20)), ())
+        self.assertEqual(engine.update(_pinch_obs(130, 0.18, x=0.26)), ())  # +76.8 px > 75 px
+        self.assertFalse(engine.active)
+        self.assertEqual(engine.update(_pinch_obs(150, 0.55, x=0.30)), ())
+        self.assertFalse(engine.active)
+
+        # 3. Steady pinch starts cleanly
+        self.assertEqual(engine.update(_pinch_obs(180, 0.18, x=0.30)), ())
+        ev = engine.update(_pinch_obs(210, 0.18, x=0.30))
+        self.assertEqual([e.kind for e in ev], ["begin", "point"])
+        self.assertTrue(engine.active)
+
+    def test_gentle_multiframe_release_hook_and_opening_surge_trimmed_preserving_3_5(self):
+        # A. 3-point 28 px reversing hook over 90 ms with end arriving 70 ms later (borderline freeze)
+        drawing_a = StrokeEngine()
+        for t_ms, pt, r in (
+            (0, (100.0, 100.0), 0.18),
+            (30, (140.0, 100.0), 0.18),
+            (60, (180.0, 100.0), 0.18),
+            (90, (182.0, 100.0), 0.22),
+            (120, (174.0, 100.0), 0.32),
+            (150, (164.0, 100.0), 0.35),
+            (180, (154.0, 100.0), 0.38),
+        ):
+            kind = "begin" if t_ms == 0 else "point"
+            drawing_a.handle(PenEvent(kind, t_ms * 1_000_000, pt, r), 0.30)
+        drawing_a.handle(PenEvent("end", 250_000_000, ratio=0.44, opening=True), 0.30)
+        self.assertEqual(drawing_a.strokes[0].samples[-1].point, (182.0, 100.0))
+
+        # B. Post-pause 2-point downward opening surge when fingers separate at bottom of '5'
+        drawing_b = StrokeEngine()
+        for t_ms, pt, r in (
+            (0, (740.0, 505.0), 0.20),
+            (33, (745.0, 521.0), 0.22),
+            (67, (746.2, 525.5), 0.24),
+            (100, (753.6, 563.6), 0.39),
+            (133, (762.2, 589.4), 0.34),
+        ):
+            kind = "begin" if t_ms == 0 else "point"
+            drawing_b.handle(PenEvent(kind, t_ms * 1_000_000, pt, r), 0.30)
+        drawing_b.handle(PenEvent("end", 200_000_000, ratio=0.55, opening=True), 0.30)
+        self.assertEqual([s.point for s in drawing_b.strokes[0].samples], [(740.0, 505.0), (745.0, 521.0), (746.2, 525.5)])
+
     def test_natural_bent_pinch_does_not_split_active_stroke(self):
         def _bent_pinch_obs(ms, x, y, index_bent=False, others="open"):
             obs = _pose_obs(

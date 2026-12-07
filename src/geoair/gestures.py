@@ -16,6 +16,9 @@ GESTURE_MODE_LABELS: dict[GestureMode, str] = {
 }
 
 CLOSE_CONFIRM_NS = 24_000_000
+CLOSE_MARGINAL_CONFIRM_NS = 55_000_000
+MAX_START_DRIFT = 75.0
+MAX_MARGINAL_START_DRIFT = 42.0
 BRIEF_LOSS_NS = 95_000_000
 MAX_BRIEF_LOSS_FRAMES = 2
 JUMP_LIMIT = 0.12 * max(BOARD_SIZE)
@@ -85,6 +88,8 @@ class GestureEngine:
         self.armed = False
         self.close_since = self.open_since = self.last_time = None
         self.close_point = None
+        self.close_raw_point: Point | None = None
+        self.close_marginal = False
         self.cursor = None
         self.raw_cursor: Point | None = None
         self.prev_ratio = None
@@ -106,7 +111,8 @@ class GestureEngine:
     def _handle_missing(self, time_ns: int, events: tuple[PenEvent, ...]) -> tuple[PenEvent, ...]:
         self.cursor = None
         self.raw_cursor = None
-        self.close_since = self.close_point = None
+        self.close_since = self.close_point = self.close_raw_point = None
+        self.close_marginal = False
         self._open_streak = 0
         self._fist_streak = 0
         self._fist_since = None
@@ -274,11 +280,13 @@ class GestureEngine:
         opening_tendency = (ratio > start) or (self.prev_ratio is not None and dr >= 0.03)
 
         if not self.armed:
+            assert start_ratio is not None
             if fist:
-                self.close_since = self.close_point = None
+                self.close_since = self.close_point = self.close_raw_point = None
+                self.close_marginal = False
                 self._open_streak = 0
             else:
-                self.armed = ratio >= end
+                self.armed = start_ratio >= end
         elif self.active:
             clear_open = ratio >= end + RELEASE_CLEAR_MARGIN
             closing_back = dr <= -0.004 and ratio < end + RELEASE_CLEAR_MARGIN
@@ -313,24 +321,50 @@ class GestureEngine:
                 events += (PenEvent("point", time_ns, self.cursor, ratio),)
         else:
             assert start_ratio is not None and metrics is not None
+            is_marginal = start_ratio > max(0.0, start - 0.06)
             if fist:
-                self.close_since = self.close_point = None
+                self.armed = False
+                self.close_since = self.close_point = self.close_raw_point = None
+                self.close_marginal = False
                 self._open_streak = 0
             elif start_ratio > start:
-                self.close_since = self.close_point = None
+                self.close_since = self.close_point = self.close_raw_point = None
+                self.close_marginal = False
             elif self.close_since is None:
                 self.close_since = time_ns
                 self.close_point = self.cursor
-            elif time_ns - self.close_since >= CLOSE_CONFIRM_NS:
-                self.active = True
-                self._open_streak = 0
-                self._pending_release_frames = 0
-                self._active_palm = metrics.palm
-                events += (
-                    PenEvent("begin", self.close_since, self.close_point, start_ratio),
-                    PenEvent("point", time_ns, self.cursor, start_ratio),
+                self.close_raw_point = raw_cursor
+                self.close_marginal = is_marginal
+            elif (
+                self.close_raw_point is not None
+                and distance(self.close_raw_point, raw_cursor)
+                > (
+                    MAX_MARGINAL_START_DRIFT
+                    if (self.close_marginal or is_marginal)
+                    else MAX_START_DRIFT
                 )
-                self.close_since = self.close_point = None
+            ):
+                self.close_since = time_ns
+                self.close_point = self.cursor
+                self.close_raw_point = raw_cursor
+                self.close_marginal = is_marginal
+            else:
+                confirm_ns = (
+                    CLOSE_MARGINAL_CONFIRM_NS
+                    if start_ratio > max(0.0, start - 0.04)
+                    else CLOSE_CONFIRM_NS
+                )
+                if time_ns - self.close_since >= confirm_ns:
+                    self.active = True
+                    self._open_streak = 0
+                    self._pending_release_frames = 0
+                    self._active_palm = metrics.palm
+                    events += (
+                        PenEvent("begin", self.close_since, self.close_point, start_ratio),
+                        PenEvent("point", time_ns, self.cursor, start_ratio),
+                    )
+                    self.close_since = self.close_point = self.close_raw_point = None
+                    self.close_marginal = False
 
         self.prev_ratio = ratio
         self.prev_ratio_time_ns = time_ns

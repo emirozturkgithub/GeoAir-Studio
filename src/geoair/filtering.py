@@ -4,8 +4,8 @@ from .config import Point
 
 
 class OneEuroFilter:
-    def __init__(self, min_cutoff: float = 1.35, beta: float = 0.005,
-                 derivative_cutoff: float = 1.0, deadband: float = 1.2):
+    def __init__(self, min_cutoff: float = 1.85, beta: float = 0.015,
+                 derivative_cutoff: float = 1.0, deadband: float = 1.0):
         if min_cutoff <= 0 or derivative_cutoff <= 0 or beta < 0 or deadband < 0:
             raise ValueError("Filtre parametreleri geçersiz.")
         self.min_cutoff = min_cutoff

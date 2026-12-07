@@ -16,7 +16,7 @@ GESTURE_MODE_LABELS: dict[GestureMode, str] = {
 }
 
 CLOSE_CONFIRM_NS = 24_000_000
-BRIEF_LOSS_NS = 80_000_000
+BRIEF_LOSS_NS = 95_000_000
 MAX_BRIEF_LOSS_FRAMES = 2
 JUMP_LIMIT = 0.12 * max(BOARD_SIZE)
 REAPPEAR_RESET_LIMIT = 0.10 * max(BOARD_SIZE)
@@ -46,8 +46,8 @@ class GestureEngine:
         self,
         sensitivity: float = 1.0,
         mirror: bool = True,
-        min_cutoff: float = 1.35,
-        beta: float = 0.005,
+        min_cutoff: float = 1.85,
+        beta: float = 0.015,
         mode: GestureMode = "pinch",
         pinch_start: float = DEFAULT_PINCH_START,
         pinch_end: float = DEFAULT_PINCH_END,
@@ -141,6 +141,16 @@ class GestureEngine:
 
         self.last_time = time_ns
         index = observation.landmarks[8]
+        if self.mode == "pinch" and ratio is not None:
+            start_th, end_th = self.thresholds
+            span = max(end_th - start_th, 1e-6)
+            blend = max(0.0, min(1.0, (end_th - ratio) / span)) * 0.25
+            if blend > 0.0:
+                thumb = observation.landmarks[4]
+                index = (
+                    index[0] * (1.0 - blend) + thumb[0] * blend,
+                    index[1] * (1.0 - blend) + thumb[1] * blend,
+                )
         fit = Fit.cover(observation.frame_size, BOARD_SIZE)
         index = tuple(max(0.0, min(1.0, coordinate)) for coordinate in index)
         projected = fit.project(index, self.mirror)

@@ -375,8 +375,16 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         self.assertEqual([e.kind for e in resume], ["point"])
         self.assertTrue(engine.active)
 
-        # Prolonged loss (> 80 ms) ends stroke & resets filter/arm state
-        end_ev = engine.update(HandObservation(170_000_000, BOARD_SIZE))
+        # Two consecutive missed frames at 25 FPS (40ms + 40ms = 80ms <= 95ms) also bridge cleanly
+        self.assertEqual(engine.update(HandObservation(110_000_000, BOARD_SIZE)), ())
+        self.assertEqual(engine.update(HandObservation(150_000_000, BOARD_SIZE)), ())
+        self.assertTrue(engine.active)
+        resume2 = engine.update(_pinch_obs(180, 0.18, x=0.33))
+        self.assertEqual([e.kind for e in resume2], ["point"])
+        self.assertTrue(engine.active)
+
+        # Prolonged loss (> 95 ms) ends stroke & resets filter/arm state
+        end_ev = engine.update(HandObservation(290_000_000, BOARD_SIZE))
         self.assertEqual([e.kind for e in end_ev], ["end"])
         self.assertFalse(engine.active)
         self.assertFalse(engine.armed)

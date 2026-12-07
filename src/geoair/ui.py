@@ -237,8 +237,8 @@ class MainWindow(QMainWindow):
         init_start = max(0.12, min(0.45, float(saved.get("pinch_start", DEFAULT_PINCH_START))))
         init_end = max(init_start + 0.04, min(0.60, float(saved.get("pinch_end", DEFAULT_PINCH_END))))
         init_sens = max(0.60, min(1.50, float(saved.get("sensitivity", 1.0))))
-        init_cutoff = max(0.30, min(8.00, float(saved.get("min_cutoff", 1.35))))
-        init_beta = max(0.00, min(0.25, float(saved.get("beta", 0.005))))
+        init_cutoff = max(0.30, min(8.00, float(saved.get("min_cutoff", 1.85))))
+        init_beta = max(0.00, min(0.25, float(saved.get("beta", 0.015))))
         init_mirror = bool(saved.get("mirror", True))
         init_gmode = saved.get("gesture_mode", "pinch")
         if init_gmode not in GESTURE_MODES:

@@ -67,6 +67,18 @@ class GestureEngine:
         end = max(start + 0.04, self.pinch_end * self.sensitivity)
         return start, end
 
+    @property
+    def pinch_closeness(self) -> float:
+        if self.mode != "pinch" or self.last_ratio is None or self.last_fist:
+            return 0.0
+        start, end = self.thresholds
+        far = end + 0.16
+        if self.last_ratio >= far:
+            return 0.0
+        if self.last_ratio <= start:
+            return 1.0
+        return (far - self.last_ratio) / max(far - start, 1e-6)
+
     def reset(self, time_ns: int = 0) -> tuple[PenEvent, ...]:
         events = (PenEvent("end", time_ns),) if self.active else ()
         self.active = False

@@ -163,6 +163,7 @@ def draw_cursor(
     active: bool,
     theme=None,
     dwell_progress: float = 0.0,
+    pinch_closeness: float = 0.0,
 ):
     center = QPointF(*cursor)
     tool = getattr(drawing, "tool", "eraser" if drawing.eraser else "pen")
@@ -224,11 +225,22 @@ def draw_cursor(
         painter.setPen(QPen(ring_color, 1.6))
         painter.drawEllipse(center, outer_r, outer_r)
     else:
-        outer_r = max(7.5, drawing.width / 2 + 4.0)
+        c = max(0.0, min(1.0, float(pinch_closeness)))
+        base_r = max(7.5, drawing.width / 2 + 4.0)
+        outer_r = base_r + (1.0 - c) * 3.0 if c > 0.0 else base_r
+        if c > 0.25:
+            t = (c - 0.25) / 0.75
+            hover_ring = QColor(
+                round(ring_color.red() + (accent_color.red() - ring_color.red()) * t),
+                round(ring_color.green() + (accent_color.green() - ring_color.green()) * t),
+                round(ring_color.blue() + (accent_color.blue() - ring_color.blue()) * t),
+            )
+        else:
+            hover_ring = ring_color
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(halo_color, 3.4))
         painter.drawEllipse(center, outer_r, outer_r)
-        painter.setPen(QPen(ring_color, 1.8))
+        painter.setPen(QPen(hover_ring, 1.8 + 0.8 * c))
         painter.drawEllipse(center, outer_r, outer_r)
 
     if dwell_progress > 0:

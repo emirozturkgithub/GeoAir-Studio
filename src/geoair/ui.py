@@ -1114,6 +1114,7 @@ class MainWindow(QMainWindow):
             self.accept_from = perf_counter_ns()
         self.last_observation_wall_ns = None
         self.board.drawing_active = False
+        self.board.pinch_closeness = 0.0
         self.board.cursor = self.board.raw_cursor = self.board.observation = None
         self.board.update()
 
@@ -1391,6 +1392,7 @@ class MainWindow(QMainWindow):
                 if self.gesture.active:
                     self.gesture.reset()
                 self.board.cursor = self.board.raw_cursor = None
+                self.board.pinch_closeness = 0.0
                 self.board.observation = observation
                 self.board.drawing_active = self._pointer_active and self.drawing.tool != "pointer"
                 render = True
@@ -1448,6 +1450,7 @@ class MainWindow(QMainWindow):
                 self.toolbar.clear_hover()
             self.board.cursor = None if self._pointer_active else self.gesture.cursor
             self.board.raw_cursor = None if self._pointer_active else self.gesture.raw_cursor
+            self.board.pinch_closeness = 0.0 if self._pointer_active else self.gesture.pinch_closeness
             self.board.observation = observation
             self.board.drawing_active = bool(
                 self.drawing.has_active

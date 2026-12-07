@@ -154,6 +154,7 @@ class Board(QWidget):
         self.show_landmarks = False
         self.show_debug_cursors = False
         self.drawing_active = False
+        self.pinch_closeness: float = 0.0
         self.camera_status_pill: str | None = None
         self.camera_pill_active: bool = False
         self.board_mode: BoardMode = "camera"
@@ -327,6 +328,7 @@ class Board(QWidget):
                 self.drawing_active,
                 self.toolbar.current_theme if self.toolbar is not None else None,
                 self.toolbar.dwell_progress if self.toolbar is not None else 0.0,
+                pinch_closeness=self.pinch_closeness,
             )
             if self.show_debug_cursors and self.raw_cursor is not None:
                 draw_debug_cursors(painter, self.raw_cursor, self.cursor)

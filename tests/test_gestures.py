@@ -816,3 +816,31 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
             self.assertNotEqual(filt_reclosed, QColor("#22d3ee").name())
         finally:
             window.close()
+
+    def test_pinch_closeness_and_hover_ring_accent_feedback(self):
+        from PySide6.QtGui import QColor, QImage, QPainter
+        from geoair.drawing import StrokeEngine
+        from geoair.raster import draw_cursor
+
+        engine = GestureEngine(mirror=False)
+        engine.update(_pinch_obs(0, 0.70))
+        self.assertEqual(engine.pinch_closeness, 0.0)
+        engine.update(_pinch_obs(33, 0.38))
+        self.assertGreater(engine.pinch_closeness, 0.5)
+        self.assertLess(engine.pinch_closeness, 1.0)
+        engine.update(_pinch_obs(66, 0.28))
+        self.assertEqual(engine.pinch_closeness, 1.0)
+
+        # Hover ring shifts to accent color (#38bdf8) when closeness == 1.0 while center stays hollow
+        drawing = StrokeEngine()
+        drawing.width = 6
+        img = QImage(80, 80, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(QColor("#111113"))
+        painter = QPainter(img)
+        try:
+            draw_cursor(painter, (40.0, 40.0), drawing, active=False, pinch_closeness=1.0)
+        finally:
+            painter.end()
+        self.assertEqual(img.pixelColor(40, 40).name(), "#111113")
+        ring_px = img.pixelColor(47, 40)
+        self.assertGreater(ring_px.blue(), ring_px.red() + 60)

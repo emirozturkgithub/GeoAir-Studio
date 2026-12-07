@@ -246,6 +246,98 @@ class FastReleaseAndDepthTests(unittest.TestCase):
             pts[tip_idx] = (0.5 + bx / aspect, 0.75 - palm - 0.08)
         self.assertFalse(is_fist(tuple(pts), aspect))
 
+    def test_dip_pad_contact_preserves_active_stroke_without_false_open_start(self):
+        w, h = BOARD_SIZE
+        aspect = w / h
+
+        def _dip_obs(ms, thumb_y_offset, thumb_dx=0.0, index_tip_dy=0.30, x=0.5):
+            pts = [(x, 0.6)] * 21
+            pts[0] = (x, 0.70)
+            pts[9] = (x, 0.50)  # palm = 0.20
+            pts[5] = (x - 0.04 / aspect, 0.50)
+            pts[6] = (x - 0.04 / aspect, 0.44)  # d(0,6) ~ 0.26
+            tip_y = 0.70 - index_tip_dy
+            pts[8] = (x - 0.04 / aspect, tip_y)
+            pts[7] = (x - 0.04 / aspect, 0.5 * (0.44 + tip_y))
+            pts[4] = (x - 0.04 / aspect + thumb_dx / aspect, tip_y + thumb_y_offset)
+            return HandObservation(ms * 1_000_000, BOARD_SIZE, tuple(pts))
+
+        engine = GestureEngine(mirror=False)
+        # Arm and start clean pinch (tip-to-tip ratio ~0.10)
+        engine.update(_dip_obs(0, 0.14))
+        engine.update(_dip_obs(10, 0.02))
+        engine.update(_dip_obs(40, 0.02))
+        self.assertTrue(engine.active)
+
+        # Roll thumb onto index DIP pad: d(4,8)/palm = 0.42 (>= 0.40), while d_seg ~ 0.12
+        for ms in (70, 100, 130):
+            ev = engine.update(_dip_obs(ms, thumb_y_offset=0.06, thumb_dx=0.06))
+            self.assertEqual([e.kind for e in ev], ["point"])
+            self.assertTrue(engine.active)
+
+        # Open hand deliberately and verify inactive hand with extended index (iExt ~1.38)
+        # and tip-to-tip ratio 0.38 does NOT falsely start drawing
+        end_ev = engine.update(_dip_obs(160, thumb_y_offset=0.14))
+        self.assertEqual([e.kind for e in end_ev], ["end"])
+        self.assertFalse(engine.active)
+
+        for ms in (190, 220, 250):
+            ev = engine.update(_dip_obs(ms, thumb_y_offset=0.076, index_tip_dy=0.36))
+            self.assertEqual(ev, ())
+            self.assertFalse(engine.active)
+
+    def test_bottom_edge_palm_foreshortening_does_not_split_active_stroke(self):
+        w, h = BOARD_SIZE
+        aspect = w / h
+
+        def _palm_obs(ms, palm_dy, tip_gap):
+            pts = [(0.5, 0.6)] * 21
+            pts[0] = (0.5, 0.6 + palm_dy)
+            pts[9] = (0.5, 0.6)
+            pts[8] = (0.5, 0.5)
+            pts[4] = (0.5 + tip_gap / aspect, 0.5)
+            return HandObservation(ms * 1_000_000, BOARD_SIZE, tuple(pts))
+
+        engine = GestureEngine(mirror=False)
+        engine.update(_palm_obs(0, 0.20, 0.14))
+        engine.update(_palm_obs(10, 0.20, 0.04))
+        engine.update(_palm_obs(40, 0.20, 0.04))
+        self.assertTrue(engine.active)
+
+        # Sudden wrist foreshortening shrinks palm 0.20 -> 0.134 for 4 frames while tip_gap=0.056
+        # (raw d/palm = 0.418 >= 0.40, yet active palm stabilization keeps stroke unbroken)
+        for ms in (70, 100, 130, 160):
+            ev = engine.update(_palm_obs(ms, 0.134, 0.056))
+            self.assertEqual([e.kind for e in ev], ["point"])
+            self.assertTrue(engine.active)
+
+        # Genuine opening cuts cleanly
+        end_ev = engine.update(_palm_obs(190, 0.134, 0.12))
+        self.assertEqual([e.kind for e in end_ev], ["end"])
+        self.assertFalse(engine.active)
+
+    def test_closing_back_borderline_spike_recovers_while_steady_borderline_cuts(self):
+        engine = GestureEngine(mirror=False)
+        for ms, ratio in ((0, 0.70), (10, 0.18), (40, 0.18)):
+            engine.update(_pinch_obs(ms, ratio))
+        self.assertTrue(engine.active)
+
+        # Multi-frame borderline spike that is already closing back (dr <= -0.004)
+        for ms, ratio in ((70, 0.45), (100, 0.43), (130, 0.405)):
+            self.assertEqual(engine.update(_pinch_obs(ms, ratio)), ())
+            self.assertTrue(engine.active)
+
+        resume_ev = engine.update(_pinch_obs(160, 0.20))
+        self.assertEqual([e.kind for e in resume_ev], ["point"])
+        self.assertTrue(engine.active)
+
+        # Steady/increasing borderline opening still cuts on the 2nd borderline frame
+        self.assertEqual(engine.update(_pinch_obs(190, 0.41)), ())
+        self.assertTrue(engine.active)
+        end_ev = engine.update(_pinch_obs(220, 0.42))
+        self.assertEqual([e.kind for e in end_ev], ["end"])
+        self.assertFalse(engine.active)
+
     def test_natural_bent_pinch_does_not_split_active_stroke(self):
         def _bent_pinch_obs(ms, x, y, index_bent=False, others="open"):
             obs = _pose_obs(

@@ -3,7 +3,7 @@ from typing import Literal
 
 from .config import BOARD_SIZE, TRACKING_GAP_NS, Point
 from .filtering import OneEuroFilter
-from .geometry import Fit, distance, finger_posture, is_fist, pinch_ratio
+from .geometry import Fit, distance, finger_posture, is_fist, pinch_metrics, pinch_ratio
 from .observations import HandObservation
 
 EventKind = Literal["begin", "point", "end"]
@@ -98,7 +98,8 @@ class GestureEngine:
         self._open_streak = 0
         self._fist_streak = 0
         self._fist_since = None
-        self._release_pending = False
+        self._pending_release_frames = 0
+        self._active_palm: float | None = None
         self.filter.reset()
         return events
 
@@ -109,7 +110,7 @@ class GestureEngine:
         self._open_streak = 0
         self._fist_streak = 0
         self._fist_since = None
-        self._release_pending = False
+        self._pending_release_frames = 0
         self.last_ratio = None
         self.last_fist = False
         if self._loss_since is None:
@@ -140,11 +141,31 @@ class GestureEngine:
             posture = finger_posture(observation.landmarks, aspect, observation.depths)
             if posture is None:
                 return self._handle_missing(time_ns, events)
+            metrics = None
+            start_ratio = None
             ratio = None
         else:
-            ratio = pinch_ratio(observation.landmarks, aspect, observation.depths)
-            if ratio is None:
+            metrics = pinch_metrics(observation.landmarks, aspect, observation.depths)
+            if metrics is None:
                 return self._handle_missing(time_ns, events)
+            start_ratio = metrics.tip_distance / metrics.palm
+            if self.active:
+                if self._active_palm is None or metrics.palm >= self._active_palm:
+                    self._active_palm = (
+                        metrics.palm
+                        if self._active_palm is None
+                        else self._active_palm + 0.35 * (metrics.palm - self._active_palm)
+                    )
+                else:
+                    self._active_palm = max(
+                        0.82 * self._active_palm,
+                        self._active_palm + 0.08 * (metrics.palm - self._active_palm),
+                    )
+                eff_palm = max(metrics.palm, self._active_palm)
+                ratio = metrics.hold_distance / eff_palm
+            else:
+                self._active_palm = metrics.palm
+                ratio = start_ratio
             posture = None
 
         was_lost = self._loss_since is not None
@@ -260,7 +281,10 @@ class GestureEngine:
                 self.armed = ratio >= end
         elif self.active:
             clear_open = ratio >= end + RELEASE_CLEAR_MARGIN
-            confirmed_open = ratio >= end and self._release_pending
+            closing_back = dr <= -0.004 and ratio < end + RELEASE_CLEAR_MARGIN
+            grazing_motion = ratio < end + 0.05 and jump_dist >= 8.0
+            needed_pending = 3 if closing_back else (2 if grazing_motion else 1)
+            confirmed_open = ratio >= end and self._pending_release_frames >= needed_pending
             jump_release = jump_dist > JUMP_LIMIT and opening_tendency
             fist_confirmed = (
                 fist
@@ -274,23 +298,25 @@ class GestureEngine:
                 self._open_streak = 0
                 self._fist_streak = 0
                 self._fist_since = None
-                self._release_pending = False
+                self._pending_release_frames = 0
+                self._active_palm = None
                 events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
             elif ratio >= end:
-                # Borderline opening: freeze the pen (no new point) until the next frame confirms it.
-                self._release_pending = True
+                # Borderline opening: freeze the pen (no new point) until subsequent frames confirm it.
+                self._pending_release_frames += 1
             elif fist:
                 # Brief fist reading: hold the stroke without appending a point.
-                self._release_pending = False
+                self._pending_release_frames = 0
             else:
-                self._release_pending = False
+                self._pending_release_frames = 0
                 self.open_since = None
                 events += (PenEvent("point", time_ns, self.cursor, ratio),)
         else:
+            assert start_ratio is not None and metrics is not None
             if fist:
                 self.close_since = self.close_point = None
                 self._open_streak = 0
-            elif ratio > start:
+            elif start_ratio > start:
                 self.close_since = self.close_point = None
             elif self.close_since is None:
                 self.close_since = time_ns
@@ -298,9 +324,11 @@ class GestureEngine:
             elif time_ns - self.close_since >= CLOSE_CONFIRM_NS:
                 self.active = True
                 self._open_streak = 0
+                self._pending_release_frames = 0
+                self._active_palm = metrics.palm
                 events += (
-                    PenEvent("begin", self.close_since, self.close_point, ratio),
-                    PenEvent("point", time_ns, self.cursor, ratio),
+                    PenEvent("begin", self.close_since, self.close_point, start_ratio),
+                    PenEvent("point", time_ns, self.cursor, start_ratio),
                 )
                 self.close_since = self.close_point = None
 

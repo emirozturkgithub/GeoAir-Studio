@@ -39,6 +39,13 @@ class Fit:
 
 
 @dataclass(frozen=True)
+class PinchMetrics:
+    palm: float
+    tip_distance: float
+    hold_distance: float
+
+
+@dataclass(frozen=True)
 class FingerPosture:
     only_index_start: bool
     release_now: bool
@@ -68,12 +75,13 @@ def _iso_distance(
     return hypot(dx, dy)
 
 
-def pinch_ratio(
+def pinch_metrics(
     landmarks: tuple[Point, ...],
     aspect: float,
     depths: tuple[float, ...] = (),
     z_weight: float = 0.38,
-) -> float | None:
+) -> PinchMetrics | None:
+    """Measure palm scale, thumb-index tip distance, and DIP-assisted hold distance."""
     if len(landmarks) != 21 or not isfinite(aspect) or aspect <= 0:
         return None
     indices = (0, 4, 8, 9)
@@ -95,7 +103,52 @@ def pinch_ratio(
         palm = max(palm, palm_w * 1.25)
     if palm < 0.012:
         return None
-    return _iso_distance(landmarks, valid_depths, 4, 8, aspect, z_weight) / palm
+
+    tip_distance = _iso_distance(landmarks, valid_depths, 4, 8, aspect, z_weight)
+    hold_distance = tip_distance
+    if all(isfinite(coord) for idx in (6, 7) for coord in landmarks[idx]):
+        hd = valid_depths if valid_depths and isfinite(depths[6]) and isfinite(depths[7]) else ()
+        d67 = _iso_distance(landmarks, hd, 6, 7, aspect, z_weight)
+        d78 = _iso_distance(landmarks, hd, 7, 8, aspect, z_weight)
+        d68 = _iso_distance(landmarks, hd, 6, 8, aspect, z_weight)
+        i_ext = _iso_distance(landmarks, hd, 0, 8, aspect, z_weight) / max(
+            _iso_distance(landmarks, hd, 0, 6, aspect, z_weight),
+            1e-6,
+        )
+        if (
+            0.02 * palm < d78 < 0.45 * palm
+            and (d67 + d78) <= 1.35 * max(d68, 1e-6)
+            and i_ext < 1.28
+        ):
+            ax, ay = landmarks[7][0] * aspect, landmarks[7][1]
+            bx, by = landmarks[8][0] * aspect, landmarks[8][1]
+            px, py = landmarks[4][0] * aspect, landmarks[4][1]
+            az = depths[7] * aspect * z_weight if hd else 0.0
+            bz = depths[8] * aspect * z_weight if hd else 0.0
+            pz = depths[4] * aspect * z_weight if hd else 0.0
+            abx, aby, abz = bx - ax, by - ay, bz - az
+            seg_len_sq = abx * abx + aby * aby + abz * abz
+            t = (
+                max(
+                    0.0,
+                    min(1.0, ((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / seg_len_sq),
+                )
+                if seg_len_sq > 1e-12
+                else 1.0
+            )
+            d_seg = hypot(px - (ax + t * abx), py - (ay + t * aby), pz - (az + t * abz))
+            hold_distance = 0.5 * (tip_distance + d_seg)
+    return PinchMetrics(palm=palm, tip_distance=tip_distance, hold_distance=hold_distance)
+
+
+def pinch_ratio(
+    landmarks: tuple[Point, ...],
+    aspect: float,
+    depths: tuple[float, ...] = (),
+    z_weight: float = 0.38,
+) -> float | None:
+    metrics = pinch_metrics(landmarks, aspect, depths, z_weight)
+    return None if metrics is None else metrics.tip_distance / metrics.palm
 
 
 def finger_posture(

@@ -133,6 +133,120 @@ class QtTests(unittest.TestCase):
         self.assertEqual(len(drawing.strokes), 2)
         board.close()
 
+    def test_ui_displays_tracked_frame_matching_observation_and_falls_back_on_stall(self):
+        from time import perf_counter_ns
+        from unittest.mock import patch
+        import numpy as np
+        from geoair.camera import Camera
+        from geoair.config import BOARD_SIZE
+        from geoair.mailbox import Frame
+        from geoair.observations import HandObservation
+        from geoair.ui import MainWindow, SYNC_FALLBACK_NS
+
+        class FakeMailbox:
+            def __init__(self):
+                self.items = []
+
+            def publish(self, obs):
+                self.items.append(obs)
+
+            def drain(self):
+                out = tuple(self.items)
+                self.items.clear()
+                return out, 0
+
+        class FakeFrames:
+            def __init__(self):
+                self.latest = None
+
+            def peek(self):
+                return self.latest
+
+        class FakeSyncPipeline:
+            def __init__(self, camera, *_):
+                self.camera = camera
+                self.alive = True
+                self.frames = FakeFrames()
+                self.output = FakeMailbox()
+                self.by_time = {}
+
+            def start(self):
+                self.alive = True
+
+            def status(self):
+                return None, None
+
+            def tracked_frame(self, time_ns=None):
+                if time_ns is None:
+                    return list(self.by_time.values())[-1] if self.by_time else None
+                return self.by_time.get(time_ns)
+
+            def shutdown(self):
+                self.alive = False
+
+            def join(self, _):
+                return True
+
+        with TemporaryDirectory() as directory:
+            model = Path(directory) / "hand_landmarker.task"
+            model.touch()
+            window = MainWindow(
+                pipeline_factory=FakeSyncPipeline,
+                model_path=model,
+                auto_scan=False,
+                settings_path=None,
+            )
+            window.camera_select.addItem("Test", Camera(0, "DSHOW"))
+            try:
+                window._start_camera()
+                base = perf_counter_ns() + 100_000_000
+                f1 = Frame(1, base, np.full((24, 32, 3), 10, dtype=np.uint8))
+                f2 = Frame(2, base + 33_000_000, np.full((24, 32, 3), 20, dtype=np.uint8))
+                f3 = Frame(3, base + 66_000_000, np.full((24, 32, 3), 30, dtype=np.uint8))
+                f4 = Frame(4, base + 99_000_000, np.full((24, 32, 3), 40, dtype=np.uint8))
+                for f in (f1, f2, f3):
+                    window.session.by_time[f.time_ns] = f
+
+                # 1. Camera moved ahead to f2, but tracking finished f1 -> display exact f1
+                window.session.frames.latest = f2
+                obs1 = HandObservation(f1.time_ns, BOARD_SIZE, ())
+                window.session.output.publish(obs1)
+                with patch("geoair.ui.perf_counter_ns", return_value=base + 40_000_000):
+                    window._tick()
+                self.assertIs(window.board.frame, f1)
+                self.assertIs(window.board.observation, obs1)
+
+                # 2. Next 16 ms tick with no new observation keeps synced f1 instead of snapping to untracked f2
+                with patch("geoair.ui.perf_counter_ns", return_value=base + 56_000_000):
+                    window._tick()
+                self.assertIs(window.board.frame, f1)
+
+                # 3. Tracking stall past SYNC_FALLBACK_NS falls back to live camera frame f2
+                with patch("geoair.ui.perf_counter_ns", return_value=base + 40_000_000 + SYNC_FALLBACK_NS + 50_000_000):
+                    window._tick()
+                self.assertIs(window.board.frame, f2)
+
+                # 4. Stale observation for seq 1 does not jump backward; seq 3 re-locks cleanly
+                window.session.output.publish(obs1)
+                with patch("geoair.ui.perf_counter_ns", return_value=base + 40_000_000 + SYNC_FALLBACK_NS + 70_000_000):
+                    window._tick()
+                self.assertIs(window.board.frame, f2)
+
+                window.session.frames.latest = f4
+                obs3 = HandObservation(f3.time_ns, BOARD_SIZE, ())
+                window.session.output.publish(obs3)
+                with patch("geoair.ui.perf_counter_ns", return_value=base + 40_000_000 + SYNC_FALLBACK_NS + 90_000_000):
+                    window._tick()
+                self.assertIs(window.board.frame, f3)
+
+                # 5. pointer_only mode always shows latest live camera frame f4 directly
+                window.input_mode = "pointer_only"
+                with patch("geoair.ui.perf_counter_ns", return_value=base + 40_000_000 + SYNC_FALLBACK_NS + 106_000_000):
+                    window._tick()
+                self.assertIs(window.board.frame, f4)
+            finally:
+                window.close()
+
 
 @unittest.skipUnless(find_spec("mediapipe") and find_spec("cv2") and MODEL_PATH.is_file(),
                      "OpenCV, MediaPipe veya yerel model eksik.")

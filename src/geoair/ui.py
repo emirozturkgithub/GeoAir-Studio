@@ -60,6 +60,7 @@ _RECOGNIZED_TR = {
     "circle": "Çember",
     "ellipse": "Elips",
 }
+SYNC_FALLBACK_NS = 150_000_000
 
 
 def _build_qss(light: bool) -> str:
@@ -284,6 +285,7 @@ class MainWindow(QMainWindow):
         self.format_seen = None
         self.accept_from = 0
         self.last_observation_wall_ns = None
+        self._frame_synced = False
 
         root = QWidget()
         root.setObjectName("RootSurface")
@@ -881,6 +883,7 @@ class MainWindow(QMainWindow):
         self._reset_gesture()
         self.paused = False
         self.format_seen = None
+        self._frame_synced = False
         requested = CameraFormat(CAMERA_SIZES[self.size_select.currentIndex()], self.profile.camera_fps)
         self.session = self.pipeline_factory(CameraEngine(device, requested), self.profile.tracking_width,
                                              self.model_path, self.metrics)
@@ -899,6 +902,7 @@ class MainWindow(QMainWindow):
         self.camera_toggle.setEnabled(False)
         self._update_camera_pill_state()
         self.board.set_frame(None)
+        self._frame_synced = False
         self.board.update()
         self.statusBar().showMessage("Kamera kapatılıyor…")
 
@@ -1113,6 +1117,7 @@ class MainWindow(QMainWindow):
         if discard_inflight:
             self.accept_from = perf_counter_ns()
         self.last_observation_wall_ns = None
+        self._frame_synced = False
         self.board.drawing_active = False
         self.board.pinch_closeness = 0.0
         self.board.cursor = self.board.raw_cursor = self.board.observation = None
@@ -1334,6 +1339,7 @@ class MainWindow(QMainWindow):
             self.session = None
             self._reset_gesture()
             self.board.set_frame(None)
+            self._frame_synced = False
             self.camera_toggle.setEnabled(bool(self.camera_select.count()))
             self.refresh.setEnabled(True)
             self._update_camera_pill_state()
@@ -1352,6 +1358,7 @@ class MainWindow(QMainWindow):
 
         if self._dialog_open:
             session.output.drain()
+            self._frame_synced = False
             frame = session.frames.peek()
             if frame is not None and frame is not self.board.frame:
                 self.board.set_frame(frame)
@@ -1371,21 +1378,18 @@ class MainWindow(QMainWindow):
                 f"Kare {width}×{height} · {fps} | {self._gesture_hint()}"
             )
         render = False
-        frame = session.frames.peek()
-        if frame is not None and frame is not self.board.frame:
-            self.board.set_frame(frame)
-            render = True
-
         observations, dropped = session.output.drain()
         if dropped:
             self.metrics.delivery_dropped(dropped)
             self._reset_gesture(discard_inflight=False)
         now = perf_counter_ns()
+        latest_obs = None
         for observation in observations:
             if observation.time_ns < self.accept_from:
                 continue
             if actual and observation.frame_size != actual.size:
                 continue
+            latest_obs = observation
             self.toolbar.set_bounds(Fit(0.0, 0.0, float(BOARD_SIZE[0]), float(BOARD_SIZE[1])))
             self.last_observation_wall_ns = now
             if self.input_mode == "pointer_only":
@@ -1462,6 +1466,44 @@ class MainWindow(QMainWindow):
             )
             self._update_live_ratio_label()
             render = True
+
+        synced_lookup = (
+            getattr(session, "tracked_frame", None)
+            if self.input_mode != "pointer_only"
+            else None
+        )
+        target_frame = None
+        if synced_lookup is not None:
+            if latest_obs is not None:
+                matched = synced_lookup(latest_obs.time_ns)
+                if matched is not None:
+                    if (
+                        self.board.frame is None
+                        or self._frame_synced
+                        or matched.sequence >= self.board.frame.sequence
+                    ):
+                        target_frame = matched
+                        self._frame_synced = True
+                else:
+                    self._frame_synced = False
+                    target_frame = session.frames.peek()
+            else:
+                tracking_fresh = (
+                    self.board.frame is not None
+                    and self.last_observation_wall_ns is not None
+                    and now - self.last_observation_wall_ns <= SYNC_FALLBACK_NS
+                )
+                if not tracking_fresh:
+                    self._frame_synced = False
+                    target_frame = session.frames.peek()
+        else:
+            self._frame_synced = False
+            target_frame = session.frames.peek()
+
+        if target_frame is not None and target_frame is not self.board.frame:
+            self.board.set_frame(target_frame)
+            render = True
+
         if not observations and self.toolbar.hovered_id is not None and (
             self.last_observation_wall_ns is None
             or now - self.last_observation_wall_ns > BRIEF_LOSS_NS

@@ -553,6 +553,70 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(pipe.frames.overwritten, 5)
         self.assertEqual(pipe.output.drain()[0][0].time_ns, 6_000_000)
 
+    def test_pipeline_pairs_tracked_frames_by_timestamp_and_prunes_old(self):
+        from time import monotonic, sleep
+
+        publish_2, frame2_published, allow_track_2 = (Event() for _ in range(3))
+
+        class FakeCamera:
+            def run(self, stop, frames, on_format, on_frame):
+                frames.publish(10_000_000, "f1")
+                if publish_2.wait(2):
+                    frames.publish(20_000_000, "f2")
+                    frame2_published.set()
+                stop.wait(2)
+
+        class FakeTracker:
+            def __init__(self, path):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def detect(self, frame, time_ns, width):
+                if time_ns == 20_000_000:
+                    allow_track_2.wait(2)
+                return HandObservation(time_ns, (640, 480), ()), 0.0
+
+        def wait_obs(pipe, timeout=2.0):
+            deadline = monotonic() + timeout
+            while monotonic() < deadline:
+                items, _ = pipe.output.drain()
+                if items:
+                    return items[-1]
+                sleep(0.005)
+            raise AssertionError("Timed out waiting for observation")
+
+        pipe = CameraPipeline(FakeCamera(), 320, None, Telemetry(), FakeTracker)
+        pipe.start()
+        try:
+            obs1 = wait_obs(pipe)
+            self.assertEqual(obs1.time_ns, 10_000_000)
+            publish_2.set()
+            self.assertTrue(frame2_published.wait(2))
+            # Camera is already ahead on f2 while obs1 corresponds to f1
+            self.assertEqual(pipe.frames.peek().pixels, "f2")
+            matched1 = pipe.tracked_frame(obs1.time_ns)
+            self.assertIsNotNone(matched1)
+            self.assertEqual(matched1.pixels, "f1")
+
+            allow_track_2.set()
+            obs2 = wait_obs(pipe)
+            self.assertEqual(obs2.time_ns, 20_000_000)
+            matched2 = pipe.tracked_frame(obs2.time_ns)
+            self.assertIsNotNone(matched2)
+            self.assertEqual(matched2.pixels, "f2")
+            # Matching newer frame prunes older cached tracked frames
+            self.assertEqual(len(pipe._tracked_frames), 1)
+        finally:
+            publish_2.set()
+            allow_track_2.set()
+            pipe.shutdown()
+            self.assertTrue(pipe.join(2))
+
 
 class ToolTests(unittest.TestCase):
     def test_missing_model_reports_directory(self):

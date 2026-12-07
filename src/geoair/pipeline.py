@@ -1,3 +1,4 @@
+from collections import deque
 from threading import Event, Lock, Thread
 from time import perf_counter_ns
 
@@ -18,6 +19,7 @@ class CameraPipeline:
         self.stop = Event()
         self._lock = Lock()
         self._error = self._actual = None
+        self._tracked_frames = deque(maxlen=8)
         self._threads = (
             Thread(target=self._capture, name="GeoAir-Camera", daemon=True),
             Thread(target=self._track, name="GeoAir-Tracking", daemon=True),
@@ -34,6 +36,23 @@ class CameraPipeline:
     def status(self):
         with self._lock:
             return self._actual, self._error
+
+    def tracked_frame(self, time_ns=None):
+        with self._lock:
+            if not self._tracked_frames:
+                return None
+            if time_ns is None:
+                return self._tracked_frames[-1]
+            matched = None
+            for candidate in reversed(self._tracked_frames):
+                if candidate.time_ns == time_ns:
+                    matched = candidate
+                    break
+            if matched is None:
+                return None
+            while len(self._tracked_frames) > 1 and self._tracked_frames[0].sequence < matched.sequence:
+                self._tracked_frames.popleft()
+            return matched
 
     def shutdown(self):
         self.stop.set()
@@ -76,6 +95,8 @@ class CameraPipeline:
                     finished = perf_counter_ns()
                     self.metrics.tracked(finished, model_ms, (finished - started) / 1e6,
                                          observation.detected, frame.sequence - sequence - 1)
+                    with self._lock:
+                        self._tracked_frames.append(frame)
                     self.output.publish(observation)
                     sequence = frame.sequence
         except Exception as error:

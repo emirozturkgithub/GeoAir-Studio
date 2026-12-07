@@ -20,8 +20,8 @@ BRIEF_LOSS_NS = 80_000_000
 MAX_BRIEF_LOSS_FRAMES = 2
 JUMP_LIMIT = 0.12 * max(BOARD_SIZE)
 REAPPEAR_RESET_LIMIT = 0.10 * max(BOARD_SIZE)
-DEFAULT_PINCH_START = 0.26
-DEFAULT_PINCH_END = 0.36
+DEFAULT_PINCH_START = 0.30
+DEFAULT_PINCH_END = 0.40
 # A ratio this far above the release threshold is an unambiguous open hand and cuts instantly.
 # Borderline readings (end <= ratio < end + margin) freeze the pen and must be confirmed by the
 # next frame, so a single noisy landmark frame no longer splits a stroke in two.

@@ -92,7 +92,7 @@ def pinch_ratio(
             else ()
         )
         palm_w = _iso_distance(landmarks, width_depths, 5, 17, aspect, z_weight)
-        palm = max(palm, palm_w * 1.15)
+        palm = max(palm, palm_w * 1.25)
     if palm < 0.012:
         return None
     return _iso_distance(landmarks, valid_depths, 4, 8, aspect, z_weight) / palm
@@ -122,7 +122,7 @@ def finger_posture(
             else ()
         )
         palm_w = _iso_distance(landmarks, width_depths, 5, 17, aspect, z_weight)
-        palm = max(palm, palm_w * 1.15)
+        palm = max(palm, palm_w * 1.25)
     if palm < 0.012:
         return None
 
@@ -177,7 +177,7 @@ def is_fist(
     )
     palm = _iso_distance(landmarks, valid_depths, 0, 9, aspect, z_weight)
     palm_w = _iso_distance(landmarks, valid_depths, 5, 17, aspect, z_weight)
-    palm = max(palm, palm_w * 1.15)
+    palm = max(palm, palm_w * 1.25)
     if palm < 0.012:
         return False
 
@@ -193,23 +193,25 @@ def is_fist(
     ring_ext = d(0, 16) / max(d(0, 14), 1e-6)
     pinky_ext = d(0, 20) / max(d(0, 18), 1e-6)
 
+    # Require all four fingertips genuinely curled well inside PIP joints so natural
+    # front-facing pencil-grip postures (ext ~0.93-1.05) are never misclassified as fists.
     all_curled = (
-        index_ext < 1.08
-        and middle_ext < 1.08
-        and ring_ext < 1.08
-        and pinky_ext < 1.08
+        index_ext < 0.92
+        and middle_ext < 0.92
+        and ring_ext < 0.92
+        and pinky_ext < 0.92
     )
     if not all_curled:
         return False
     return (
-        d(5, 8) < 0.72 * palm
-        and d(9, 12) < 0.72 * palm
-        and d(13, 16) < 0.72 * palm
-        and d(17, 20) < 0.72 * palm
-        and d(0, 8) < 1.35 * palm
-        and d(0, 12) < 1.35 * palm
-        and d(0, 16) < 1.35 * palm
-        and d(0, 20) < 1.35 * palm
+        d(5, 8) < 0.65 * palm
+        and d(9, 12) < 0.65 * palm
+        and d(13, 16) < 0.65 * palm
+        and d(17, 20) < 0.65 * palm
+        and d(0, 8) < 1.32 * palm
+        and d(0, 12) < 1.32 * palm
+        and d(0, 16) < 1.32 * palm
+        and d(0, 20) < 1.32 * palm
     )
 
 

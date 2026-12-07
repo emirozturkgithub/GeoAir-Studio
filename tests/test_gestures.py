@@ -80,24 +80,24 @@ def _pose_obs(
 
 class FastReleaseAndDepthTests(unittest.TestCase):
     def test_fast_release_on_threshold_and_opening_velocity(self):
-        # 1a. Clearly open hand (>= end + margin) cuts instantly in one frame
+        # 1a. Clearly open hand (>= end + margin = 0.50) cuts instantly in one frame
         engine = GestureEngine()
         for ms, ratio in ((0, 0.7), (10, 0.18), (38, 0.18)):
             engine.update(_pinch_obs(ms, ratio))
         self.assertTrue(engine.active)
 
-        end_ev = engine.update(_pinch_obs(54, 0.47))
+        end_ev = engine.update(_pinch_obs(54, 0.52))
         self.assertEqual([e.kind for e in end_ev], ["end"])
         self.assertTrue(end_ev[0].opening)
         self.assertFalse(engine.active)
 
-        # 1b. Borderline release (0.36 <= ratio < 0.46) freezes the pen, next frame confirms the cut
+        # 1b. Borderline release (0.40 <= ratio < 0.50) freezes the pen, next frame confirms the cut
         engine_b = GestureEngine()
         for ms, ratio in ((0, 0.7), (10, 0.18), (38, 0.18)):
             engine_b.update(_pinch_obs(ms, ratio))
-        self.assertEqual(engine_b.update(_pinch_obs(54, 0.37)), ())
+        self.assertEqual(engine_b.update(_pinch_obs(54, 0.41)), ())
         self.assertTrue(engine_b.active)
-        confirm_ev = engine_b.update(_pinch_obs(70, 0.38))
+        confirm_ev = engine_b.update(_pinch_obs(70, 0.42))
         self.assertEqual([e.kind for e in confirm_ev], ["end"])
         self.assertTrue(confirm_ev[0].opening)
         self.assertFalse(engine_b.active)
@@ -107,7 +107,7 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         for ms, ratio in ((0, 0.7), (10, 0.18), (38, 0.18)):
             engine2.update(_pinch_obs(ms, ratio))
         self.assertTrue(engine2.active)
-        spike_ev = engine2.update(_pinch_obs(54, 0.34))
+        spike_ev = engine2.update(_pinch_obs(54, 0.38))
         self.assertEqual([e.kind for e in spike_ev], ["point"])
         self.assertTrue(engine2.active)
         recover_ev = engine2.update(_pinch_obs(70, 0.19))
@@ -115,10 +115,10 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         self.assertTrue(engine2.active)
 
         # 3. Two consecutive fast-opening frames cut cleanly below hard end threshold
-        ev_open1 = engine2.update(_pinch_obs(86, 0.326))
+        ev_open1 = engine2.update(_pinch_obs(86, 0.366))
         self.assertEqual([e.kind for e in ev_open1], ["point"])
         self.assertTrue(engine2.active)
-        ev_open2 = engine2.update(_pinch_obs(102, 0.354))
+        ev_open2 = engine2.update(_pinch_obs(102, 0.394))
         self.assertEqual([e.kind for e in ev_open2], ["end"])
         self.assertTrue(ev_open2[0].opening)
         self.assertFalse(engine2.active)
@@ -218,8 +218,8 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         for ms, x, ratio in ((0, 0.30, 0.7), (10, 0.30, 0.2), (40, 0.31, 0.2), (73, 0.32, 0.21)):
             step(_pinch_obs(ms, ratio, x=x))
         self.assertTrue(engine.active)
-        # Single borderline spike, then back to a firm pinch -> same stroke continues
-        step(_pinch_obs(106, 0.366, x=0.33))
+        # Single borderline spike (0.40 <= ratio < 0.50), then back to a firm pinch -> same stroke continues
+        step(_pinch_obs(106, 0.42, x=0.33))
         self.assertTrue(engine.active)
         for ms, x in ((140, 0.34), (173, 0.35), (206, 0.36)):
             step(_pinch_obs(ms, 0.19, x=x))
@@ -229,6 +229,22 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         step(_pinch_obs(240, 0.6, x=0.36))
         self.assertFalse(engine.active)
         self.assertEqual(len(strokes.strokes), 1)
+
+    def test_front_facing_pencil_grip_not_classified_as_fist(self):
+        from geoair.geometry import is_fist
+
+        # Natural front-facing pencil grip: all four fingers gently curled (ext ~0.95-1.00)
+        # must NOT be mistaken for a closed fist, while a deeply tucked fist still triggers.
+        obs = _pose_obs(0, index_ext=False, middle_ext=False, ring_ext=False, pinky_ext=False, x=0.5, y=0.75)
+        self.assertTrue(is_fist(obs.landmarks, BOARD_SIZE[0] / BOARD_SIZE[1]))
+
+        pts = list(obs.landmarks)
+        palm = 0.20
+        aspect = BOARD_SIZE[0] / BOARD_SIZE[1]
+        # PIP is at y - palm - 0.09 = 0.46; place tips at y - palm - 0.08 -> ext ~0.97
+        for bx, tip_idx in ((-0.05, 8), (0.00, 12), (0.05, 16), (0.10, 20)):
+            pts[tip_idx] = (0.5 + bx / aspect, 0.75 - palm - 0.08)
+        self.assertFalse(is_fist(tuple(pts), aspect))
 
     def test_natural_bent_pinch_does_not_split_active_stroke(self):
         def _bent_pinch_obs(ms, x, y, index_bent=False, others="open"):
@@ -491,16 +507,16 @@ class FastReleaseAndDepthTests(unittest.TestCase):
 
     def test_3d_depth_z_breaks_2d_overlapping_pinch_and_tracking_reads_z(self):
         # Thumb & index completely overlap in 2D (ratio=0.0), separated along z
-        obs_3d = _pinch_obs(0, 0.0, z_diff=0.14)
+        obs_3d = _pinch_obs(0, 0.0, z_diff=0.16)
         ratio_3d = pinch_ratio(obs_3d.landmarks, 16 / 9, obs_3d.depths)
         self.assertIsNotNone(ratio_3d)
-        self.assertGreater(ratio_3d, 0.43)
+        self.assertGreater(ratio_3d, 0.50)
 
         engine = GestureEngine()
-        for ms, z in ((0, 0.14), (10, 0.0), (38, 0.0)):
+        for ms, z in ((0, 0.16), (10, 0.0), (38, 0.0)):
             engine.update(_pinch_obs(ms, 0.0, z_diff=z))
         self.assertTrue(engine.active)
-        end_ev = engine.update(_pinch_obs(54, 0.0, z_diff=0.14))
+        end_ev = engine.update(_pinch_obs(54, 0.0, z_diff=0.16))
         self.assertEqual([e.kind for e in end_ev], ["end"])
         self.assertFalse(engine.active)
 

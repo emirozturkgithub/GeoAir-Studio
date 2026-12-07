@@ -73,8 +73,8 @@ class GestureTests(unittest.TestCase):
             self.assertFalse(engine.update(hand(ms, ratio)))
         self.assertEqual([e.kind for e in engine.update(hand(68, 0.19))], ["begin", "point"])
         self.assertEqual(engine.update(hand(75, 0.35))[0].kind, "point")
-        # Fast-release cuts immediately once ratio crosses end threshold (0.43)
-        end_events = engine.update(hand(81, 0.48))
+        # Clearly open hand (>= end + release margin) cuts immediately
+        end_events = engine.update(hand(81, 0.52))
         self.assertEqual([e.kind for e in end_events], ["end"])
         self.assertTrue(end_events[0].opening)
         self.assertFalse(engine.active)

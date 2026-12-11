@@ -1,5 +1,6 @@
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import pairwise
 from math import atan2, cos, hypot, pi, radians, sin
 from typing import Literal, Sequence
 
@@ -12,6 +13,7 @@ TAIL_NS = 55_000_000
 TAIL_POINTS = 6
 RELEASE_TRIM_NS = 140_000_000
 MAX_STROKE_POINTS = 4096
+MAX_DOCUMENT_POINTS = 40_000
 MAX_HISTORY_POINTS = 40_000
 MAX_HISTORY_ACTIONS = 32
 
@@ -397,7 +399,7 @@ class StrokeEngine:
         self.redo_stack.clear()
         self.redo_weight = 0
 
-    def handle(self, event: PenEvent, start_ratio: float):
+    def handle(self, event: PenEvent, start_ratio: float) -> Literal["stroke_limit", "document_limit"] | None:
         if event.kind == "end":
             self.finish(event.opening, start_ratio, event.time_ns)
             return
@@ -415,8 +417,8 @@ class StrokeEngine:
         if self.tool == "shape":
             if event.kind == "begin":
                 self.finish()
-                if self.limit_reached:
-                    return
+                if MAX_DOCUMENT_POINTS - self.point_count < 2:
+                    return "document_limit"
                 self.next_uid += 1
                 self.active_shape = ActiveShape(
                     self.next_uid,
@@ -436,20 +438,28 @@ class StrokeEngine:
         if event.kind == "begin":
             self.finish()
             if self.limit_reached:
-                return
+                return "document_limit"
             self.next_uid += 1
             self.active = ActiveStroke(self.next_uid, self.color, self.width, self.pen_type)
         if self.active is not None:
             self.active.append(Sample(event.point, event.time_ns, event.ratio))
-            maximum = min(MAX_STROKE_POINTS, MAX_HISTORY_POINTS - self.point_count)
+            maximum = min(MAX_STROKE_POINTS, MAX_DOCUMENT_POINTS - self.point_count)
             if len(self.active.stable) + len(self.active.tail) >= maximum:
                 self.finish()
+                if maximum < MAX_STROKE_POINTS or self.limit_reached:
+                    return "document_limit"
+                return "stroke_limit"
 
     @property
     def limit_reached(self):
-        return self.point_count >= MAX_HISTORY_POINTS
+        return self.point_count >= MAX_DOCUMENT_POINTS
 
-    def finish(self, opening: bool = False, start_ratio: float = 0.28, end_time_ns: int | None = None):
+    def finish(self, opening: bool = False, start_ratio: float = 0.28,
+               end_time_ns: int | None = None, *, reserve_points: int = 0) -> bool:
+        """Commit the current action only if it leaves room for the requested points."""
+        available = MAX_DOCUMENT_POINTS - self.point_count - reserve_points
+        if available < 0:
+            return False
         if self.active is not None:
             samples = self.active.finalized(opening, start_ratio, end_time_ns)
             if samples:
@@ -458,30 +468,26 @@ class StrokeEngine:
                     if self.smart_shapes
                     else None
                 )
+                raw_stroke = Stroke.finish(self.active, samples)
+                stroke = raw_stroke
                 if recognized is not None:
-                    raw_stroke = Stroke.finish(self.active, samples)
-                    self.next_uid += 1
-                    shape_stroke = Stroke.from_recognized(
-                        self.next_uid,
-                        recognized,
-                        self.active.color,
-                        self.active.width,
-                        self.active.pen_type,
-                        samples[0].time_ns,
-                        samples[-1].time_ns,
+                    stroke = Stroke.from_recognized(
+                        self.next_uid + 1, recognized, self.active.color, self.active.width,
+                        self.active.pen_type, samples[0].time_ns, samples[-1].time_ns,
                     )
-                    self.strokes.append(shape_stroke)
-                    self.point_count += len(shape_stroke.samples)
-                    self._remember(UndoAction(added=raw_stroke))
-                    self._remember(UndoAction(added=shape_stroke, removed=(raw_stroke,)))
-                else:
-                    stroke = Stroke.finish(self.active, samples)
-                    self.strokes.append(stroke)
-                    self.point_count += len(stroke.samples)
-                    self._remember(UndoAction(added=stroke))
+                if len(stroke.samples) > available:
+                    return False
+                self.strokes.append(stroke)
+                self.point_count += len(stroke.samples)
+                self._remember(UndoAction(added=raw_stroke))
+                if recognized is not None:
+                    self.next_uid = stroke.uid
+                    self._remember(UndoAction(added=stroke, removed=(raw_stroke,)))
             self.active = None
         if self.active_shape is not None:
             if distance(self.active_shape.start, self.active_shape.end) >= 4.0:
+                if available < 2:
+                    return False
                 stroke = Stroke.finish_shape(self.active_shape)
                 self.strokes.append(stroke)
                 self.point_count += len(stroke.samples)
@@ -491,6 +497,7 @@ class StrokeEngine:
             self._remember(UndoAction(removed=tuple(self.erased)))
             self.erased.clear()
         self.erase_previous = None
+        return True
 
     def convert_last_stroke_to_shape(self, aspect_ratio: float = 1.0) -> RecognizedShape | None:
         self.finish()
@@ -500,9 +507,8 @@ class StrokeEngine:
         recognized = recognize_shape([s.point for s in last.samples], aspect_ratio=aspect_ratio)
         if recognized is None:
             return None
-        self.next_uid += 1
         new_stroke = Stroke.from_recognized(
-            self.next_uid,
+            self.next_uid + 1,
             recognized,
             last.color,
             last.width,
@@ -510,9 +516,12 @@ class StrokeEngine:
             last.samples[0].time_ns,
             last.samples[-1].time_ns,
         )
+        if self.point_count - len(last.samples) + len(new_stroke.samples) > MAX_DOCUMENT_POINTS:
+            return None
+        self.next_uid = new_stroke.uid
         self.strokes[-1] = new_stroke
         self._remember(UndoAction(added=new_stroke, removed=(last,)))
-        self.point_count = sum(len(stroke.samples) for stroke in self.strokes)
+        self.point_count += len(new_stroke.samples) - len(last.samples)
         self.revision += 1
         return recognized
 
@@ -525,14 +534,14 @@ class StrokeEngine:
         width: int | None = None,
         time_ns: int = 0,
     ) -> list[Stroke]:
-        self.finish()
+        branches = [branch for branch in branches if len(branch) >= 2]
+        if not branches or not self.finish(reserve_points=sum(map(len, branches))):
+            return []
         use_color = color if color is not None else self.color
         use_width = width if width is not None else max(3, min(6, self.width))
         added: list[Stroke] = []
         radius = effective_width(use_width, "marker") / 2
         for idx, branch in enumerate(branches):
-            if len(branch) < 2:
-                continue
             self.next_uid += 1
             samples = tuple(Sample(pt, time_ns) for pt in branch)
             xs = [pt[0] for pt in branch]
@@ -552,40 +561,46 @@ class StrokeEngine:
             self.strokes.append(stroke)
             added.append(stroke)
             self.point_count += len(samples)
-        if added:
-            self._remember(UndoAction(added_many=tuple(added)))
-            self.revision += 1
+        self._remember(UndoAction(added_many=tuple(added)))
+        self.revision += 1
         return added
 
     def classify_roi(self, roi_rect: tuple[float, float, float, float]) -> Literal["empty", "graph_only", "handwriting"]:
         """Classify whether roi_rect contains user handwriting, only plotted graphs, or nothing."""
         left, right = sorted((roi_rect[0], roi_rect[2]))
         top, bottom = sorted((roi_rect[1], roi_rect[3]))
+        corners = ((left, top), (right, top), (right, bottom), (left, bottom))
+        edges = tuple(pairwise((*corners, corners[0])))
+
+        def hits_segment(a: Point, b: Point, radius: float) -> bool:
+            if (
+                max(a[0], b[0]) + radius < left
+                or min(a[0], b[0]) - radius > right
+                or max(a[1], b[1]) + radius < top
+                or min(a[1], b[1]) - radius > bottom
+            ):
+                return False
+            if left <= a[0] <= right and top <= a[1] <= bottom:
+                return True
+            # Distance to the edges includes crossings and rounded stroke caps.
+            return any(segment_distance(a, b, c, d) <= radius for c, d in edges)
+
         has_graph = False
         for stroke in self.strokes:
             sx, sy, ex, ey = stroke.bounds
             if ex < left or sx > right or ey < top or sy > bottom:
                 continue
-            pts = (
-                [pt for seg in shape_segments(stroke.shape, stroke.samples[0].point, stroke.samples[-1].point, stroke.samples, stroke.angle) for pt in seg]
-                if stroke.shape is not None
-                else [sample.point for sample in stroke.samples]
-            )
-            hit = any(left <= pt[0] <= right and top <= pt[1] <= bottom for pt in pts)
-            if not hit and len(pts) >= 2:
-                pad = max(1.0, stroke.width * 0.5)
-                for a, b in zip(pts, pts[1:]):
-                    if (
-                        max(a[0], b[0]) + pad >= left
-                        and min(a[0], b[0]) - pad <= right
-                        and max(a[1], b[1]) + pad >= top
-                        and min(a[1], b[1]) - pad <= bottom
-                    ):
-                        mx, my = (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5
-                        if left <= mx <= right and top <= my <= bottom:
-                            hit = True
-                            break
-            if not hit:
+            first = stroke.samples[0].point
+            if stroke.shape is not None:
+                segments = shape_segments(
+                    stroke.shape, first, stroke.samples[-1].point, stroke.samples, stroke.angle,
+                )
+            elif len(stroke.samples) == 1:
+                segments = ((first, first),)
+            else:
+                segments = pairwise(sample.point for sample in stroke.samples)
+            radius = effective_width(stroke.width, stroke.pen_type) / 2
+            if not any(hits_segment(a, b, radius) for a, b in segments):
                 continue
             if getattr(stroke, "is_graph", False):
                 has_graph = True

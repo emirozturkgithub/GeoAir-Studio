@@ -1,14 +1,17 @@
+from contextlib import contextmanager
+from pathlib import Path
 from queue import Empty, Queue
 from threading import Event, Thread
 from time import perf_counter_ns
 from typing import Literal
 
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from PySide6.QtCore import QFile, QIODevice, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QColor, QImage, QImageIOHandler, QImageReader, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFrame,
-    QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QPushButton,
-    QScrollArea, QSlider, QSpinBox, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog, QFrame,
+    QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QPushButton,
+    QScrollArea, QSlider, QSpinBox, QToolButton, QToolTip, QVBoxLayout, QWidget,
+    QWidgetAction,
 )
 
 from .board import BOARD_MODES, BOARD_MODE_LABELS, Board
@@ -30,9 +33,9 @@ from .math_engine.worker import OcrWorker
 from .pipeline import CameraPipeline
 from .profiles import CAMERA_SIZES, PROFILES
 from .raster import GUIDE_LABELS, GUIDE_ORDER
-from .settings import DEFAULT_SETTINGS_PATH, load_settings, save_settings
+from .settings import DEFAULT_SETTINGS_PATH, get_finite_number, load_settings, save_settings
 from .telemetry import ProcessMeter, Telemetry, resident_bytes
-from .toolbar import AirToolbar, THEME_ORDER, THEMES
+from .toolbar import AirToolbar, QUICK_COLORS, THEME_ORDER, THEMES
 from .tracking import require_model
 
 LayoutMode = Literal["studio", "ders", "odak"]
@@ -42,8 +45,6 @@ LAYOUT_LABELS: dict[LayoutMode, str] = {
     "ders": "Ders",
     "odak": "Odak",
 }
-STUDIO_COLORS = ("#fafafa", "#e4f95b", "#fb923c", "#f472b6")
-DERS_COLORS = ("#1d4ed8", "#e53935", "#16a34a", "#0f172a")
 InputMode = Literal["hybrid", "pointer_only", "camera_only"]
 INPUT_MODES: tuple[InputMode, ...] = ("hybrid", "pointer_only", "camera_only")
 INPUT_MODE_LABELS: dict[InputMode, str] = {
@@ -63,17 +64,49 @@ _RECOGNIZED_TR = {
 SYNC_FALLBACK_NS = 150_000_000
 
 
-def _build_qss(light: bool) -> str:
-    if light:
-        bg, panel, card = "#f1f5f9", "#ffffff", "#f8fafc"
-        border, text, muted = "#cbd5e1", "#0f172a", "#475569"
-        accent, accent_bg, accent_fg = "#4338ca", "#e0e7ff", "#3730a3"
-        hover = "#e2e8f0"
+def _build_qss(mode: LayoutMode) -> str:
+    if mode == "ders":
+        bg, panel, card = "#f7f5ef", "#fbf9f3", "#f0ede4"
+        border, text, muted = "#d9d5c8", "#292f28", "#64695e"
+        accent, accent_bg, accent_fg = "#415b44", "#e2e9dc", "#314b34"
+        hover = "#eae7dc"
+    elif mode == "studio":
+        bg, panel, card = "#202124", "#28282a", "#323235"
+        border, text, muted = "#414145", "#f1eee9", "#b9b7b4"
+        accent, accent_bg, accent_fg = "#a8c4ea", "#3a4b5c", "#f3f6fa"
+        hover = "#393a3e"
     else:
         bg, panel, card = "#09090b", "#0f0f11", "#18181b"
         border, text, muted = "#27272a", "#fafafa", "#71717a"
         accent, accent_bg, accent_fg = "#e4e4e7", "#27272a", "#ffffff"
         hover = "#232327"
+
+    desktop_styles = f"""
+    QFrame#HeaderBar QWidget, QFrame#DersBar QWidget,
+    QFrame#StudioInspector QWidget, QFrame#BoardToolsPanel QWidget {{
+        font-family: "Segoe UI", sans-serif;
+        font-size: 13px;
+    }}
+    QFrame#HeaderBar QLabel#TitleLabel {{
+        font-size: 15px;
+    }}
+    QPushButton:focus, QPushButton#SegBtn:focus, QPushButton#RailBtn:focus,
+    QPushButton#NibBtn:focus, QToolButton:focus, QComboBox:focus,
+    QSpinBox:focus, QDoubleSpinBox:focus {{
+        border-color: {accent};
+    }}
+    QSlider:focus::handle:horizontal {{
+        border-color: {text};
+    }}
+    QPushButton#NibBtn {{
+        padding: 5px 5px;
+    }}
+    QFrame#StudioInspector QFrame#BoardToolsPanel {{
+        border: none;
+        border-top: 1px solid {border};
+        border-radius: 0;
+    }}
+    """ if mode != "odak" else ""
 
     return f"""
     QMainWindow, QWidget#RootSurface {{
@@ -112,7 +145,7 @@ def _build_qss(light: bool) -> str:
         font-weight: 700;
         color: {text};
     }}
-    QPushButton {{
+    QPushButton, QToolButton#ImageMenuButton {{
         background-color: {card};
         color: {text};
         border: 1px solid {border};
@@ -121,12 +154,113 @@ def _build_qss(light: bool) -> str:
         font-weight: 500;
         outline: none;
     }}
-    QPushButton:hover {{
+    QPushButton:hover, QToolButton#ImageMenuButton:hover {{
         background-color: {hover};
     }}
     QPushButton:disabled {{
         color: {muted};
         opacity: 0.55;
+    }}
+    QFrame#BoardToolsPanel {{
+        background: {panel};
+        border: 1px solid {border};
+        border-radius: 12px;
+    }}
+    QLabel#BoardToolsTitle {{
+        font-size: 14px;
+        font-weight: 650;
+        color: {text};
+    }}
+    QLabel#BoardToolsGroup {{
+        font-size: 12px;
+        font-weight: 600;
+        color: {text};
+    }}
+    QLabel#BoardToolsSubtext {{
+        font-size: 10px;
+        color: {muted};
+    }}
+    QPushButton#BoardToolsChoice {{
+        background: {card};
+        text-align: left;
+        padding: 7px 9px;
+    }}
+    QPushButton#BoardToolsStep {{
+        min-width: 25px;
+        padding: 3px;
+        font-size: 15px;
+    }}
+    QPushButton#BoardToolsChoice:checked {{
+        background: {accent_bg};
+        color: {accent_fg};
+        border-color: {accent};
+    }}
+    QToolButton#BoardToolsFold {{
+        border: 1px solid {border};
+        border-radius: 9px;
+        background: {panel};
+        color: {text};
+        min-width: 38px;
+        min-height: 38px;
+    }}
+    QToolButton#BoardToolsFold:hover {{
+        border-color: {accent};
+        color: {accent};
+    }}
+    QPushButton#BoardToolsButton {{
+        padding-right: 22px;
+    }}
+    QPushButton#BoardToolsButton::menu-indicator {{
+        subcontrol-origin: padding;
+        subcontrol-position: right center;
+        right: 7px;
+        width: 10px;
+        height: 7px;
+    }}
+    QToolButton#ImageMenuButton {{
+        padding-right: 28px;
+    }}
+    QToolButton#ImageMenuButton::menu-button {{
+        subcontrol-origin: border;
+        subcontrol-position: right center;
+        border-left: 1px solid {border};
+        width: 20px;
+    }}
+    QToolButton#ImageMenuButton::menu-arrow {{
+        width: 10px;
+        height: 7px;
+    }}
+    QPushButton#BoardToolsButton:focus, QPushButton#EquationButton:focus,
+    QToolButton#ImageMenuButton:focus {{
+        border-color: {accent};
+    }}
+    QMenu#ImageMenu, QMenu#BoardToolsMenu {{
+        background: {panel};
+        color: {text};
+        border: 1px solid {border};
+        padding: 4px;
+    }}
+    QMenu#ImageMenu::item, QMenu#BoardToolsMenu::item {{
+        padding: 6px 14px;
+    }}
+    QMenu#ImageMenu::item:selected, QMenu#BoardToolsMenu::item:selected {{
+        background: {accent_bg};
+        color: {accent_fg};
+        border-radius: 4px;
+    }}
+    QMenu#ImageMenu::item:disabled {{
+        color: {muted};
+    }}
+    QMenu#BoardToolsMenu::separator {{
+        height: 1px;
+        margin: 5px 5px;
+        background: {border};
+    }}
+    QLabel#BoardToolsSection {{
+        color: {muted};
+        font-size: 11px;
+        font-weight: 600;
+        padding: 5px 14px 2px;
     }}
     QPushButton:checked {{
         background-color: {accent_bg};
@@ -220,6 +354,7 @@ def _build_qss(light: bool) -> str:
         color: {muted};
         border-top: 1px solid {border};
     }}
+    {desktop_styles}
     """
 
 
@@ -235,17 +370,21 @@ class MainWindow(QMainWindow):
         self.settings_path = settings_path
         self._loading_settings = True
         saved = load_settings(settings_path) if settings_path is not None else {}
-        init_start = max(0.12, min(0.45, float(saved.get("pinch_start", DEFAULT_PINCH_START))))
-        init_end = max(init_start + 0.04, min(0.60, float(saved.get("pinch_end", DEFAULT_PINCH_END))))
-        init_sens = max(0.60, min(1.50, float(saved.get("sensitivity", 1.0))))
-        init_cutoff = max(0.30, min(8.00, float(saved.get("min_cutoff", 1.85))))
-        init_beta = max(0.00, min(0.25, float(saved.get("beta", 0.015))))
-        init_mirror = bool(saved.get("mirror", True))
-        init_gmode = saved.get("gesture_mode", "pinch")
-        if init_gmode not in GESTURE_MODES:
+        pinch_start = get_finite_number(saved, "pinch_start", DEFAULT_PINCH_START)
+        pinch_end = get_finite_number(saved, "pinch_end", DEFAULT_PINCH_END)
+        init_start = max(0.12, min(0.45, pinch_start))
+        init_end = max(init_start + 0.04, min(0.60, pinch_end))
+        init_sens = max(0.60, min(1.50, get_finite_number(saved, "sensitivity", 1.0)))
+        init_cutoff = max(0.30, min(8.00, get_finite_number(saved, "min_cutoff", 1.85)))
+        init_beta = max(0.00, min(0.25, get_finite_number(saved, "beta", 0.015)))
+        init_mirror = saved.get("mirror")
+        if not isinstance(init_mirror, bool):
+            init_mirror = True
+        init_gmode = saved.get("gesture_mode")
+        if not isinstance(init_gmode, str) or init_gmode not in GESTURE_MODES:
             init_gmode = "pinch"
-        init_imode = saved.get("input_mode", "hybrid")
-        if init_imode not in INPUT_MODES:
+        init_imode = saved.get("input_mode")
+        if not isinstance(init_imode, str) or init_imode not in INPUT_MODES:
             init_imode = "hybrid"
 
         self.gesture = GestureEngine(
@@ -258,7 +397,7 @@ class MainWindow(QMainWindow):
             pinch_end=init_end,
         )
         self.drawing = StrokeEngine()
-        self.drawing.color = STUDIO_COLORS[0]
+        self.drawing.color = "#ffffff"
         self.toolbar = AirToolbar()
         self.toolbar.collapsed = True
         self.metrics = Telemetry()
@@ -275,6 +414,7 @@ class MainWindow(QMainWindow):
         self._roi_anchor = None
         self._roi_hand_active = False
         self._ocr_worker = None
+        self._pending_ocr_image = None
         self.math_coords = MathCoordinateSystem(BOARD_SIZE, (-10.0, 10.0))
         self._dialog_open = False
         self._was_maximized = False
@@ -308,6 +448,30 @@ class MainWindow(QMainWindow):
         title_label.setObjectName("TitleLabel")
         header.addWidget(self.logo_label)
         header.addWidget(title_label)
+        self.header_board_tools = self._create_board_tools_button()
+        header.addWidget(self.header_board_tools)
+        math_button = QPushButton("f(x)")
+        math_button.setObjectName("EquationButton")
+        math_button.setAccessibleName("Denklem → Grafik")
+        math_button.setToolTip("Denklem → Grafik (M)")
+        math_button.clicked.connect(self._toggle_equation_panel)
+        header.addWidget(math_button)
+
+        image_button = self.image_button = QToolButton()
+        image_button.setObjectName("ImageMenuButton")
+        image_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        image_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        image_menu = QMenu(image_button)
+        image_menu.setObjectName("ImageMenu")
+        self.open_image_action = QAction("Görsel Aç", self)
+        self.open_image_action.triggered.connect(self._choose_image)
+        self.open_image_action.setShortcut(QKeySequence("Ctrl+O"))
+        self.addAction(self.open_image_action)
+        image_button.setDefaultAction(self.open_image_action)
+        self.remove_image_action = image_menu.addAction("Görseli Kaldır", self._remove_image)
+        self.remove_image_action.setEnabled(False)
+        image_button.setMenu(image_menu)
+        header.addWidget(image_button)
         header.addStretch(1)
 
         seg_frame = QFrame()
@@ -322,8 +486,8 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(lambda _, m=mode: self.set_layout_mode(m))
             self.layout_buttons[mode] = btn
             seg_layout.addWidget(btn)
-        header.addWidget(seg_frame)
-        header.addStretch(1)
+        header.insertWidget(2, seg_frame)
+        seg_layout.setContentsMargins(10, 0, 10, 0)
 
         self.camera_toggle = QPushButton("● Kamera kapalı")
         self.camera_toggle.setObjectName("CamPill")
@@ -349,7 +513,7 @@ class MainWindow(QMainWindow):
             ("eraser", "Silgi"),
             ("shape", "Şekiller"),
             ("undo", "Geri al"),
-            ("fullscreen", "Tam ekran"),
+            ("redo", "İleri al"),
         ):
             btn = QPushButton(label)
             btn.setObjectName("SegBtn")
@@ -360,22 +524,33 @@ class MainWindow(QMainWindow):
             elif bid == "undo":
                 btn.clicked.connect(self._undo)
             else:
-                btn.clicked.connect(self._fullscreen)
+                btn.clicked.connect(self._redo)
             self.ders_tool_buttons[bid] = btn
             ders_layout.addWidget(btn)
-        math_ders_btn = QPushButton("f(x)")
-        math_ders_btn.setObjectName("SegBtn")
-        math_ders_btn.setToolTip("Denklem → Grafik (M)")
-        math_ders_btn.clicked.connect(self._toggle_equation_panel)
-        ders_layout.addWidget(math_ders_btn)
         ders_layout.addStretch(1)
         self.ders_color_buttons: dict[str, QPushButton] = {}
-        for hex_c in DERS_COLORS:
+        for hex_c, label in QUICK_COLORS.items():
             sw = QPushButton()
+            sw.setCheckable(True)
+            sw.setAccessibleName(label)
+            sw.setToolTip(label)
             sw.setFixedSize(22, 22)
             sw.clicked.connect(lambda _, c=hex_c: self._select_preset_color(c))
             self.ders_color_buttons[hex_c] = sw
             ders_layout.addWidget(sw)
+        lesson_tools = QPushButton("Tahta Araçları")
+        lesson_tools.setCheckable(True)
+        lesson_tools.clicked.connect(self._toggle_floating_board_tools)
+        self.lesson_tools_button = lesson_tools
+        ders_layout.addWidget(lesson_tools)
+
+        lesson_fullscreen = QPushButton()
+        lesson_fullscreen.setObjectName("SegBtn")
+        lesson_fullscreen.setAccessibleName("Tam ekran")
+        lesson_fullscreen.setToolTip("Tam ekran (F11)")
+        lesson_fullscreen.clicked.connect(self._fullscreen)
+        self.ders_tool_buttons["fullscreen"] = lesson_fullscreen
+        ders_layout.addWidget(lesson_fullscreen)
         outer.addWidget(self.ders_bar)
 
         # 3. Main Body (Left Rail + Board + Studio Inspector + Settings Drawer)
@@ -394,21 +569,24 @@ class MainWindow(QMainWindow):
         rail_layout.setSpacing(8)
         self.rail_buttons: dict[str, QPushButton] = {}
         for bid, tip in (
+            ("pointer", "İmleç"),
             ("pen", "Kalem (E)"),
             ("eraser", "Silgi (E)"),
             ("shape", "Şekiller"),
             ("undo", "Geri al (Ctrl+Z)"),
+            ("redo", "İleri al (Ctrl+Y)"),
         ):
             btn = QPushButton()
             btn.setObjectName("RailBtn")
             btn.setFixedSize(40, 40)
             btn.setIconSize(QSize(20, 20))
             btn.setToolTip(tip)
-            if bid in ("pen", "eraser", "shape"):
+            btn.setAccessibleName(tip)
+            if bid in ("pointer", "pen", "eraser", "shape"):
                 btn.setCheckable(True)
                 btn.clicked.connect(lambda _, t=bid: self._select_tool(t))
             else:
-                btn.clicked.connect(self._undo)
+                btn.clicked.connect(self._undo if bid == "undo" else self._redo)
             self.rail_buttons[bid] = btn
             rail_layout.addWidget(btn)
         rail_layout.addStretch(1)
@@ -429,6 +607,7 @@ class MainWindow(QMainWindow):
             self.toolbar,
             self._handle_toolbar_click,
             self._handle_pointer_event,
+            on_image_drop=self._load_image,
         )
         self.equation_panel = EquationPanel(self.board)
         self.equation_panel.plot_requested.connect(self._plot_equation)
@@ -440,20 +619,27 @@ class MainWindow(QMainWindow):
         # Right Slim Studio Inspector (Studio Mode)
         self.studio_inspector = QFrame()
         self.studio_inspector.setObjectName("StudioInspector")
-        self.studio_inspector.setFixedWidth(218)
+        self.studio_inspector.setFixedWidth(246)
         insp = QVBoxLayout(self.studio_inspector)
         insp.setContentsMargins(14, 14, 14, 14)
-        insp.setSpacing(14)
+        insp.setSpacing(10)
+        pen_title = QLabel("Kalem")
+        pen_title.setObjectName("BoardToolsTitle")
+        insp.addWidget(pen_title)
 
         color_row = QHBoxLayout()
         color_row.setSpacing(8)
         self.studio_color_buttons: dict[str, QPushButton] = {}
-        for hex_c in STUDIO_COLORS:
+        for hex_c, label in QUICK_COLORS.items():
             sw = QPushButton()
-            sw.setFixedSize(36, 36)
+            sw.setCheckable(True)
+            sw.setAccessibleName(label)
+            sw.setToolTip(label)
+            sw.setFixedSize(30, 30)
             sw.clicked.connect(lambda _, c=hex_c: self._select_preset_color(c))
             self.studio_color_buttons[hex_c] = sw
             color_row.addWidget(sw)
+        color_row.addStretch(1)
         insp.addLayout(color_row)
 
         extra_color_row = QHBoxLayout()
@@ -468,66 +654,40 @@ class MainWindow(QMainWindow):
         extra_color_row.addWidget(self.color)
         insp.addLayout(extra_color_row)
 
-        # Wave icon + Width slider
+        # Pen thickness
         slider_row = QHBoxLayout()
         slider_row.setSpacing(8)
-        self.wave_label = QLabel()
-        self.wave_label.setPixmap(tool_icon("wave", "#94a3b8", 20).pixmap(20, 20))
+        width_label = QLabel("Kalınlık")
+        width_label.setObjectName("MutedLabel")
         self.width_slider = QSlider(Qt.Orientation.Horizontal)
         self.width_slider.setRange(1, 30)
         self.width_slider.setValue(self.drawing.width)
         self.width_slider.valueChanged.connect(self._set_width)
         self.width_readout = QLabel(f"{self.drawing.width} px")
         self.width_readout.setObjectName("MutedLabel")
-        slider_row.addWidget(self.wave_label)
-        slider_row.addWidget(self.width_slider, 1)
+        self.width_slider.setAccessibleName("Kalem kalınlığı")
+        slider_row.addWidget(width_label)
+        slider_row.addStretch(1)
         slider_row.addWidget(self.width_readout)
         insp.addLayout(slider_row)
+        insp.addWidget(self.width_slider)
 
         # Pen nib selector
-        nib_label = QLabel("KALEM UCU")
-        nib_label.setObjectName("MutedLabel")
-        insp.addWidget(nib_label)
         nib_row = QHBoxLayout()
         nib_row.setSpacing(4)
         self.nib_buttons: dict[str, QPushButton] = {}
         for ptype, label in (("marker", "İnce"), ("fountain", "Kaligrafi"), ("highlighter", "Fosfor")):
             btn = QPushButton(label)
-            btn.setObjectName("SegBtn")
+            btn.setObjectName("NibBtn")
             btn.setCheckable(True)
             btn.clicked.connect(lambda _, pt=ptype: self._set_pen_type(pt))
             self.nib_buttons[ptype] = btn
             nib_row.addWidget(btn)
         insp.addLayout(nib_row)
 
-        # Smart shapes & quick actions
-        shape_label = QLabel("AKILLI ARAÇLAR")
-        shape_label.setObjectName("MutedLabel")
-        insp.addWidget(shape_label)
-        self.smart_shape_toggle = QPushButton("Akıllı Şekil (S)")
-        self.smart_shape_toggle.setCheckable(True)
-        self.smart_shape_toggle.toggled.connect(self._smart_shape_toggled)
-        insp.addWidget(self.smart_shape_toggle)
-
-        convert_shape = QPushButton("Şekle Dönüştür (G)")
-        convert_shape.clicked.connect(self._convert_last_shape)
-        insp.addWidget(convert_shape)
-
-        math_btn = QPushButton("f(x) Denklem → Grafik (M)")
-        math_btn.clicked.connect(self._toggle_equation_panel)
-        insp.addWidget(math_btn)
-
-        env_row = QHBoxLayout()
-        env_row.setSpacing(6)
-        env_btn = QPushButton("Ortam (B)")
-        env_btn.clicked.connect(self._cycle_board_mode)
-        guide_btn = QPushButton("Kılavuz (K)")
-        guide_btn.clicked.connect(self._cycle_guide)
-        env_row.addWidget(env_btn)
-        env_row.addWidget(guide_btn)
-        insp.addLayout(env_row)
-
-        clear_btn = QPushButton("Tahtayı Temizle")
+        clear_btn = self.studio_clear_button = QPushButton("Tahtayı Temizle")
+        self._create_board_tools_panel()
+        insp.addWidget(self.board_tools_panel)
         clear_btn.clicked.connect(self._clear)
         insp.addWidget(clear_btn)
         insp.addStretch(1)
@@ -678,10 +838,6 @@ class MainWindow(QMainWindow):
             ("R", self._toggle_roi_mode),
             ("V", self._cycle_layout_mode),
             ("T", self._cycle_theme),
-            ("B", self._cycle_board_mode),
-            ("K", self._cycle_guide),
-            ("S", self._toggle_smart_shapes),
-            ("G", self._convert_last_shape),
             ("F11", self._fullscreen),
             ("Esc", self._exit_fullscreen),
             ("F8", developer.toggle),
@@ -697,7 +853,7 @@ class MainWindow(QMainWindow):
         self.metrics_timer.timeout.connect(self._metrics_tick)
 
         self.board.mirror = self.gesture.mirror
-        self.set_layout_mode("studio")
+        self.set_layout_mode(self.layout_mode)
         self._sync_controls_from_drawing()
         self._loading_settings = False
         self.statusBar().showMessage("Kamera kapalı")
@@ -707,6 +863,238 @@ class MainWindow(QMainWindow):
     @property
     def profile(self):
         return PROFILES[self.profile_select.currentText()]
+
+    def _create_board_tools_button(self):
+        button = QPushButton("Tahta Araçları")
+        button.setObjectName("BoardToolsButton")
+        menu = QMenu(button)
+        menu.setObjectName("BoardToolsMenu")
+        button.setMenu(menu)
+
+        def add_section(text: str):
+            label = QLabel(text)
+            label.setObjectName("BoardToolsSection")
+            label.setAccessibleName(text)
+            section = QWidgetAction(menu)
+            section.setDefaultWidget(label)
+            section.setEnabled(False)
+            menu.addAction(section)
+
+        def add_action(text: str, shortcut: str, handler):
+            action = menu.addAction(text, handler)
+            action.setShortcut(QKeySequence(shortcut))
+            self.addAction(action)
+            return action
+
+        add_section("Şekiller")
+        self.smart_shape_action = add_action("Akıllı Şekil", "S", self._toggle_smart_shapes)
+        self.smart_shape_action.setCheckable(True)
+        add_action("Şekle Dönüştür", "G", self._convert_last_shape)
+        menu.addSeparator()
+        add_section("Tahta")
+        guide_action = add_action("Kılavuz", "K", self._cycle_guide)
+        environment_action = add_action("Ortam Ayarları", "B", self._cycle_board_mode)
+        self.guide_menu_action = guide_action
+        self.environment_menu_action = environment_action
+
+        def refresh_menu():
+            self._refresh_board_tools_panel()
+
+        menu.aboutToShow.connect(refresh_menu)
+        return button
+
+    def _create_board_tools_panel(self):
+        self.board_tools_panel = QFrame(self.studio_inspector)
+        self.board_tools_panel.setObjectName("BoardToolsPanel")
+        panel = QVBoxLayout(self.board_tools_panel)
+        panel.setContentsMargins(12, 10, 12, 12)
+        panel.setSpacing(8)
+
+        title = QLabel("Tahta Araçları")
+        title.setObjectName("BoardToolsTitle")
+        panel.addWidget(title)
+
+        smart_row = QHBoxLayout()
+        smart_text = QVBoxLayout()
+        smart_title = QLabel("Akıllı Şekil")
+        smart_title.setObjectName("BoardToolsGroup")
+        smart_hint = QLabel("Çizerken şekilleri düzeltir.")
+        smart_hint.setObjectName("BoardToolsSubtext")
+        smart_text.addWidget(smart_title)
+        smart_text.addWidget(smart_hint)
+        smart_row.addLayout(smart_text, 1)
+        self.smart_shape_toggle = QPushButton()
+        self.smart_shape_toggle.setObjectName("BoardToolsChoice")
+        self.smart_shape_toggle.setCheckable(True)
+        self.smart_shape_toggle.setFixedWidth(63)
+        self.smart_shape_toggle.clicked.connect(self._set_smart_shapes)
+        smart_row.addWidget(self.smart_shape_toggle)
+        panel.addLayout(smart_row)
+
+        convert_button = QPushButton("Şekle Dönüştür  ·  G")
+        convert_button.setObjectName("BoardToolsChoice")
+        convert_button.clicked.connect(self._convert_last_shape)
+        panel.addWidget(convert_button)
+        convert_hint = QLabel("Son çizimi tanınan şekle çevirir.")
+        convert_hint.setObjectName("BoardToolsSubtext")
+        panel.addWidget(convert_hint)
+
+        panel.addSpacing(3)
+        self.guide_stepper = self._create_board_stepper(
+            "Kılavuz", lambda: GUIDE_LABELS[self.board.guide], self._cycle_guide,
+            lambda: self._step_guide(-1), lambda: self._step_guide(1),
+        )
+        panel.addWidget(self.guide_stepper)
+        self.studio_guide_picker = QWidget()
+        guide_layout = QVBoxLayout(self.studio_guide_picker)
+        guide_layout.setContentsMargins(0, 0, 0, 0)
+        guide_layout.setSpacing(5)
+        guide_title = QLabel("Kılavuz")
+        guide_title.setObjectName("BoardToolsGroup")
+        guide_layout.addWidget(guide_title)
+        guide_row = QHBoxLayout()
+        guide_row.setSpacing(4)
+        self.studio_guide_buttons = {}
+        for idx, (guide, label) in enumerate(zip(GUIDE_ORDER, ("Boş", "Kareli", "Çizgili", "Eksen"))):
+            button = QPushButton(label)
+            button.setObjectName("NibBtn")
+            button.setCheckable(True)
+            button.setToolTip(GUIDE_LABELS[guide])
+            button.clicked.connect(lambda _, i=idx: self._choose_guide(i))
+            self.studio_guide_buttons[guide] = button
+            guide_row.addWidget(button, 1)
+        guide_layout.addLayout(guide_row)
+        panel.addWidget(self.studio_guide_picker)
+        panel.addWidget(self._create_board_stepper(
+            "Ortam Ayarları", lambda: BOARD_MODE_LABELS[self.board.board_mode],
+            self._cycle_board_mode, lambda: self._step_board_mode(-1),
+            lambda: self._step_board_mode(1),
+        ))
+
+        self.board_tools_button = QToolButton(self.board)
+        self.board_tools_button.setObjectName("BoardToolsFold")
+        self.board_tools_button.setText("⚙")
+        self.board_tools_button.setToolTip("Tahta Araçları")
+        self.board_tools_button.setAccessibleName("Tahta Araçları panelini aç")
+        self.board_tools_button.setVisible(False)
+        self.board_tools_button.clicked.connect(self._toggle_floating_board_tools)
+        self.board_tools_panel.setVisible(True)
+        self._refresh_board_tools_panel()
+
+    def _create_board_stepper(self, title, value, cycle, previous, next_value):
+        block = QVBoxLayout()
+        block.setSpacing(5)
+        heading = QHBoxLayout()
+        label = QLabel(title)
+        label.setObjectName("BoardToolsGroup")
+        heading.addWidget(label)
+        key = QLabel("K" if title == "Kılavuz" else "B")
+        key.setObjectName("BoardToolsSubtext")
+        heading.addStretch(1)
+        heading.addWidget(key)
+        block.addLayout(heading)
+
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        back = QPushButton("‹")
+        back.setObjectName("BoardToolsStep")
+        back.setAccessibleName(f"Önceki {title.lower()}")
+        back.clicked.connect(previous)
+        row.addWidget(back)
+        current = QPushButton()
+        current.setObjectName("BoardToolsChoice")
+        current.clicked.connect(cycle)
+        row.addWidget(current, 1)
+        forward = QPushButton("›")
+        forward.setObjectName("BoardToolsStep")
+        forward.setAccessibleName(f"Sonraki {title.lower()}")
+        forward.clicked.connect(next_value)
+        row.addWidget(forward)
+        block.addLayout(row)
+        if title == "Kılavuz":
+            self.board_guide_value = current
+        else:
+            self.board_environment_value = current
+        return self._layout_frame(block, value)
+
+    @staticmethod
+    def _layout_frame(layout, value):
+        frame = QFrame()
+        frame.setObjectName("BoardToolsStepper")
+        frame.setLayout(layout)
+        frame._value_provider = value
+        return frame
+
+    def _refresh_board_tools_panel(self):
+        if not hasattr(self, "smart_shape_toggle"):
+            return
+        enabled = self.drawing.smart_shapes
+        self.smart_shape_toggle.setChecked(enabled)
+        self.smart_shape_toggle.setText("Açık" if enabled else "Kapalı")
+        self.board_guide_value.setText(GUIDE_LABELS[self.board.guide])
+        environment = BOARD_MODE_LABELS[self.board.board_mode]
+        self.board_environment_value.setText(environment)
+        self.board_environment_value.setToolTip(environment)
+        for guide, button in self.studio_guide_buttons.items():
+            button.setChecked(guide == self.board.guide)
+        if hasattr(self, "smart_shape_action"):
+            enabled = self.drawing.smart_shapes
+            self.smart_shape_action.setChecked(enabled)
+            self.smart_shape_action.setText(f"Akıllı Şekil  ·  {'Açık' if enabled else 'Kapalı'}")
+            self.guide_menu_action.setText(f"Kılavuz  ·  {GUIDE_LABELS[self.board.guide]}")
+            self.environment_menu_action.setText(
+                f"Ortam Ayarları  ·  {BOARD_MODE_LABELS[self.board.board_mode]}"
+            )
+
+    def _set_smart_shapes(self, enabled):
+        self.drawing.smart_shapes = enabled
+        self._refresh_board_tools_panel()
+        self.statusBar().showMessage(
+            "Akıllı şekil düzeltme açık." if enabled else "Akıllı şekil düzeltme kapalı."
+        )
+        self.board.update()
+
+    def _choose_guide(self, index):
+        self.guide_select.setCurrentIndex(index)
+        self._refresh_board_tools_panel()
+
+    def _step_guide(self, direction):
+        guide = GUIDE_ORDER[(GUIDE_ORDER.index(self.board.guide) + direction) % len(GUIDE_ORDER)]
+        self.guide_select.setCurrentIndex(GUIDE_ORDER.index(guide))
+
+    def _step_board_mode(self, direction):
+        mode = BOARD_MODES[(BOARD_MODES.index(self.board.board_mode) + direction) % len(BOARD_MODES)]
+        self.board_mode_select.setCurrentIndex(BOARD_MODES.index(mode))
+
+    def _toggle_floating_board_tools(self):
+        opened = self.board_tools_panel.isVisible()
+        self.board_tools_panel.setVisible(not opened)
+        self.lesson_tools_button.setChecked(not opened)
+        self.board_tools_button.setText("×" if not opened else "⚙")
+        self.board_tools_button.setAccessibleName(
+            "Tahta Araçları panelini kapat" if not opened else "Tahta Araçları panelini aç"
+        )
+        self._position_board_tools_panel()
+
+    def _position_board_tools_panel(self):
+        if self.layout_mode == "studio":
+            return
+        self.board_tools_button.move(
+            max(12, self.board.width() - self.board_tools_button.width() - 16),
+            max(12, self.board.height() - self.board_tools_button.height() - 16),
+        )
+        if not self.board_tools_panel.isVisible():
+            return
+        width = max(1, min(280, self.board.width() - 24))
+        self.board_tools_panel.setFixedWidth(width)
+        self.board_tools_panel.adjustSize()
+        x = max(12, self.board.width() - width - 16)
+        y = 12 if self.layout_mode == "ders" else max(
+            12, self.board.height() - self.board_tools_panel.height() - 82
+        )
+        self.board_tools_panel.move(x, y)
+        self.board_tools_panel.raise_()
+        self.board_tools_button.raise_()
 
     @staticmethod
     def _decimal(low, high, value, step, decimals=2):
@@ -727,13 +1115,37 @@ class MainWindow(QMainWindow):
             btn.blockSignals(False)
 
         light = mode == "ders"
-        self.setStyleSheet(_build_qss(light))
+        self.setStyleSheet(_build_qss(mode))
+        self.board.desktop_palette = mode != "odak"
+        self.guide_stepper.setVisible(mode != "studio")
+        self.studio_guide_picker.setVisible(mode == "studio")
+        self._refresh_board_tools_panel()
         self._refresh_icons(light)
 
+        self.lesson_tools_button.setChecked(False)
         self.studio_rail.setVisible(mode == "studio")
         self.studio_inspector.setVisible(mode == "studio")
         self.ders_bar.setVisible(mode == "ders")
         self.statusBar().setVisible(mode != "odak" and not self.isFullScreen())
+        inspector_layout = self.studio_inspector.layout()
+        if mode == "studio":
+            inspector_layout.removeWidget(self.board_tools_panel)
+            self.board_tools_panel.setParent(self.studio_inspector)
+            inspector_layout.insertWidget(
+                inspector_layout.indexOf(self.studio_clear_button), self.board_tools_panel
+            )
+            self.board_tools_panel.setFixedWidth(218)
+            self.board_tools_panel.layout().setContentsMargins(0, 12, 0, 0)
+            self.board_tools_button.setVisible(False)
+            self.board_tools_panel.setVisible(True)
+        else:
+            inspector_layout.removeWidget(self.board_tools_panel)
+            self.board_tools_panel.setParent(self.board)
+            self.board_tools_panel.setFixedWidth(280)
+            self.board_tools_panel.layout().setContentsMargins(12, 10, 12, 12)
+            self.board_tools_button.setVisible(mode == "odak")
+            self.board_tools_panel.setVisible(False)
+            self.board_tools_button.raise_()
 
         if mode == "odak":
             self.toolbar.set_dock_position("bottom")
@@ -753,6 +1165,7 @@ class MainWindow(QMainWindow):
             self.board.camera_status_pill = None
         self.equation_panel.apply_theme(self.toolbar.theme)
         self._position_equation_panel()
+        self._position_board_tools_panel()
         self.board.update()
 
     def _cycle_layout_mode(self):
@@ -761,11 +1174,18 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Görünüm: {LAYOUT_LABELS[self.layout_mode]}")
 
     def _refresh_icons(self, light: bool):
-        icon_color = "#1e293b" if light else "#a1a1aa"
-        accent = "#4338ca" if light else "#fafafa"
+        if light:
+            icon_color, accent = "#4d5549", "#415b44"
+        elif self.layout_mode == "studio":
+            icon_color, accent = "#e0ddd9", "#a8c4ea"
+        else:
+            icon_color, accent = "#a1a1aa", "#fafafa"
         self.logo_label.setPixmap(app_logo_icon(accent, 20).pixmap(20, 20))
         self.settings_toggle.setIcon(tool_icon("settings", icon_color, 15))
-        self.wave_label.setPixmap(tool_icon("wave", "#94a3b8" if light else "#71717a", 20).pixmap(20, 20))
+        self.header_board_tools.setIcon(tool_icon("adjustments", icon_color, 16))
+        self.lesson_tools_button.setIcon(tool_icon("adjustments", icon_color, 16))
+        self.image_button.setIcon(tool_icon("image", icon_color, 16))
+        self.image_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         for bid, btn in self.rail_buttons.items():
             col = accent if btn.isChecked() else icon_color
             btn.setIcon(tool_icon(bid, col, 20))
@@ -785,7 +1205,7 @@ class MainWindow(QMainWindow):
         else:
             self.toolbar.close_popover()
         self._sync_controls_from_drawing()
-        labels = {"pen": "Kalem seçildi.", "eraser": "Silgi seçildi.", "shape": "Şekil çizimi seçildi."}
+        labels = {"pointer": "İmleç seçildi.", "pen": "Kalem seçildi.", "eraser": "Silgi seçildi.", "shape": "Şekil çizimi seçildi."}
         self.statusBar().showMessage(labels.get(tool_name, ""))
         self.board.update()
 
@@ -979,6 +1399,8 @@ class MainWindow(QMainWindow):
         self.guide_select.setCurrentIndex(idx)
 
     def _run_roi_ocr(self, roi_rect: tuple[float, float, float, float]):
+        if self.closing:
+            return
         x0, y0, x1, y1 = roi_rect
         if abs(x1 - x0) < 12.0 or abs(y1 - y0) < 12.0:
             self.equation_panel.set_status("Seçilen alan çok küçük; biraz daha büyük bir kutu çizin.")
@@ -1003,14 +1425,31 @@ class MainWindow(QMainWindow):
             return
 
         bw = render_handwriting_roi_bw(self.drawing.strokes, roi_rect)
-        if self._ocr_worker is not None and self._ocr_worker.isRunning():
-            self._ocr_worker.wait(500)
+        if self._ocr_worker is not None:
+            self._pending_ocr_image = bw
+            return
+        self._start_ocr(bw)
+
+    def _start_ocr(self, bw):
         self.equation_panel.set_status("Yerel OCR çalışıyor…")
         self._ocr_worker = OcrWorker(bw, parent=self)
         self._ocr_worker.finished_ocr.connect(self._on_ocr_finished)
+        self._ocr_worker.finished.connect(self._on_ocr_thread_finished)
         self._ocr_worker.start()
 
+    def _on_ocr_thread_finished(self):
+        self._ocr_worker.deleteLater()
+        self._ocr_worker = None
+        if self.closing:
+            self.close()
+        elif self._pending_ocr_image is not None:
+            image = self._pending_ocr_image
+            self._pending_ocr_image = None
+            self._start_ocr(image)
+
     def _on_ocr_finished(self, result):
+        if self.closing or self._pending_ocr_image is not None or self.sender() is not self._ocr_worker:
+            return
         if not self.equation_panel.isVisible():
             self._toggle_equation_panel()
         if result.ok and result.text:
@@ -1034,16 +1473,13 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(msg)
             return
 
-        if self.board.guide == "none":
-            self._ensure_axes_guide()
-
         anchor = branches[0][len(branches[0]) // 2]
         for pt in branches[0]:
             if 120.0 <= pt[0] <= BOARD_SIZE[0] - 240.0 and 48.0 <= pt[1] <= BOARD_SIZE[1] - 48.0:
                 anchor = pt
                 break
         label_text = f"y = {parsed.normalized}" if "=" not in parsed.raw else parsed.raw
-        self.drawing.add_graph_strokes(
+        added = self.drawing.add_graph_strokes(
             branches,
             label=label_text,
             label_point=(anchor[0] + 10.0, anchor[1] - 10.0),
@@ -1051,9 +1487,32 @@ class MainWindow(QMainWindow):
             width=max(3, min(5, self.drawing.width)),
             time_ns=perf_counter_ns(),
         )
+        if not added:
+            msg = "Grafiğin tüm dalları için yer yok. Belge sınırı 40.000 nokta."
+            self.equation_panel.set_status(msg)
+            self.statusBar().showMessage(msg)
+            return
+        if self.board.guide == "none":
+            self._ensure_axes_guide()
+
         self.equation_panel.set_status(f"Çizildi: {label_text} ({len(branches)} parça)")
         self.statusBar().showMessage(f"Grafik çizildi: {label_text}")
         self.board.update()
+
+    def _handle_drawing_event(self, event: PenEvent):
+        limit = self.drawing.handle(event, self.gesture.thresholds[0])
+        if limit is None:
+            return
+        if limit == "stroke_limit":
+            msg = "Çizgi 4.096 noktada tamamlandı. Devam etmek için yeni bir çizgi başlatın."
+        else:
+            msg = "Belge sınırı 40.000 nokta. Yer açmak için çizimleri silebilirsiniz."
+        self._show_board_message(msg)
+
+    def _show_board_message(self, msg: str):
+        self.statusBar().showMessage(msg)
+        if self.statusBar().isHidden():
+            QToolTip.showText(self.board.mapToGlobal(self.board.rect().center()), msg, self.board)
 
     def _handle_pointer_event(
         self,
@@ -1092,14 +1551,14 @@ class MainWindow(QMainWindow):
             if is_stylus_eraser and self.drawing.tool != "eraser":
                 self._pointer_saved_tool = self.drawing.tool
                 self.drawing.tool = "eraser"
-            self.drawing.handle(PenEvent("begin", time_ns, board_point, None, opening=False), self.gesture.thresholds[0])
+            self._handle_drawing_event(PenEvent("begin", time_ns, board_point, None, opening=False))
             self.board.drawing_active = self.drawing.tool != "pointer"
             self.board.update()
         elif phase == "point" and self._pointer_active:
-            self.drawing.handle(PenEvent("point", time_ns, board_point, None, opening=False), self.gesture.thresholds[0])
+            self._handle_drawing_event(PenEvent("point", time_ns, board_point, None, opening=False))
             self.board.update()
         elif phase == "end" and self._pointer_active:
-            self.drawing.handle(PenEvent("end", time_ns, board_point, None, opening=False), self.gesture.thresholds[0])
+            self._handle_drawing_event(PenEvent("end", time_ns, board_point, None, opening=False))
             self._pointer_active = False
             if self._pointer_saved_tool is not None:
                 self.drawing.tool = self._pointer_saved_tool
@@ -1200,7 +1659,7 @@ class MainWindow(QMainWindow):
         self.tool.setText(tool_labels.get(self.drawing.tool, "Kalem"))
         self.tool.blockSignals(False)
 
-        for bid in ("pen", "eraser", "shape"):
+        for bid in ("pointer", "pen", "eraser", "shape"):
             checked = self.drawing.tool == bid
             if bid in self.rail_buttons:
                 self.rail_buttons[bid].setChecked(checked)
@@ -1220,15 +1679,12 @@ class MainWindow(QMainWindow):
             btn.setChecked(self.drawing.pen_type == ptype)
             btn.blockSignals(False)
 
-        self.smart_shape_toggle.blockSignals(True)
-        self.smart_shape_toggle.setChecked(self.drawing.smart_shapes)
-        self.smart_shape_toggle.blockSignals(False)
-
         self.rainbow_btn.blockSignals(True)
         self.rainbow_btn.setChecked(self.drawing.color == "rainbow")
         self.rainbow_btn.blockSignals(False)
 
         self._update_color()
+        self._refresh_board_tools_panel()
         self._refresh_icons(self.layout_mode == "ders")
 
     def _activate_toolbar_button(self, button_id: str):
@@ -1278,6 +1734,7 @@ class MainWindow(QMainWindow):
         mode = self.board_mode_select.currentData()
         if mode:
             self.board.set_board_mode(mode)
+            self._refresh_board_tools_panel()
             self.statusBar().showMessage(f"Tahta ortamı: {BOARD_MODE_LABELS[mode]}")
 
     def _cycle_board_mode(self):
@@ -1287,12 +1744,14 @@ class MainWindow(QMainWindow):
         self.board_mode_select.setCurrentIndex(idx)
         self.board_mode_select.blockSignals(False)
         self.board.set_board_mode(mode)
+        self._refresh_board_tools_panel()
         self.statusBar().showMessage(f"Tahta ortamı: {BOARD_MODE_LABELS[mode]}")
 
     def _guide_changed(self, *_):
         guide = self.guide_select.currentData()
         if guide:
             self.board.set_guide(guide)
+            self._refresh_board_tools_panel()
             self.statusBar().showMessage(f"Tahta kılavuzu: {GUIDE_LABELS[guide]}")
 
     def _cycle_guide(self):
@@ -1302,26 +1761,21 @@ class MainWindow(QMainWindow):
         self.guide_select.setCurrentIndex(idx)
         self.guide_select.blockSignals(False)
         self.board.set_guide(guide)
+        self._refresh_board_tools_panel()
         self.statusBar().showMessage(f"Tahta kılavuzu: {GUIDE_LABELS[guide]}")
 
-    def _smart_shape_toggled(self, checked):
-        self.drawing.smart_shapes = checked
-        self.statusBar().showMessage(
-            "Akıllı şekil düzeltme açık." if checked else "Akıllı şekil düzeltme kapalı."
-        )
-        self.board.update()
-
     def _toggle_smart_shapes(self):
-        self.smart_shape_toggle.toggle()
+        checked = not self.drawing.smart_shapes
+        self._set_smart_shapes(checked)
 
     def _convert_last_shape(self):
         recognized = self.drawing.convert_last_stroke_to_shape(aspect_ratio=1.0)
         if recognized is not None:
             label = _RECOGNIZED_TR.get(recognized.kind, recognized.kind)
-            self.statusBar().showMessage(f"Son çizim şekle dönüştürüldü: {label}")
+            self._show_board_message(f"Son çizim şekle dönüştürüldü: {label}")
             self.board.update()
         else:
-            self.statusBar().showMessage("Dönüştürülebilecek uygun bir son çizim bulunamadı.")
+            self._show_board_message("Dönüştürülebilecek uygun bir son çizim bulunamadı.")
 
     def _tick(self):
         if self.scan is not None:
@@ -1431,17 +1885,15 @@ class MainWindow(QMainWindow):
                         continue
                     if self.toolbar.open_panel is not None:
                         self.toolbar.close_popover()
-                    if not self.drawing.eraser and self.drawing.tool in ("pen", "shape") and self.drawing.limit_reached:
-                        self.statusBar().showMessage("Tahta dolu. Yeni çizim için silgiyi kullan veya tahtayı temizle.")
-                    self.drawing.handle(event, self.gesture.thresholds[0])
+                    self._handle_drawing_event(event)
                 elif event.kind == "point":
                     if not self._toolbar_captured:
-                        self.drawing.handle(event, self.gesture.thresholds[0])
+                        self._handle_drawing_event(event)
                 elif event.kind == "end":
                     if self._toolbar_captured:
                         self._toolbar_captured = False
                     else:
-                        self.drawing.handle(event, self.gesture.thresholds[0])
+                        self._handle_drawing_event(event)
             if not self._pointer_active and not self.roi_mode and observation.detected and self.gesture.cursor is not None:
                 dwell_hit = self.toolbar.hover(
                     self.gesture.cursor,
@@ -1541,32 +1993,95 @@ class MainWindow(QMainWindow):
             border = self.drawing.color
         self.color.setStyleSheet(f"QPushButton {{ border-bottom: 3px solid {border}; padding: 4px 8px; }}")
 
+        active_color = self.drawing.color.lower()
         for hex_c, sw in self.studio_color_buttons.items():
-            sel = self.drawing.color.lower() == hex_c.lower()
-            ring = "#ffffff" if sel else "#2e2e32"
+            sel = active_color == hex_c
+            sw.setChecked(sel)
+            ring = "#71717a" if hex_c == "#000000" else "#2e2e32"
+            if sel:
+                ring = "#a8c4ea"
             bw = "2px" if sel else "1px"
             sw.setStyleSheet(
-                f"QPushButton {{ background: {hex_c}; border: {bw} solid {ring}; border-radius: 8px; padding: 0; outline: none; }}"
+                f"QPushButton {{ background: {hex_c}; border: {bw} solid {ring}; border-radius: 6px; padding: 0; }} QPushButton:focus {{ border: 3px solid #a8c4ea; }}"
             )
         for hex_c, sw in self.ders_color_buttons.items():
-            sel = self.drawing.color.lower() == hex_c.lower()
-            ring = "#4338ca" if sel else "#cbd5e1"
+            sel = active_color == hex_c
+            sw.setChecked(sel)
+            ring = "#415b44" if sel else "#8b8f82"
             bw = "2px" if sel else "1px"
             sw.setStyleSheet(
-                f"QPushButton {{ background: {hex_c}; border: {bw} solid {ring}; border-radius: 11px; padding: 0; }}"
+                f"QPushButton {{ background: {hex_c}; border: {bw} solid {ring}; border-radius: 5px; padding: 0; }} QPushButton:focus {{ border: 3px solid #415b44; }}"
             )
 
-    def _choose_color(self):
+    @contextmanager
+    def _drawing_dialog(self):
         self._reset_gesture()
         self._dialog_open = True
         try:
-            initial = QColor("#38bdf8" if self.drawing.color == "rainbow" else self.drawing.color)
-            color = QColorDialog.getColor(initial, self, "Kalem rengi")
+            yield
         finally:
             self._dialog_open = False
             if self.session is not None:
                 self.session.output.drain()
             self._reset_gesture()
+
+    def _choose_image(self):
+        with self._drawing_dialog():
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Görsel Aç", "", "Görseller (*.png *.jpg *.jpeg)"
+            )
+        if path:
+            self._load_image(path)
+
+    def _load_image(self, path: str) -> bool:
+        suffix = Path(path).suffix.lower()
+        if suffix not in (".png", ".jpg", ".jpeg"):
+            self._show_board_message("PNG, JPG veya JPEG dosyası seçin.")
+            return False
+
+        image = self._read_image(path, suffix)
+        if image.isNull():
+            self._show_board_message("Görsel açılamadı. Dosya bozuk veya okunamıyor.")
+            return False
+
+        self.board.set_reference_image(image)
+        self.remove_image_action.setEnabled(True)
+        self.statusBar().showMessage(f"Görsel açıldı: {Path(path).name}")
+        return True
+
+    @staticmethod
+    def _read_image(path: str, suffix: str) -> QImage:
+        source = QFile(path)
+        if not source.open(QIODevice.OpenModeFlag.ReadOnly):
+            return QImage()
+        if suffix != ".png":
+            # Qt can silently fill missing JPEG rows. Check for the end marker
+            # near EOF while allowing padding after the compressed image.
+            source.seek(max(0, source.size() - 4096))
+            if b"\xff\xd9" not in bytes(source.read(4096)):
+                return QImage()
+            source.seek(0)
+        reader = QImageReader(source, b"png" if suffix == ".png" else b"jpeg")
+        reader.setAutoDetectImageFormat(False)
+        reader.setAutoTransform(True)
+        # Limit the retained image to the board resolution, accounting for EXIF rotation.
+        bounds = QSize(*BOARD_SIZE)
+        if reader.transformation() & QImageIOHandler.Transformation.TransformationRotate90:
+            bounds.transpose()
+        size = reader.size()
+        if size.width() > bounds.width() or size.height() > bounds.height():
+            reader.setScaledSize(size.scaled(bounds, Qt.AspectRatioMode.KeepAspectRatio))
+        return reader.read()
+
+    def _remove_image(self):
+        self.board.set_reference_image(QImage())
+        self.remove_image_action.setEnabled(False)
+        self.statusBar().showMessage("Görsel kaldırıldı.")
+
+    def _choose_color(self):
+        with self._drawing_dialog():
+            initial = QColor("#38bdf8" if self.drawing.color == "rainbow" else self.drawing.color)
+            color = QColorDialog.getColor(initial, self, "Kalem rengi")
         if color.isValid():
             self.drawing.color = color.name()
             if self.drawing.tool not in ("pen", "shape"):
@@ -1657,11 +2172,12 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "equation_panel") and self.equation_panel.isVisible():
             self._position_equation_panel()
+        if hasattr(self, "board_tools_panel") and self.layout_mode != "studio":
+            self._position_board_tools_panel()
 
     def closeEvent(self, event):
-        if self._ocr_worker is not None and self._ocr_worker.isRunning():
-            self._ocr_worker.wait(500)
-        if self.session is None and self.scan is None:
+        self._pending_ocr_image = None
+        if self._ocr_worker is None and self.session is None and self.scan is None:
             self.display_timer.stop()
             self.metrics_timer.stop()
             event.accept()
@@ -1673,7 +2189,10 @@ class MainWindow(QMainWindow):
             self.scan_cancel.set()
             if self.session is not None:
                 self._stop_camera()
-            self.statusBar().showMessage("Kamera ve el takip kaynaklarının kapanması bekleniyor…")
+            if self.session is None and self.scan is None:
+                self.statusBar().showMessage("OCR işleminin tamamlanması bekleniyor.")
+            else:
+                self.statusBar().showMessage("Kamera ve el takip kaynaklarının kapanması bekleniyor…")
         event.ignore()
 
 

@@ -69,8 +69,14 @@ if errorlevel 1 goto failed
 call :check_env
 if errorlevel 1 goto failed
 echo El takip modeli indiriliyor ve dogrulaniyor...
+setlocal
+set "PYTHONIOENCODING=utf-8"
 "%VENV_PY%" tools\install_model.py
-if errorlevel 1 goto failed
+if errorlevel 1 (
+    endlocal
+    goto failed
+)
+endlocal
 
 if defined WITH_OCR (
     echo Opsiyonel yerel OCR paketleri kuruluyor...
@@ -99,7 +105,8 @@ if not defined GEOAIR_NO_PAUSE pause
 exit /b 1
 
 :check_env
-"%VENV_PY%" -c "import cv2, subprocess, sys; p = subprocess.run([sys.executable, '-m', 'pip', 'check'], capture_output=True, text=True); bad = [ln for ln in (p.stdout + p.stderr).splitlines() if ln.strip() and not ('rapid-latex-ocr' in ln and 'opencv-python' in ln)]; print('\n'.join(bad)) if bad else None; sys.exit(1 if bad else 0)"
+rem opencv-contrib-python provides cv2 for the pinned OCR package.
+"%VENV_PY%" -c "import cv2, subprocess, sys; p = subprocess.run([sys.executable, '-m', 'pip', 'check'], capture_output=True, text=True); lines = [line.strip() for stream in (p.stdout, p.stderr) for line in stream.splitlines() if line.strip()]; known_ocr_error = 'rapid-latex-ocr 0.0.9 requires opencv-python, which is not installed.'; sys.exit(0) if p.returncode == 0 or (p.returncode == 1 and lines == [known_ocr_error]) else None; print('\n'.join(lines) or f'pip check failed (exit code {p.returncode}).', file=sys.stderr); sys.exit(1)"
 exit /b %errorlevel%
 
 :detect_python312

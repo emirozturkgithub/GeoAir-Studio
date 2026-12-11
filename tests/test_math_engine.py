@@ -144,6 +144,32 @@ class MathAndPointerQtTests(unittest.TestCase):
 
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_stroke_and_graph_capacity_feedback(self):
+        from geoair.ui import MainWindow
+
+        window = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            window.set_layout_mode("studio")
+            window.show()
+            self.assertTrue(window.statusBar().isVisible())
+            for i in range(4105):
+                window._handle_pointer_event("begin" if i == 0 else "point", (i % 500, 100), False, i)
+            window._handle_pointer_event("end", (104, 100), False, 4105)
+            self.assertIn("4.096", window.statusBar().currentMessage())
+            self.assertEqual(window.drawing.point_count, 4096)
+            self.assertTrue(window.drawing.undo())
+            self.assertEqual(window.drawing.point_count, 0)
+            self.assertTrue(window.drawing.redo())
+            self.assertEqual(window.drawing.point_count, 4096)
+
+            window.drawing.add_graph_strokes([[(0, 0)] * (39_999 - 4096)])
+            window._plot_equation("1/x")
+            self.assertEqual(window.drawing.point_count, 39_999)
+            self.assertIn("40.000", window.equation_panel.status_label.text())
+            self.assertEqual(window.statusBar().currentMessage(), window.equation_panel.status_label.text())
+        finally:
+            window.close()
+
     def test_ocr_worker_qthread_and_roi_extraction(self):
         from geoair.math_engine.worker import OcrWorker
         from geoair.raster import RasterCache
@@ -165,6 +191,90 @@ class MathAndPointerQtTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0].text, "x^2 + 1")
+
+    def test_roi_ocr_latest_request_and_orderly_close(self):
+        from functools import partial
+        import logging
+        from threading import Event
+        from time import perf_counter, sleep
+
+        from PySide6.QtCore import QCoreApplication, QEvent, QTimer
+        from geoair.math_engine.ocr import render_handwriting_roi_bw
+        from geoair.math_engine.worker import OcrWorker
+        from geoair.ui import MainWindow
+
+        window = MainWindow(auto_scan=False, settings_path=None)
+        window.show()
+        window.drawing.handle(PenEvent("begin", 0, (100, 100), None), 0.30)
+        window.drawing.handle(PenEvent("point", 10_000_000, (220, 100), None), 0.30)
+        window.drawing.finish()
+        rois = [(95, 80, right, 120) for right in (120, 140, 160, 180, 200)]
+        labels = {
+            render_handwriting_roi_bw(window.drawing.strokes, roi).shape: label
+            for label, roi in zip("ABCDE", rois)
+        }
+        self.assertEqual(len(labels), 5)
+        release = Event()
+        events = []
+        displayed = []
+        window.equation_panel.input_edit.textChanged.connect(displayed.append)
+
+        def recognize(image):
+            label = labels[image.shape]
+            events.append("start " + label)
+            if label in ("A", "D") and not release.wait(5):
+                raise TimeoutError("Test did not release the OCR worker")
+            events.append("end " + label)
+            return OcrResult(label, True, label)
+
+        def until(predicate):
+            deadline = perf_counter() + 4
+            while not predicate():
+                if perf_counter() >= deadline:
+                    self.fail(f"OCR event timed out: {events}")
+                self.app.processEvents()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                sleep(0.001)
+
+        with patch("geoair.ui.OcrWorker", partial(OcrWorker, recognizer=recognize)):
+            try:
+                window._run_roi_ocr(rois[0])
+                until(lambda: events == ["start A"])
+                start = perf_counter()
+                window._run_roi_ocr(rois[1])
+                submit_ms = (perf_counter() - start) * 1000
+                self.assertLess(submit_ms, 50)
+                window._run_roi_ocr(rois[2])
+                heartbeat = Event()
+                QTimer.singleShot(0, heartbeat.set)
+                until(heartbeat.is_set)
+                self.assertEqual(events, ["start A"])
+                release.set()
+                until(lambda: not window.findChildren(OcrWorker))
+                self.assertEqual(displayed, ["C"])
+                self.assertEqual(events, ["start A", "end A", "start C", "end C"])
+
+                release.clear()
+                window._run_roi_ocr(rois[3])
+                until(lambda: "start D" in events)
+                window._run_roi_ocr(rois[4])
+                start = perf_counter()
+                self.assertFalse(window.close())
+                close_ms = (perf_counter() - start) * 1000
+                self.assertLess(close_ms, 200)
+                self.assertTrue(window.isVisible())
+                release.set()
+                until(lambda: not window.isVisible() and not window.findChildren(OcrWorker))
+                self.assertEqual(events[4:], ["start D", "end D"])
+                self.assertEqual(displayed, ["C"])
+                logging.getLogger(__name__).info(
+                    "Second submit %.2f ms, close request %.2f ms, events %s, displayed %s",
+                    submit_ms, close_ms, events, displayed,
+                )
+            finally:
+                release.set()
+                window.close()
+                until(lambda: not window.findChildren(OcrWorker))
 
     def test_offline_ocr_with_blocked_network(self):
         import inspect

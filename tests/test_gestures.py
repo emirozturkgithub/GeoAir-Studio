@@ -1,4 +1,5 @@
 from importlib.util import find_spec
+import json
 from math import cos, radians, sin
 import os
 from pathlib import Path
@@ -852,6 +853,73 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
             self.assertEqual(window.gesture.mode, "pinch")
         finally:
             window.close()
+
+    def test_startup_validates_saved_preferences_per_field(self):
+        from geoair.gestures import DEFAULT_PINCH_END, DEFAULT_PINCH_START
+        from geoair.ui import MainWindow
+
+        defaults = {
+            "pinch_start": DEFAULT_PINCH_START,
+            "pinch_end": DEFAULT_PINCH_END,
+            "sensitivity": 1.0,
+            "min_cutoff": 1.85,
+            "beta": 0.015,
+            "mirror": True,
+            "gesture_mode": "pinch",
+            "input_mode": "hybrid",
+        }
+        valid = {
+            "pinch_start": 0.24,
+            "pinch_end": 0.42,
+            "sensitivity": 1.25,
+            "min_cutoff": 3,
+            "beta": 0.08,
+            "mirror": False,
+            "gesture_mode": "index",
+            "input_mode": "pointer_only",
+        }
+        cases = (
+            ("null pinch start", '{"pinch_start": null, "mirror": false}', {**defaults, "mirror": False}),
+            ("malformed JSON", '{"pinch_start":', defaults),
+            ("all preferences valid", json.dumps(valid), valid),
+            (
+                "wrong field types",
+                '{"pinch_start": 0.24, "pinch_end": true, "sensitivity": "1.25", '
+                '"min_cutoff": [], "beta": {}, "mirror": 0, "gesture_mode": [], '
+                '"input_mode": "camera_only"}',
+                {**defaults, "pinch_start": 0.24, "input_mode": "camera_only"},
+            ),
+            (
+                "non-finite and overflowing numbers",
+                '{"pinch_start": NaN, "pinch_end": 1e309, "sensitivity": -Infinity, '
+                f'"min_cutoff": {10**400}, "beta": 0.08, "gesture_mode": "index"}}',
+                {**defaults, "beta": 0.08, "gesture_mode": "index"},
+            ),
+        )
+        for name, contents, expected in cases:
+            with self.subTest(name=name), TemporaryDirectory() as directory:
+                cfg = Path(directory) / "geoair_settings.json"
+                cfg.write_text(contents, encoding="utf-8")
+                window = MainWindow(auto_scan=False, settings_path=cfg)
+                try:
+                    window.show()
+                    self.app.processEvents()
+                    self.assertTrue(window.isVisible())
+                    self.assertEqual(
+                        {
+                            "pinch_start": window.gesture.pinch_start,
+                            "pinch_end": window.gesture.pinch_end,
+                            "sensitivity": window.gesture.sensitivity,
+                            "min_cutoff": window.gesture.filter.min_cutoff,
+                            "beta": window.gesture.filter.beta,
+                            "mirror": window.gesture.mirror,
+                            "gesture_mode": window.gesture.mode,
+                            "input_mode": window.input_mode,
+                        },
+                        expected,
+                    )
+                finally:
+                    window.close()
 
     def test_persistent_separate_pinch_thresholds_and_live_ratio_readout(self):
         from geoair.ui import MainWindow

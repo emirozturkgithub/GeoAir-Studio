@@ -2,7 +2,7 @@ from time import perf_counter_ns
 from typing import Literal
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPointingDevice
 from PySide6.QtWidgets import QWidget
 
@@ -84,33 +84,42 @@ def _chalkboard_backdrop(height: int, width: int, cache: dict | None = None) -> 
     return backdrop
 
 
+class _ChromaBuffers:
+    def __init__(self, height: int, width: int):
+        shape = (height, width)
+        self.hsv = np.empty((*shape, 3), np.uint8)
+        self.channels = tuple(np.empty(shape, np.uint8) for _ in range(3))
+        self.mask = np.empty(shape, np.uint8)
+
+
 def apply_chroma_key(
     bgr: np.ndarray,
     key: Literal["green", "blue"] = "green",
     hand_landmarks=None,
     backdrop_cache: dict | None = None,
+    *, buffers: _ChromaBuffers | None = None,
 ) -> np.ndarray:
     import cv2
 
     height, width = bgr.shape[:2]
     backdrop = _chalkboard_backdrop(height, width, backdrop_cache)
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    hue = hsv[:, :, 0]
-    sat = hsv[:, :, 1]
-    val = hsv[:, :, 2]
-
-    b = bgr[:, :, 0].astype(np.int16)
-    g = bgr[:, :, 1].astype(np.int16)
-    r = bgr[:, :, 2].astype(np.int16)
-
+    if buffers is None:
+        buffers = _ChromaBuffers(height, width)
+    hsv, mask = buffers.hsv, buffers.mask
+    cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV, dst=hsv)
+    blue, green, red = cv2.split(bgr, buffers.channels)
     if key == "green":
-        hue_match = (hue >= 35) & (hue <= 90)
-        dom = g - np.maximum(r, b)
+        dominant, other = green, blue
+        low, high = 35, 90
     else:
-        hue_match = (hue >= 95) & (hue <= 135)
-        dom = b - np.maximum(r, g)
+        dominant, other = blue, green
+        low, high = 95, 135
 
-    bg_mask = hue_match & (sat >= 45) & (val >= 35) & (dom >= 12)
+    # Saturating subtraction is sufficient for the two positive dominance cuts.
+    cv2.max(other, red, dst=other)
+    cv2.subtract(dominant, other, dst=dominant)
+    cv2.inRange(hsv, (low, 45, 35), (high, 255, 255), dst=mask)
+    cv2.threshold(dominant, 11, 255, cv2.THRESH_BINARY, dst=other)
 
     # Protect the hand & fingertips region from spill / edge erosion
     if hand_landmarks and len(hand_landmarks) == 21:
@@ -122,34 +131,45 @@ def apply_chroma_key(
         y0 = max(0, int(min(ys) - pad))
         y1 = min(height, int(max(ys) + pad) + 1)
         if x1 > x0 and y1 > y0:
-            strict_hand = (
-                hue_match[y0:y1, x0:x1]
-                & (sat[y0:y1, x0:x1] >= 100)
-                & (dom[y0:y1, x0:x1] >= 36)
-            )
-            bg_mask[y0:y1, x0:x1] &= strict_hand
+            roi = np.s_[y0:y1, x0:x1]
+            cv2.inRange(hsv[roi], (low, 100, 35), (high, 255, 255), dst=mask[roi])
+            cv2.threshold(dominant[roi], 35, 255, cv2.THRESH_BINARY, dst=other[roi])
 
-    mask_u8 = bg_mask.astype(np.uint8) * 255
-    feathered = cv2.GaussianBlur(mask_u8, (5, 5), 0).astype(np.float32) * (1.0 / 255.0)
-    alpha = feathered[:, :, None]
-    blended = bgr.astype(np.float32) * (1.0 - alpha) + backdrop.astype(np.float32) * alpha
-    return np.clip(blended, 0, 255).astype(np.uint8)
+    cv2.bitwise_and(mask, other, dst=mask)
+    feathered = cv2.GaussianBlur(mask, (5, 5), 0, dst=red)
+    # Fully keyed and fully opaque pixels need a copy only. Keep floating-point
+    # blending at feathered edges to preserve the original rounding.
+    result = bgr.copy()
+    cv2.copyTo(backdrop, feathered, result)
+    cv2.inRange(feathered, 1, 254, dst=mask)
+    coords = cv2.findNonZero(mask)
+    if coords is not None:
+        x, y = coords[:, 0, 0], coords[:, 0, 1]
+        alpha = feathered[y, x, None].astype(np.float32) * (1.0 / 255.0)
+        result[y, x] = bgr[y, x] * (1.0 - alpha) + backdrop[y, x] * alpha
+    return result
 
 
 class Board(QWidget):
-    def __init__(self, drawing, telemetry, toolbar=None, on_toolbar_click=None, on_pointer_event=None):
+    def __init__(self, drawing, telemetry, toolbar=None, on_toolbar_click=None, on_pointer_event=None,
+                 on_image_drop=None):
         super().__init__()
         self.drawing = drawing
         self.telemetry = telemetry
         self.toolbar = toolbar
         self.on_toolbar_click = on_toolbar_click
         self.on_pointer_event = on_pointer_event
+        self.on_image_drop = on_image_drop
+        self.setAcceptDrops(on_image_drop is not None)
         self.cache = RasterCache()
+        self._reference = QImage()
+        self._scaled_reference = QImage()
         self.frame = self.image = self.observation = self.cursor = None
         self.raw_cursor: Point | None = None
         self._raw_pixels = None
         self._pixels = None
         self._backdrop_cache: dict = {}
+        self._chroma_buffers: _ChromaBuffers | None = None
         self.mirror = True
         self.show_landmarks = False
         self.show_debug_cursors = False
@@ -158,6 +178,7 @@ class Board(QWidget):
         self.camera_status_pill: str | None = None
         self.camera_pill_active: bool = False
         self.board_mode: BoardMode = "camera"
+        self.desktop_palette = False
         self.board_opacity: float = 0.75
         self.guide: GuideKind = "none"
         self.roi_rect: tuple[float, float, float, float] | None = None
@@ -167,6 +188,11 @@ class Board(QWidget):
         self._mouse_captured_by_ui: bool = False
         self.setMinimumSize(300, 200)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+
+    def set_reference_image(self, image: QImage):
+        self._reference = image
+        self._scaled_reference = QImage()
+        self.update()
 
     def set_board_mode(self, mode: BoardMode):
         if mode in BOARD_MODES and mode != self.board_mode:
@@ -205,12 +231,12 @@ class Board(QWidget):
         pixels = self._raw_pixels
         if self.board_mode == "lightboard":
             pixels = apply_lightboard(pixels)
-        elif self.board_mode == "chroma_green":
+        elif self.board_mode in ("chroma_green", "chroma_blue"):
+            key = "green" if self.board_mode == "chroma_green" else "blue"
             landmarks = self.observation.landmarks if self.observation and self.observation.detected else None
-            pixels = apply_chroma_key(pixels, "green", landmarks, self._backdrop_cache)
-        elif self.board_mode == "chroma_blue":
-            landmarks = self.observation.landmarks if self.observation and self.observation.detected else None
-            pixels = apply_chroma_key(pixels, "blue", landmarks, self._backdrop_cache)
+            if self._chroma_buffers is None or self._chroma_buffers.mask.shape != pixels.shape[:2]:
+                self._chroma_buffers = _ChromaBuffers(*pixels.shape[:2])
+            pixels = apply_chroma_key(pixels, key, landmarks, self._backdrop_cache, buffers=self._chroma_buffers)
         if not pixels.flags["C_CONTIGUOUS"]:
             pixels = np.ascontiguousarray(pixels, dtype=np.uint8)
         height, width = pixels.shape[:2]
@@ -225,21 +251,26 @@ class Board(QWidget):
             and self.toolbar.theme == "nordic"
         )
         camera_backdrop = self.board_mode == "camera" and self.image is not None
+        desktop_canvas = self.desktop_palette and self.board_mode == "camera" and self.image is None
+        canvas_color = "#f8f5ec" if light_bg else "#202124"
         self.cache.update(
             self.drawing,
+            subtle_guides=desktop_canvas and self._reference.isNull(),
             guide=self.guide,
             guide_light=light_bg,
             camera_backdrop=camera_backdrop,
         )
         painter = QPainter(self)
         try:
-            painter.fillRect(self.rect(), QColor("#09090b"))
+            painter.fillRect(self.rect(), QColor(canvas_color if desktop_canvas else "#09090b"))
             window = Fit.inside(BOARD_SIZE, (max(1, self.width()), max(1, self.height())))
             painter.translate(window.x, window.y)
             painter.scale(window.width / BOARD_SIZE[0], window.height / BOARD_SIZE[1])
             painter.setClipRect(QRectF(0, 0, *BOARD_SIZE))
 
-            if self.board_mode == "chalkboard_green":
+            if desktop_canvas:
+                board_bg = QColor(canvas_color)
+            elif self.board_mode == "chalkboard_green":
                 board_bg = QColor("#162B22")
             elif self.board_mode == "chalkboard_dark":
                 board_bg = QColor("#141416")
@@ -257,6 +288,9 @@ class Board(QWidget):
             elif self.board_mode == "chalkboard_dark" and self.image is not None:
                 painter.fillRect(QRectF(0, 0, *BOARD_SIZE), QColor(20, 20, 22, round(255 * self.board_opacity)))
 
+            if not self._reference.isNull():
+                self._paint_reference(painter, window)
+
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             self.cache.draw(painter, self.drawing)
             if self.toolbar is not None:
@@ -265,6 +299,21 @@ class Board(QWidget):
         finally:
             painter.end()
         self.telemetry.rendered(perf_counter_ns())
+
+    def _paint_reference(self, painter, window: Fit):
+        # Cache at screen resolution so camera updates only blit the image.
+        ratio = self.devicePixelRatioF()
+        fit = Fit.inside(self._reference.size().toTuple(), (window.width, window.height))
+        size = QSize(max(1, round(fit.width * ratio)), max(1, round(fit.height * ratio)))
+        if self._scaled_reference.size() != size or self._scaled_reference.devicePixelRatio() != ratio:
+            self._scaled_reference = self._reference.scaled(
+                size, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            self._scaled_reference.setDevicePixelRatio(ratio)
+        painter.save()
+        painter.resetTransform()
+        painter.drawImage(QPointF(window.x + fit.x, window.y + fit.y), self._scaled_reference)
+        painter.restore()
 
     def _paint_camera(self, painter):
         fit = Fit.cover((self.image.width(), self.image.height()), BOARD_SIZE)
@@ -410,6 +459,29 @@ class Board(QWidget):
             event.accept()
             return True
         return False
+
+    @staticmethod
+    def _dropped_path(event):
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile() and not urls[0].host():
+            return urls[0].toLocalFile()
+        return None
+
+    def dragEnterEvent(self, event):
+        if self._dropped_path(event) and event.possibleActions() & Qt.DropAction.CopyAction:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        path = self._dropped_path(event)
+        if (path and self.on_image_drop and event.possibleActions() & Qt.DropAction.CopyAction
+                and self.on_image_drop(path)):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:

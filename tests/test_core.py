@@ -121,6 +121,55 @@ class GestureTests(unittest.TestCase):
 
 
 class DrawingTests(unittest.TestCase):
+    def test_roi_detects_diagonal_crossing_away_from_endpoints_and_midpoint(self):
+        drawing = StrokeEngine()
+        drawing.handle(point("begin", 0, 0, 0), 0.28)
+        drawing.handle(point("point", 1, 100, 100), 0.28)
+        drawing.finish()
+        self.assertEqual(drawing.classify_roi((18, 18, 23, 23)), "handwriting")
+        self.assertEqual(drawing.classify_roi((23, 23, 18, 18)), "handwriting")
+
+    def test_roi_accounts_for_width_without_counting_a_near_miss(self):
+        drawing = StrokeEngine()
+        drawing.width = 5
+        drawing.handle(point("begin", 0, 0, 0), 0.28)
+        drawing.handle(point("point", 1, 100, 100), 0.28)
+        drawing.finish()
+        self.assertEqual(drawing.classify_roi((18, 26, 23, 31)), "handwriting")
+        self.assertEqual(drawing.classify_roi((18, 27, 23, 32)), "empty")
+
+    def test_roi_detects_a_single_point_and_its_round_edge(self):
+        drawing = StrokeEngine()
+        drawing.width = 5
+        drawing.handle(point("begin", 0, 10, 10), 0.28)
+        drawing.finish()
+        self.assertEqual(drawing.classify_roi((9, 9, 11, 11)), "handwriting")
+        self.assertEqual(drawing.classify_roi((12, 9, 15, 11)), "handwriting")
+        self.assertEqual(drawing.classify_roi((12, 12, 15, 15)), "empty")
+
+    def test_roi_classifies_only_drawn_shape_edges(self):
+        drawing = StrokeEngine()
+        drawing.tool = "shape"
+        drawing.shape = "rect"
+        drawing.handle(point("begin", 0, 0, 0), 0.28)
+        drawing.handle(point("point", 1, 100, 100), 0.28)
+        drawing.finish()
+        self.assertEqual(drawing.classify_roi((18, -1, 23, 1)), "handwriting")
+        self.assertEqual(drawing.classify_roi((18, 18, 23, 23)), "empty")
+
+    def test_roi_prefers_handwriting_over_a_graph_in_the_same_area(self):
+        drawing = StrokeEngine()
+        roi = (18, 18, 23, 23)
+        drawing.add_graph_strokes([[(0, 0), (100, 100)]])
+        drawing.handle(point("begin", 0, 10, 50), 0.28)
+        drawing.handle(point("point", 1, 90, 50), 0.28)
+        drawing.finish()
+        self.assertEqual(drawing.classify_roi(roi), "graph_only")
+        drawing.handle(point("begin", 2, 10, 21), 0.28)
+        drawing.handle(point("point", 3, 90, 21), 0.28)
+        drawing.finish()
+        self.assertEqual(drawing.classify_roi(roi), "handwriting")
+
     def test_tail_rejects_small_opening_hook_only(self):
         for last_ratio, expected in ((0.36, 3), (0.20, 4)):
             drawing = StrokeEngine()
@@ -141,6 +190,84 @@ class DrawingTests(unittest.TestCase):
                 self.assertLessEqual(len(drawing.active.tail), 6)
         self.assertIsNone(drawing.active)
         self.assertEqual(drawing.point_count, 4096)
+
+    def test_freehand_and_shape_document_limit(self):
+        drawing = StrokeEngine()
+        drawing.add_graph_strokes([[(0, 0)] * 39_998])
+        drawing.tool = "shape"
+        drawing.handle(point("begin", 0, 0), 0.28)
+        drawing.handle(point("point", 1, 10), 0.28)
+        drawing.finish()
+        self.assertEqual(drawing.point_count, 40_000)
+        self.assertTrue(drawing.undo())
+        self.assertEqual(drawing.point_count, 39_998)
+        drawing.tool = "pen"
+        drawing.handle(point("begin", 2, 20), 0.28)
+        drawing.finish()
+        self.assertEqual(drawing.point_count, 39_999)
+
+        for count in (39_999, 40_000):
+            drawing.tool = "shape"
+            self.assertEqual(drawing.handle(point("begin", 3, 30), 0.28), "document_limit")
+            drawing.handle(point("point", 4, 40), 0.28)
+            drawing.finish()
+            self.assertEqual(drawing.point_count, count)
+            drawing.tool = "pen"
+            self.assertEqual(drawing.handle(point("begin", 5, 50), 0.28), "document_limit")
+            drawing.handle(point("point", 6, 60), 0.28)
+            drawing.finish()
+            self.assertEqual(drawing.point_count, 40_000)
+            self.assertEqual(sum(len(s.samples) for s in drawing.strokes), 40_000)
+
+        self.assertTrue(drawing.undo())
+        self.assertEqual(drawing.point_count, 39_999)
+        self.assertTrue(drawing.redo())
+        self.assertEqual(drawing.point_count, 40_000)
+
+    def test_graph_capacity_is_atomic_and_preserves_history(self):
+        drawing = StrokeEngine()
+        drawing.add_graph_strokes([[(0, 0)] * 39_994])
+        branches = [[(1, 1)] * 2, [(2, 2)] * 4]
+        added = drawing.add_graph_strokes(branches)
+        self.assertEqual([len(s.samples) for s in added], [2, 4])
+        self.assertEqual(drawing.point_count, 40_000)
+        self.assertTrue(drawing.undo())
+        self.assertEqual(drawing.point_count, 39_994)
+
+        def state():
+            return (list(drawing.strokes), list(drawing.history), list(drawing.redo_stack),
+                    drawing.point_count, drawing.history_weight, drawing.redo_weight,
+                    drawing.next_uid, drawing.revision)
+
+        prior = state()
+        self.assertEqual(drawing.add_graph_strokes([branches[0], [(2, 2)] * 5]), [])
+        self.assertEqual(state(), prior)
+        self.assertTrue(drawing.redo())
+        self.assertEqual(drawing.point_count, 40_000)
+        self.assertEqual(drawing.strokes[-2:], added)
+
+        # A rejected graph must not finalize an unrelated in-progress stroke.
+        drawing.undo()
+        drawing.handle(point("begin", 0, 10), 0.28)
+        prior = state()
+        self.assertEqual(drawing.add_graph_strokes(branches), [])
+        self.assertEqual(state(), prior)
+        self.assertTrue(drawing.has_active)
+        drawing.finish()
+        self.assertEqual(drawing.point_count, 39_995)
+
+    def test_shape_conversion_history_at_document_limit(self):
+        drawing = StrokeEngine()
+        drawing.add_graph_strokes([[(0, 0)] * 39_996])
+        for i in range(4):
+            drawing.handle(point("begin" if i == 0 else "point", i, i * 10), 0.28)
+        self.assertEqual(drawing.point_count, 40_000)
+        self.assertIsNotNone(drawing.convert_last_stroke_to_shape())
+        self.assertEqual(drawing.point_count, 39_998)
+        self.assertTrue(drawing.undo())
+        self.assertEqual(drawing.point_count, 40_000)
+        self.assertTrue(drawing.redo())
+        self.assertEqual(drawing.point_count, 39_998)
 
     def test_eraser_sweep_is_one_undo_and_clear_restores(self):
         drawing = StrokeEngine()

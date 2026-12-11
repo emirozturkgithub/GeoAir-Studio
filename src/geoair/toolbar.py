@@ -9,7 +9,12 @@ DWELL_NS = 600_000_000
 ThemeId = Literal["obsidian", "emerald", "nordic"]
 DockPosition = Literal["left", "bottom"]
 
-ODAK_COLORS = ("#c6f135", "#ffffff", "#fde047", "#f472b6")
+QUICK_COLORS = {
+    "#000000": "Siyah",
+    "#ffffff": "Beyaz",
+    "#ff0000": "Kırmızı",
+    "#00ff00": "Yeşil",
+}
 
 PEN_TYPES = (
     ("marker", "İnce Uç"),
@@ -295,10 +300,10 @@ class AirToolbar:
         cur_x += 8.0
         swatch_s, swatch_gap = 34.0, 8.0
         sy = dock_y + (dock_h - swatch_s) / 2
-        for col_val in ODAK_COLORS:
+        for col_val, label in QUICK_COLORS.items():
             rect = Rect(cur_x, sy, swatch_s, swatch_s)
             self.dock_buttons.append(
-                ToolbarButton(f"color:{col_val}", rect, "color", col_val, f"Renk {col_val}")
+                ToolbarButton(f"color:{col_val}", rect, "color", col_val, label)
             )
             cur_x += swatch_s + swatch_gap
 
@@ -386,7 +391,7 @@ class AirToolbar:
             )
 
     def _build_shape_popover(self, anchor_y: float):
-        pop_w, pop_h = 264.0, 204.0
+        pop_w, pop_h = 264.0, 152.0
         px, py = self._popover_origin(pop_w, pop_h, anchor_y)
         self.popover_rect = Rect(px, py, pop_w, pop_h)
 
@@ -402,11 +407,6 @@ class AirToolbar:
             self.popover_buttons.append(
                 ToolbarButton(f"shape:{shape}", rect, "shape", shape, label)
             )
-
-        smart_rect = Rect(px + 13.0, py + 150.0, pop_w - 26.0, 40.0)
-        self.popover_buttons.append(
-            ToolbarButton("action:smart_shape", smart_rect, "action", "smart_shape", "Akıllı Şekil Düzeltme")
-        )
 
     def hit_test(self, point: Point) -> ToolbarButton | None:
         for button in self.popover_buttons:
@@ -505,13 +505,6 @@ class AirToolbar:
                 drawing.clear()
                 self.open_panel = None
                 status = "Tahta temizlendi."
-            elif value == "smart_shape":
-                drawing.smart_shapes = not drawing.smart_shapes
-                status = (
-                    "Akıllı şekil düzeltme açıldı."
-                    if drawing.smart_shapes
-                    else "Akıllı şekil düzeltme kapatıldı."
-                )
             elif value == "custom_color":
                 status = "Özel renk seçiliyor…"
         self._rebuild()
@@ -843,9 +836,13 @@ def draw_toolbar(painter, toolbar: AirToolbar, drawing):
                 sq = QRectF(btn.rect.x + 2, btn.rect.y + 2, btn.rect.w - 4, btn.rect.h - 4)
                 painter.save()
                 if selected or is_hovered:
-                    painter.setPen(QPen(QColor(theme.accent if selected else theme.icon), 2.0))
+                    ring = theme.accent if selected else theme.icon
+                    if selected and btn.value == "#ffffff" and theme.id == "obsidian":
+                        ring = "#a1a1aa"
+                    painter.setPen(QPen(QColor(ring), 2.0))
                 else:
-                    painter.setPen(QPen(QColor(*theme.border), 1.0))
+                    outline = QColor(theme.muted_text) if btn.value == "#000000" else QColor(*theme.border)
+                    painter.setPen(QPen(outline, 1.0))
                 painter.setBrush(QColor(btn.value))
                 painter.drawRoundedRect(sq, 7, 7)
                 painter.restore()
@@ -928,7 +925,6 @@ def draw_toolbar(painter, toolbar: AirToolbar, drawing):
                 or (btn.kind == "width" and drawing.width == int(btn.value))
                 or (btn.kind == "eraser_size" and drawing.eraser_radius == int(btn.value))
                 or (btn.kind == "shape" and drawing.shape == btn.value)
-                or (btn.id == "action:smart_shape" and bool(getattr(drawing, "smart_shapes", False)))
             )
             if btn.kind != "color" and btn.id != "action:custom_color":
                 _paint_button_highlight(painter, btn.rect, theme, is_selected, is_hovered)
@@ -970,28 +966,6 @@ def draw_toolbar(painter, toolbar: AirToolbar, drawing):
                 painter.restore()
             elif btn.kind == "shape":
                 _draw_shape_icon(painter, btn.rect, btn.value, stroke_col)
-            elif btn.id == "action:smart_shape":
-                label_font = QFont("Segoe UI", 8)
-                label_font.setBold(is_selected)
-                painter.save()
-                painter.setFont(label_font)
-                painter.setPen(QColor(stroke_col))
-                text_rect = QRectF(btn.rect.x + 12, btn.rect.y, btn.rect.w - 58, btn.rect.h)
-                painter.drawText(
-                    text_rect,
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    "Akıllı Şekil Düzeltme",
-                )
-                # Pill switch on right
-                sw_rect = QRectF(btn.rect.right - 44, btn.rect.center[1] - 9, 32, 18)
-                painter.setPen(_studio_pen(stroke_col, 1.5))
-                painter.setBrush(QColor(theme.accent) if is_selected else Qt.BrushStyle.NoBrush)
-                painter.drawRoundedRect(sw_rect, 9, 9)
-                knob_x = sw_rect.right() - 9 if is_selected else sw_rect.left() + 9
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor("#0f172a" if is_selected else stroke_col))
-                painter.drawEllipse(QPointF(knob_x, sw_rect.center().y()), 5.5, 5.5)
-                painter.restore()
 
         if toolbar.open_panel == "pen":
             painter.setPen(QPen(QColor(*theme.divider), 1.0))

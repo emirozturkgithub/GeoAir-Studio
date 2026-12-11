@@ -1,4 +1,5 @@
 import json
+from math import isfinite
 from pathlib import Path
 
 from .config import ROOT
@@ -15,6 +16,17 @@ def load_settings(path: Path = DEFAULT_SETTINGS_PATH) -> dict:
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def get_finite_number(data: dict, key: str, default: float) -> float:
+    value = data.get(key)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except OverflowError:
+        return default
+    return number if isfinite(number) else default
 
 
 def save_settings(data: dict, path: Path = DEFAULT_SETTINGS_PATH) -> None:

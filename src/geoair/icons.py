@@ -105,6 +105,20 @@ def tool_icon(name: str, color: str = "#F1F5F9", size: int = 20) -> QIcon:
             arrow.lineTo(18.2, 13.1)
             arrow.closeSubpath()
             painter.drawPath(arrow)
+        elif name == "adjustments":
+            for y, knob in ((5, 9), (12, 16), (19, 11)):
+                painter.drawLine(QPointF(3, y), QPointF(knob - 2, y))
+                painter.drawLine(QPointF(knob + 2, y), QPointF(21, y))
+                painter.drawLine(QPointF(knob, y - 2.5), QPointF(knob, y + 2.5))
+        elif name == "image":
+            painter.drawRoundedRect(QRectF(3, 4, 18, 16), 1.5, 1.5)
+            painter.drawEllipse(QPointF(8, 9), 1.2, 1.2)
+            peaks = QPainterPath(QPointF(3.5, 17))
+            peaks.lineTo(10, 12)
+            peaks.lineTo(14, 15)
+            peaks.lineTo(17, 12.5)
+            peaks.lineTo(20.5, 16)
+            painter.drawPath(peaks)
         elif name == "settings":
             painter.drawEllipse(QPointF(12, 12), 3.4, 3.4)
             painter.drawEllipse(QPointF(12, 12), 7.6, 7.6)

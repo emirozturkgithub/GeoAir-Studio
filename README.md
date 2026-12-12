@@ -1,6 +1,14 @@
-# GeoAir Studio V0.4
+# GeoAir Studio V0.5
 
 GeoAir Studio, başparmağınla işaret parmağını birleştirerek veya yalnızca işaret parmağını kaldırarak kamera görüntüsü, Lightboard veya sınıf tahtası üzerinde yazı yazabileceğin modern bir Windows masaüstü tahtasıdır. Tek el takibi bilgisayarın işlemcisinde çalışır ve kamera kareleri bellekte işlenir.
+
+## V0.5 Yenilikleri
+
+- **Studio ve Ders arayüzleri yenilendi.** Studio, mat antrasit yüzeyler ve ölçülü mavi vurgular kullanır. Ders modu sıcak kâğıt tonlarıyla daha ferah bir çalışma alanı sunar.
+- **Tahta Araçları tek menüde toplandı.** Akıllı Şekil, Şekle Dönüştür, Kılavuz ve Ortam Ayarları’na Studio, Ders ve Odak modlarından erişebilirsin.
+- **Görsel Aç ve sürükle bırak eklendi.** PNG, JPG ve JPEG görsellerini tahtaya ekleyebilir, çizimlerini görselin üzerinde yapabilir ve görseli kaldırabilirsin. Görseli değiştirmek veya kaldırmak mevcut çizimleri ve geri alma geçmişini korur.
+- **Hızlı kalem renkleri tüm modlarda aynı.** Siyah, beyaz, kırmızı ve canlı yeşil (`#00FF00`) seçenekleri Studio, Ders ve Odak’ta kullanılabilir.
+- **Studio varsayılan görünüm olarak açılır.** Kamera kapalıyken fare ve kalemle çizim yapılabilir. Kamera açıkken el hareketiyle çizim davranışı sürer.
 
 ## Windows kurulumu
 
@@ -13,14 +21,15 @@ GeoAir Studio, başparmağınla işaret parmağını birleştirerek veya yalnız
 
 Kurulumdan sonra internet bağlantısını keserek de kullanabilirsin. Python 3.12 farklı bir konumdaysa PowerShell’de `$env:GEOAIR_PYTHON = 'C:\yol\python.exe'` ayarlayıp `.\setup.bat` çalıştır. Eksik model için [yerel model yönergesine](assets/models/README.md) bak.
 
-## V0.4 Arayüz Görünümleri (`V`)
+## Arayüz Görünümleri (`V`)
 
 Üst başlıktan veya `V` kısayoluyla 3 modern görünüm arasında anında geçiş yapabilirsin:
 
-- **Studio (Varsayılan):** Koyu stüdyo arayüzü; solda ince dikey ikon rayı, sağda renk kareleri, kalınlık kaydırıcısı ve akıllı şekil denetçisi.
-- **Ders:** Açık ve ferah üst araç şeridi (*Kalem*, *Silgi*, *Şekiller*, *Geri al*, *Tam ekran*) + altta durum çubuğu.
-- **Odak:** Tam kanvas deneyimi; altta yüzen kapsül araç çubuğu (4 araç + 4 hızlı renk karesi) ve sağ üstte `Kamera açık` rozeti.
-- Kamera, profil, jest (`Çimdik` / `Tek Parmak`), ortam, kılavuz ve telemetri kontrolleri sağdaki **Ayarlar** çekmecesinde düzenli şekilde yer alır.
+- **Studio (Varsayılan):** Mat antrasit arayüz; sol araç şeridi ve kalem denetimleriyle birlikte Akıllı Şekil, Kılavuz ve Ortam Ayarları’nı içeren Tahta Araçları paneli.
+- **Ders:** Sıcak kâğıt tonlarında çalışma alanı; üst araç şeridinde *Kalem*, *Silgi*, *Şekiller*, *Geri al*, *İleri al*, hızlı renkler ve *Tahta Araçları* bulunur.
+- **Odak:** Tam kanvas deneyimi; altta yüzen araç çubuğu, hızlı renkler ve tahtanın sağ üstünde Tahta Araçları paneline erişim bulunur.
+- Kamera, profil, jest (`Çimdik` / `Tek Parmak`) ve telemetri kontrolleri **Ayarlar** çekmecesinde yer alır. Tahta ortamı ile kılavuz ayarları **Tahta Araçları** içindedir.
+- Hızlı kalem renkleri her modda siyah, beyaz, kırmızı ve canlı yeşildir.
 
 ## V0.3 Yenilikleri
 

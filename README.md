@@ -1,7 +1,7 @@
-GeoAir Studio V0.6
+# GeoAir Studio V0.6
 GeoAir Studio, başparmağınla işaret parmağını birleştirerek veya yalnızca işaret parmağını kaldırarak kamera görüntüsü, Lightboard veya sınıf tahtası üzerinde yazı yazabileceğin modern bir Windows masaüstü tahtasıdır. Tek el takibi bilgisayarın işlemcisinde çalışır ve kamera kareleri bellekte işlenir.
 
-V0.6 Yenilikleri
+# V0.6 Yenilikleri
 3 yeni arayüz teması ve ilk açılış tema seçicisi eklendi. Apple, GoodNotes, Procreate ve Notion tasarım çizgisinden esinlenen GoodNotes Açık (varsayılan), Procreate Koyu ve Notion Karanlık temaları eklendi. İlk açılışta canlı önizlemeli tema seçici karşılar; istediğin zaman Ayarlar çekmecesinden temayı değiştirebilirsin.
 
 HiDPI / Retina görüntü kalitesi yenilendi. Renk paleti daireleri, gökkuşağı çemberi, araç ikonları ve sayfa önizlemeleri 2x yüksek çözünürlüklü vektörel anti-aliasing ile yeniden çizildi; Windows ClearType metin kenar haleleri giderildi.

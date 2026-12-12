@@ -1,3 +1,21 @@
+GeoAir Studio V0.6
+GeoAir Studio, başparmağınla işaret parmağını birleştirerek veya yalnızca işaret parmağını kaldırarak kamera görüntüsü, Lightboard veya sınıf tahtası üzerinde yazı yazabileceğin modern bir Windows masaüstü tahtasıdır. Tek el takibi bilgisayarın işlemcisinde çalışır ve kamera kareleri bellekte işlenir.
+
+V0.6 Yenilikleri
+3 yeni arayüz teması ve ilk açılış tema seçicisi eklendi. Apple, GoodNotes, Procreate ve Notion tasarım çizgisinden esinlenen GoodNotes Açık (varsayılan), Procreate Koyu ve Notion Karanlık temaları eklendi. İlk açılışta canlı önizlemeli tema seçici karşılar; istediğin zaman Ayarlar çekmecesinden temayı değiştirebilirsin.
+
+HiDPI / Retina görüntü kalitesi yenilendi. Renk paleti daireleri, gökkuşağı çemberi, araç ikonları ve sayfa önizlemeleri 2x yüksek çözünürlüklü vektörel anti-aliasing ile yeniden çizildi; Windows ClearType metin kenar haleleri giderildi.
+
+Tek tıkla Windows .exe derleyici (EXE_OLUSTUR.bat) eklendi. EXE_OLUSTUR.bat ve geoair.spec ile Python kurulu olmayan Windows bilgisayarlarda doğrudan çalışabilen tek dosya dist\GeoAirStudio.exe üretebilirsin. Ayarlar (geoair_settings.json) ve otomatik kurtarma dosyası .exe yanında kalıcı olarak saklanır.
+
+Resim aracı Belge olarak genişletildi (PDF + Görsel). Artık hem çok sayfalı PDF belgelerini hem de PNG, JPG ve JPEG görsellerini tek menüden açabilir veya doğrudan tahtaya sürükleyip bırakabilirsin.
+
+Sayfalar çekmecesi ve alt sayfa çubuğu iyileştirildi. Sayfa kartları gerçek çizim önizlemelerini gösterir, uzun sayfa adları sağdaki düzenleme/silme düğmelerini taşırmadan kısaltılır ve alt sayfa çubuğu sadeleştirildi (tüm defteri PDF kaydetme özelliği Sayfalar çekmecesinde ve Ctrl+Shift+P kısayolunda yer alır).
+
+Birim Çember kılavuzuna açılır-kapanır açı etiketleri eklendi. Kılavuz menüsünden Birim Çember seçildiğinde derece ve radyan etiketlerini tek tıkla açıp kapatabilirsin.
+
+Serbest Mod düzenlendi. Yatay araç çubuğundaki Metin ve Şekil hizalaması, 9 renkli palet yerleşimi, simetri davranışı ve sayfa çekmecesi geçişleri kararlı hale getirildi.
+
 # GeoAir Studio V0.5
 
 GeoAir Studio, başparmağınla işaret parmağını birleştirerek veya yalnızca işaret parmağını kaldırarak kamera görüntüsü, Lightboard veya sınıf tahtası üzerinde yazı yazabileceğin modern bir Windows masaüstü tahtasıdır. Tek el takibi bilgisayarın işlemcisinde çalışır ve kamera kareleri bellekte işlenir.

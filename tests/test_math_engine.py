@@ -149,7 +149,6 @@ class MathAndPointerQtTests(unittest.TestCase):
 
         window = MainWindow(auto_scan=False, settings_path=None)
         try:
-            window.set_layout_mode("studio")
             window.show()
             self.assertTrue(window.statusBar().isVisible())
             for i in range(4105):

@@ -1098,3 +1098,92 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
         self.assertEqual(img.pixelColor(40, 40).name(), "#111113")
         ring_px = img.pixelColor(47, 40)
         self.assertGreater(ring_px.blue(), ring_px.red() + 60)
+
+class ImprovedTrackingEngineTests(unittest.TestCase):
+    def test_active_margin_maps_inner_camera_box_to_full_board(self):
+        engine = GestureEngine(mirror=False, active_margin=0.10)
+        obs_left = _pinch_obs(10, 0.70, x=0.10, y=0.10)
+        engine.update(obs_left)
+        self.assertIsNotNone(engine.raw_cursor)
+        self.assertLessEqual(engine.raw_cursor[0], 1.0)
+        self.assertLessEqual(engine.raw_cursor[1], 1.0)
+
+        obs_right = _pinch_obs(40, 0.70, x=0.90, y=0.90)
+        engine.update(obs_right)
+        self.assertGreaterEqual(engine.raw_cursor[0], 1279.0)
+        self.assertGreaterEqual(engine.raw_cursor[1], 719.0)
+
+    def test_z_weight_zero_ignores_monocular_depth_noise(self):
+        engine = GestureEngine(z_weight=0.0)
+        engine.update(_pinch_obs(0, 0.70))
+        noisy_z = tuple(0.35 if i == 4 else 0.0 for i in range(21))
+        obs = HandObservation(40_000_000, (1280, 720), _pinch_obs(40, 0.20).landmarks, noisy_z)
+        engine.update(obs)
+        self.assertIsNotNone(engine.last_ratio)
+        self.assertLess(engine.last_ratio, 0.25)
+
+    def test_pinch_calibrator_computes_personalized_thresholds(self):
+        from geoair.gestures import PinchCalibrator
+        cal = PinchCalibrator(samples_per_stage=8, z_weight=0.20)
+        self.assertEqual(cal.stage, "open")
+        for i in range(8):
+            res = cal.feed(_pinch_obs(i * 30, 0.75))
+            self.assertIsNone(res)
+        self.assertEqual(cal.stage, "pinch")
+        result = None
+        for i in range(8):
+            result = cal.feed(_pinch_obs(300 + i * 30, 0.22))
+        self.assertEqual(cal.stage, "done")
+        self.assertIsNotNone(result)
+        start, end = result
+        self.assertGreaterEqual(start, 0.16)
+        self.assertLessEqual(start, 0.44)
+        self.assertGreaterEqual(end, start + 0.09)
+
+    def test_smoothing_presets_and_open_palm(self):
+        from geoair.filtering import SMOOTHING_PRESETS
+        from geoair.geometry import is_open_palm
+        self.assertIn("balanced", SMOOTHING_PRESETS)
+        pts = [(0.5, 0.5)] * 21
+        pts[0] = (0.5, 0.80)
+        pts[9] = (0.5, 0.50)
+        pts[5] = (0.42, 0.52)
+        pts[17] = (0.58, 0.54)
+        pts[3] = (0.38, 0.64)
+        pts[4] = (0.28, 0.52)
+        pts[6], pts[8] = (0.42, 0.36), (0.42, 0.20)
+        pts[10], pts[12] = (0.50, 0.34), (0.50, 0.18)
+        pts[14], pts[16] = (0.56, 0.36), (0.56, 0.22)
+        pts[18], pts[20] = (0.62, 0.42), (0.64, 0.30)
+        self.assertTrue(is_open_palm(tuple(pts), 16 / 9))
+    def test_open_palm_auto_eraser_triggers_and_restores(self):
+        engine = GestureEngine(palm_eraser=True)
+        open_pts = [(0.5, 0.5)] * 21
+        open_pts[0] = (0.5, 0.80)
+        open_pts[9] = (0.5, 0.50)
+        open_pts[5] = (0.42, 0.52)
+        open_pts[17] = (0.58, 0.54)
+        open_pts[3] = (0.38, 0.64)
+        open_pts[4] = (0.28, 0.52)
+        open_pts[6], open_pts[8] = (0.42, 0.36), (0.42, 0.20)
+        open_pts[10], open_pts[12] = (0.50, 0.34), (0.50, 0.18)
+        open_pts[14], open_pts[16] = (0.56, 0.36), (0.56, 0.22)
+        open_pts[18], open_pts[20] = (0.62, 0.42), (0.64, 0.30)
+        open_tuple = tuple(open_pts)
+
+        # 4 consecutive open palm frames trigger eraser begin
+        events = []
+        for i in range(5):
+            obs = HandObservation(i * 30_000_000, (1280, 720), open_tuple)
+            events.extend(engine.update(obs))
+        self.assertTrue(engine.palm_erasing)
+        self.assertTrue(any(e.kind == "begin" and e.eraser for e in events))
+        self.assertTrue(any(e.kind == "point" and e.eraser for e in events))
+
+        # Closing fingers ends palm eraser after release frames
+        end_events = []
+        for i in range(3):
+            end_events.extend(engine.update(_pinch_obs(200 + i * 30, 0.65)))
+        self.assertFalse(engine.palm_erasing)
+        self.assertTrue(any(e.kind == "end" and e.eraser for e in end_events))
+

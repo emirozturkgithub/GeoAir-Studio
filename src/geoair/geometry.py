@@ -286,3 +286,37 @@ def segment_distance(a: Point, b: Point, c: Point, d: Point) -> float:
         return 0.0
     return min(point_segment_distance(a, c, d), point_segment_distance(b, c, d),
                point_segment_distance(c, a, b), point_segment_distance(d, a, b))
+
+def is_open_palm(
+    landmarks: tuple[Point, ...],
+    aspect: float,
+    depths: tuple[float, ...] = (),
+    z_weight: float = 0.38,
+) -> bool:
+    """Detect an open hand with all five fingers clearly extended."""
+    if len(landmarks) != 21 or not isfinite(aspect) or aspect <= 0:
+        return False
+    indices = (0, 3, 4, 5, 6, 8, 9, 10, 12, 14, 16, 17, 18, 20)
+    if not all(isfinite(coord) for idx in indices for coord in landmarks[idx]):
+        return False
+    valid_depths = (
+        depths
+        if len(depths) == 21 and all(isfinite(depths[idx]) for idx in indices)
+        else ()
+    )
+    palm = _iso_distance(landmarks, valid_depths, 0, 9, aspect, z_weight)
+    palm_w = _iso_distance(landmarks, valid_depths, 5, 17, aspect, z_weight)
+    palm = max(palm, palm_w * 1.25)
+    if palm < 0.012:
+        return False
+
+    def d(i: int, j: int) -> float:
+        return _iso_distance(landmarks, valid_depths, i, j, aspect, z_weight)
+
+    return (
+        d(0, 8) / max(d(0, 6), 1e-6) >= 1.16
+        and d(0, 12) / max(d(0, 10), 1e-6) >= 1.16
+        and d(0, 16) / max(d(0, 14), 1e-6) >= 1.14
+        and d(0, 20) / max(d(0, 18), 1e-6) >= 1.12
+        and d(4, 5) / palm >= 0.45
+    )

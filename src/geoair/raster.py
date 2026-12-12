@@ -65,7 +65,6 @@ def draw_guides(
     guide: GuideKind,
     light_background: bool = False,
     camera_backdrop: bool = False,
-    subtle_guides: bool = False,
 ):
     if guide == "none":
         return
@@ -77,10 +76,7 @@ def draw_guides(
         shadow_major: QPen | None = QPen(QColor(15, 23, 42, 165), 3.4)
         shadow_major.setCapStyle(Qt.PenCapStyle.RoundCap)
     else:
-        if subtle_guides:
-            minor = QColor(77, 69, 53, 27) if light_background else QColor(255, 255, 255, 16)
-        else:
-            minor = QColor(15, 23, 42, 28) if light_background else QColor(255, 255, 255, 28)
+        minor = QColor(15, 23, 42, 28) if light_background else QColor(255, 255, 255, 28)
         major = QColor(15, 23, 42, 110) if light_background else QColor(255, 255, 255, 112)
         shadow_minor = None
         shadow_major = None
@@ -491,7 +487,6 @@ class RasterCache:
         self.guide: GuideKind = "none"
         self.guide_light = False
         self.camera_backdrop = False
-        self.subtle_guides = False
         self.static_count = 0
         self.static_rebuilds = 0
         self.active_uid = None
@@ -520,21 +515,19 @@ class RasterCache:
         guide: GuideKind = "none",
         guide_light: bool = False,
         camera_backdrop: bool = False,
-        subtle_guides: bool = False,
     ):
         if (
             drawing.revision != self.revision
             or guide != self.guide
             or guide_light != self.guide_light
             or camera_backdrop != self.camera_backdrop
-            or subtle_guides != self.subtle_guides
         ):
             self.static.fill(Qt.GlobalColor.transparent)
             self.static_rebuilds += 1
             if guide != "none":
                 painter = self._painter(self.static)
                 try:
-                    draw_guides(painter, guide, guide_light, camera_backdrop, subtle_guides)
+                    draw_guides(painter, guide, guide_light, camera_backdrop)
                 finally:
                     painter.end()
             self.static_count = 0
@@ -542,7 +535,6 @@ class RasterCache:
             self.guide = guide
             self.guide_light = guide_light
             self.camera_backdrop = camera_backdrop
-            self.subtle_guides = subtle_guides
         if self.static_count < len(drawing.strokes):
             label_rects = layout_label_rects(drawing.strokes)
             painter = self._painter(self.static)

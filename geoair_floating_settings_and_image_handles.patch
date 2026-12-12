@@ -1,0 +1,635 @@
+diff --git a/src/geoair/board.py b/src/geoair/board.py
+index 77789c4..91628d6 100644
+--- a/src/geoair/board.py
++++ b/src/geoair/board.py
+@@ -151,7 +151,17 @@ def apply_chroma_key(
+ 
+ 
+ class Board(QWidget):
+-    def __init__(self, drawing, telemetry, toolbar=None, on_toolbar_click=None, on_pointer_event=None, on_image_dropped=None):
++    def __init__(
++        self,
++        drawing,
++        telemetry,
++        toolbar=None,
++        on_toolbar_click=None,
++        on_pointer_event=None,
++        on_image_dropped=None,
++        on_image_rect_changed=None,
++        on_image_selection_changed=None,
++    ):
+         super().__init__()
+         self.drawing = drawing
+         self.telemetry = telemetry
+@@ -159,11 +169,21 @@ class Board(QWidget):
+         self.on_toolbar_click = on_toolbar_click
+         self.on_pointer_event = on_pointer_event
+         self.on_image_dropped = on_image_dropped
++        self.on_image_rect_changed = on_image_rect_changed
++        self.on_image_selection_changed = on_image_selection_changed
+         self.bg_image: QImage | None = None
+         self.bg_image_path: str | None = None
+         self.bg_image_scale: float = 1.0
+         self.bg_image_opacity: float = 1.0
++        self.bg_image_rect: QRectF | None = None
++        self._bg_base_size: tuple[float, float] | None = None
++        self.bg_image_selected: bool = False
++        self.bg_image_edit_mode: bool = False
++        self._bg_drag_mode: str | None = None
++        self._bg_drag_start: tuple[float, float] | None = None
++        self._bg_drag_orig_rect: QRectF | None = None
+         self.setAcceptDrops(True)
++        self.setMouseTracking(True)
+         self.cache = RasterCache()
+         self.frame = self.image = self.observation = self.cursor = None
+         self.raw_cursor: Point | None = None
+@@ -210,22 +230,192 @@ class Board(QWidget):
+             return False
+         self.bg_image = img
+         self.bg_image_path = path
++        base_fit = Fit.inside((img.width(), img.height()), BOARD_SIZE)
++        self._bg_base_size = (base_fit.width, base_fit.height)
++        self.bg_image_scale = 1.0
++        self.bg_image_rect = QRectF(base_fit.x, base_fit.y, base_fit.width, base_fit.height)
++        self.bg_image_selected = True
++        self.bg_image_edit_mode = False
++        self._bg_drag_mode = None
++        self._bg_drag_start = None
++        self._bg_drag_orig_rect = None
++        if self.on_image_selection_changed is not None:
++            self.on_image_selection_changed(True)
+         self.update()
+         return True
+ 
+     def clear_background_image(self):
+         self.bg_image = None
+         self.bg_image_path = None
++        self.bg_image_rect = None
++        self._bg_base_size = None
++        self.bg_image_selected = False
++        self.bg_image_edit_mode = False
++        self._bg_drag_mode = None
++        self._bg_drag_start = None
++        self._bg_drag_orig_rect = None
++        self.unsetCursor()
++        if self.on_image_selection_changed is not None:
++            self.on_image_selection_changed(False)
++        self.update()
++
++    def set_background_image_selected(self, selected: bool):
++        new_state = bool(selected) and self.bg_image is not None and self.bg_image_rect is not None
++        self.bg_image_selected = new_state
++        if not new_state:
++            self.bg_image_edit_mode = False
++            self._bg_drag_mode = None
++            self._bg_drag_start = None
++            self._bg_drag_orig_rect = None
++            self.unsetCursor()
++        if self.on_image_selection_changed is not None:
++            self.on_image_selection_changed(new_state)
+         self.update()
+ 
+     def set_background_image_scale(self, scale: float):
+         self.bg_image_scale = max(0.20, min(2.50, float(scale)))
++        if self.bg_image_rect is not None and self._bg_base_size is not None:
++            cx = self.bg_image_rect.center().x()
++            cy = self.bg_image_rect.center().y()
++            w = self._bg_base_size[0] * self.bg_image_scale
++            h = self._bg_base_size[1] * self.bg_image_scale
++            self.bg_image_rect = QRectF(cx - w * 0.5, cy - h * 0.5, w, h)
+         self.update()
+ 
+     def set_background_image_opacity(self, opacity: float):
+         self.bg_image_opacity = max(0.15, min(1.0, float(opacity)))
+         self.update()
+ 
++    def _bg_handle_points(self) -> dict[str, tuple[float, float]]:
++        rect = self.bg_image_rect
++        if rect is None:
++            return {}
++        x0, y0, x1, y1 = rect.left(), rect.top(), rect.right(), rect.bottom()
++        xm, ym = (x0 + x1) * 0.5, (y0 + y1) * 0.5
++        return {
++            "tl": (x0, y0),
++            "tr": (x1, y0),
++            "bl": (x0, y1),
++            "br": (x1, y1),
++            "t": (xm, y0),
++            "b": (xm, y1),
++            "l": (x0, ym),
++            "r": (x1, ym),
++        }
++
++    def _hit_bg_handle(self, bp: tuple[float, float]) -> str | None:
++        if self.bg_image is None or self.bg_image_rect is None:
++            return None
++        px, py = bp
++        hit_r = 15.0
++        for name, (hx, hy) in self._bg_handle_points().items():
++            if abs(px - hx) <= hit_r and abs(py - hy) <= hit_r:
++                return name
++        if self.bg_image_rect.contains(QPointF(px, py)):
++            return "move"
++        return None
++
++    def _can_click_select_bg_image(self) -> bool:
++        if self.bg_image is None or self.bg_image_rect is None:
++            return False
++        if self.roi_mode or self._pointer_down:
++            return False
++        if self.bg_image_selected or self.bg_image_edit_mode:
++            return True
++        return self.drawing.tool == "pointer"
++
++    def _cursor_for_bg_hit(self, hit: str | None):
++        if hit in ("tl", "br"):
++            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
++        elif hit in ("tr", "bl"):
++            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
++        elif hit in ("t", "b"):
++            self.setCursor(Qt.CursorShape.SizeVerCursor)
++        elif hit in ("l", "r"):
++            self.setCursor(Qt.CursorShape.SizeHorCursor)
++        elif hit == "move":
++            self.setCursor(Qt.CursorShape.SizeAllCursor)
++        else:
++            self.unsetCursor()
++
++    def _update_bg_drag(self, bp: tuple[float, float]):
++        if self._bg_drag_mode is None or self._bg_drag_start is None or self._bg_drag_orig_rect is None:
++            return
++        dx = bp[0] - self._bg_drag_start[0]
++        dy = bp[1] - self._bg_drag_start[1]
++        orig = self._bg_drag_orig_rect
++        min_dim = 48.0
++        mode = self._bg_drag_mode
++
++        if mode == "move":
++            nx = max(min_dim - orig.width(), min(BOARD_SIZE[0] - min_dim, orig.left() + dx))
++            ny = max(min_dim - orig.height(), min(BOARD_SIZE[1] - min_dim, orig.top() + dy))
++            self.bg_image_rect = QRectF(nx, ny, orig.width(), orig.height())
++        elif mode in ("l", "r", "t", "b"):
++            x0, y0, x1, y1 = orig.left(), orig.top(), orig.right(), orig.bottom()
++            if mode == "l":
++                x0 = min(x1 - min_dim, x0 + dx)
++            elif mode == "r":
++                x1 = max(x0 + min_dim, x1 + dx)
++            elif mode == "t":
++                y0 = min(y1 - min_dim, y0 + dy)
++            elif mode == "b":
++                y1 = max(y0 + min_dim, y1 + dy)
++            self.bg_image_rect = QRectF(x0, y0, x1 - x0, y1 - y0)
++        else:
++            # Corner handles preserve aspect ratio anchored at opposite corner
++            aspect = orig.width() / max(1.0, orig.height())
++            if mode == "br":
++                ax, ay = orig.left(), orig.top()
++                cand_w = max(min_dim, orig.width() + dx)
++                cand_h = max(min_dim, orig.height() + dy)
++                if abs(cand_w - orig.width()) >= abs(cand_h - orig.height()) * aspect:
++                    w = cand_w
++                    h = max(min_dim, w / aspect)
++                else:
++                    h = cand_h
++                    w = max(min_dim, h * aspect)
++                self.bg_image_rect = QRectF(ax, ay, w, h)
++            elif mode == "tl":
++                ax, ay = orig.right(), orig.bottom()
++                cand_w = max(min_dim, orig.width() - dx)
++                cand_h = max(min_dim, orig.height() - dy)
++                if abs(cand_w - orig.width()) >= abs(cand_h - orig.height()) * aspect:
++                    w = cand_w
++                    h = max(min_dim, w / aspect)
++                else:
++                    h = cand_h
++                    w = max(min_dim, h * aspect)
++                self.bg_image_rect = QRectF(ax - w, ay - h, w, h)
++            elif mode == "tr":
++                ax, ay = orig.left(), orig.bottom()
++                cand_w = max(min_dim, orig.width() + dx)
++                cand_h = max(min_dim, orig.height() - dy)
++                if abs(cand_w - orig.width()) >= abs(cand_h - orig.height()) * aspect:
++                    w = cand_w
++                    h = max(min_dim, w / aspect)
++                else:
++                    h = cand_h
++                    w = max(min_dim, h * aspect)
++                self.bg_image_rect = QRectF(ax, ay - h, w, h)
++            elif mode == "bl":
++                ax, ay = orig.right(), orig.top()
++                cand_w = max(min_dim, orig.width() - dx)
++                cand_h = max(min_dim, orig.height() + dy)
++                if abs(cand_w - orig.width()) >= abs(cand_h - orig.height()) * aspect:
++                    w = cand_w
++                    h = max(min_dim, w / aspect)
++                else:
++                    h = cand_h
++                    w = max(min_dim, h * aspect)
++                self.bg_image_rect = QRectF(ax - w, ay, w, h)
++
++        if self._bg_base_size is not None and self._bg_base_size[0] > 0 and self.bg_image_rect is not None:
++            self.bg_image_scale = max(0.20, min(2.50, self.bg_image_rect.width() / self._bg_base_size[0]))
++            if self.on_image_rect_changed is not None:
++                self.on_image_rect_changed(self.bg_image_scale)
++        self.update()
++
+     def dragEnterEvent(self, event):
+         mime = event.mimeData()
+         if mime.hasUrls():
+@@ -324,15 +514,18 @@ class Board(QWidget):
+                 painter.fillRect(QRectF(0, 0, *BOARD_SIZE), QColor(20, 20, 22, round(255 * self.board_opacity)))
+ 
+             if self.bg_image is not None and not self.bg_image.isNull():
+-                base_fit = Fit.inside((self.bg_image.width(), self.bg_image.height()), BOARD_SIZE)
+-                scaled_w = base_fit.width * self.bg_image_scale
+-                scaled_h = base_fit.height * self.bg_image_scale
+-                dx = (BOARD_SIZE[0] - scaled_w) * 0.5
+-                dy = (BOARD_SIZE[1] - scaled_h) * 0.5
++                if self.bg_image_rect is None:
++                    base_fit = Fit.inside((self.bg_image.width(), self.bg_image.height()), BOARD_SIZE)
++                    self._bg_base_size = (base_fit.width, base_fit.height)
++                    scaled_w = base_fit.width * self.bg_image_scale
++                    scaled_h = base_fit.height * self.bg_image_scale
++                    dx = (BOARD_SIZE[0] - scaled_w) * 0.5
++                    dy = (BOARD_SIZE[1] - scaled_h) * 0.5
++                    self.bg_image_rect = QRectF(dx, dy, scaled_w, scaled_h)
+                 painter.save()
+                 painter.setOpacity(self.bg_image_opacity)
+                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+-                painter.drawImage(QRectF(dx, dy, scaled_w, scaled_h), self.bg_image)
++                painter.drawImage(self.bg_image_rect, self.bg_image)
+                 painter.restore()
+ 
+             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+@@ -353,7 +546,41 @@ class Board(QWidget):
+         painter.drawImage(QRectF(fit.x, fit.y, fit.width, fit.height), self.image)
+         painter.restore()
+ 
++    def _paint_bg_image_handles(self, painter):
++        rect = self.bg_image_rect
++        if rect is None:
++            return
++        painter.save()
++        pen = QPen(QColor("#38bdf8"), 2.0)
++        pen.setStyle(Qt.PenStyle.DashLine)
++        painter.setPen(pen)
++        painter.setBrush(Qt.BrushStyle.NoBrush)
++        painter.drawRect(rect)
++
++        painter.setPen(QPen(QColor("#0284c7"), 1.8))
++        painter.setBrush(QColor("#ffffff"))
++        hs = 5.5
++        for _name, (hx, hy) in self._bg_handle_points().items():
++            painter.drawRoundedRect(QRectF(hx - hs, hy - hs, hs * 2.0, hs * 2.0), 2.5, 2.5)
++
++        hint_text = "Köşe/kenardan boyutlandır · Çizmek için dışarı tıkla"
++        badge_w, badge_h = 310.0, 24.0
++        bx = max(8.0, min(BOARD_SIZE[0] - badge_w - 8.0, rect.center().x() - badge_w * 0.5))
++        by = rect.top() - badge_h - 10.0 if rect.top() >= badge_h + 16.0 else min(BOARD_SIZE[1] - badge_h - 8.0, rect.bottom() + 10.0)
++        badge_rect = QRectF(bx, by, badge_w, badge_h)
++        painter.setPen(QPen(QColor("#38bdf8"), 1.2))
++        painter.setBrush(QColor(15, 23, 42, 224))
++        painter.drawRoundedRect(badge_rect, 12, 12)
++        font = QFont("Segoe UI", 9)
++        font.setBold(True)
++        painter.setFont(font)
++        painter.setPen(QColor("#f8fafc"))
++        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, hint_text)
++        painter.restore()
++
+     def _paint_indicators(self, painter):
++        if self.bg_image is not None and self.bg_image_rect is not None and self.bg_image_selected:
++            self._paint_bg_image_handles(painter)
+         observation = self.observation
+         if self.show_landmarks and observation and observation.detected:
+             fit = Fit.cover(observation.frame_size, BOARD_SIZE)
+@@ -492,19 +719,60 @@ class Board(QWidget):
+     def mousePressEvent(self, event):
+         if event.button() == Qt.MouseButton.LeftButton:
+             bp = self._board_point(event.position())
+-            if bp is not None and self._begin_pointer(bp, False, event):
+-                return
++            if bp is not None:
++                if self._consume_toolbar(bp):
++                    self._mouse_captured_by_ui = True
++                    event.accept()
++                    return
++                if not self.roi_mode and self.bg_image is not None and self.bg_image_rect is not None:
++                    if self.bg_image_selected:
++                        hit = self._hit_bg_handle(bp)
++                        if hit is not None:
++                            self._bg_drag_mode = hit
++                            self._bg_drag_start = bp
++                            self._bg_drag_orig_rect = QRectF(self.bg_image_rect)
++                            self._cursor_for_bg_hit(hit)
++                            event.accept()
++                            return
++                        self.set_background_image_selected(False)
++                        event.accept()
++                        return
++                    if self._can_click_select_bg_image() and self.bg_image_rect.contains(QPointF(bp[0], bp[1])):
++                        self.set_background_image_selected(True)
++                        self._bg_drag_mode = "move"
++                        self._bg_drag_start = bp
++                        self._bg_drag_orig_rect = QRectF(self.bg_image_rect)
++                        self._cursor_for_bg_hit("move")
++                        event.accept()
++                        return
++                if self._begin_pointer(bp, False, event):
++                    return
+         super().mousePressEvent(event)
+ 
+     def mouseMoveEvent(self, event):
+-        if event.buttons() & Qt.MouseButton.LeftButton:
+-            bp = self._board_point(event.position())
+-            if bp is not None and self._move_pointer(bp, False, event):
++        bp = self._board_point(event.position())
++        if bp is not None:
++            if self._bg_drag_mode is not None and (event.buttons() & Qt.MouseButton.LeftButton):
++                self._update_bg_drag(bp)
++                event.accept()
+                 return
++            if event.buttons() & Qt.MouseButton.LeftButton:
++                if self._move_pointer(bp, False, event):
++                    return
++            elif self.bg_image_selected and not self._pointer_down:
++                self._cursor_for_bg_hit(self._hit_bg_handle(bp))
++            else:
++                self.unsetCursor()
+         super().mouseMoveEvent(event)
+ 
+     def mouseReleaseEvent(self, event):
+         if event.button() == Qt.MouseButton.LeftButton:
++            if self._bg_drag_mode is not None:
++                self._bg_drag_mode = None
++                self._bg_drag_start = None
++                self._bg_drag_orig_rect = None
++                event.accept()
++                return
+             bp = self._board_point(event.position())
+             if bp is not None and self._end_pointer(bp, False, event):
+                 return
+diff --git a/src/geoair/ui.py b/src/geoair/ui.py
+index f7ef509..2c07919 100644
+--- a/src/geoair/ui.py
++++ b/src/geoair/ui.py
+@@ -97,9 +97,30 @@ def _build_qss(light: bool) -> str:
+     QFrame#StudioRail {{
+         border-top: none; border-bottom: none; border-left: none;
+     }}
+-    QFrame#StudioInspector, QFrame#SettingsDrawer {{
++    QFrame#StudioInspector {{
+         border-top: none; border-bottom: none; border-right: none;
+     }}
++    QFrame#SettingsDrawer {{
++        background-color: {panel};
++        border: 1px solid {border};
++        border-radius: 14px;
++    }}
++    QPushButton#FloatingSettingsBtn {{
++        background-color: {panel};
++        color: {text};
++        border: 1px solid {border};
++        border-radius: 17px;
++        padding: 7px 14px;
++        font-weight: 600;
++    }}
++    QPushButton#FloatingSettingsBtn:hover {{
++        background-color: {hover};
++    }}
++    QPushButton#FloatingSettingsBtn:checked {{
++        background-color: {accent_bg};
++        color: {accent_fg};
++        border-color: {accent};
++    }}
+     QLabel {{
+         color: {text};
+         background: transparent;
+@@ -305,6 +326,7 @@ class MainWindow(QMainWindow):
+ 
+         root = QWidget()
+         root.setObjectName("RootSurface")
++        self._root = root
+         self.setCentralWidget(root)
+         outer = QVBoxLayout(root)
+         outer.setContentsMargins(0, 0, 0, 0)
+@@ -345,11 +367,7 @@ class MainWindow(QMainWindow):
+         self.camera_toggle.setObjectName("CamPill")
+         self.camera_toggle.clicked.connect(self._toggle_camera)
+         self.camera_toggle.setEnabled(False)
+-        self.settings_toggle = QPushButton("Ayarlar")
+-        self.settings_toggle.setCheckable(True)
+-        self.settings_toggle.toggled.connect(self._settings_drawer_toggled)
+         header.addWidget(self.camera_toggle)
+-        header.addWidget(self.settings_toggle)
+         outer.addWidget(self.header_bar)
+ 
+         # 2. Ders Mode Top Strip (Hidden in Studio / Odak)
+@@ -446,6 +464,8 @@ class MainWindow(QMainWindow):
+             self._handle_toolbar_click,
+             self._handle_pointer_event,
+             self._on_board_image_dropped,
++            self._on_board_image_rect_changed,
++            self._on_board_image_selection_changed,
+         )
+         self.equation_panel = EquationPanel(self.board)
+         self.equation_panel.plot_requested.connect(self._plot_equation)
+@@ -550,10 +570,15 @@ class MainWindow(QMainWindow):
+         insp.addStretch(1)
+         body_layout.addWidget(self.studio_inspector)
+ 
+-        # 4. Right Collapsible Settings Drawer (Clean Card Sections)
+-        self.settings_drawer = QFrame()
++        # 4. Right Floating Settings Drawer & Toggle Button
++        self.settings_toggle = QPushButton("Ayarlar", self._root)
++        self.settings_toggle.setObjectName("FloatingSettingsBtn")
++        self.settings_toggle.setCheckable(True)
++        self.settings_toggle.toggled.connect(self._settings_drawer_toggled)
++
++        self.settings_drawer = QFrame(self._root)
+         self.settings_drawer.setObjectName("SettingsDrawer")
+-        self.settings_drawer.setFixedWidth(318)
++        self.settings_drawer.setFixedWidth(322)
+         drawer_outer = QVBoxLayout(self.settings_drawer)
+         drawer_outer.setContentsMargins(0, 0, 0, 0)
+         scroll = QScrollArea()
+@@ -570,7 +595,7 @@ class MainWindow(QMainWindow):
+         hdr_title.setStyleSheet("font-weight: 700; font-size: 13px;")
+         close_drawer_btn = QPushButton("✕")
+         close_drawer_btn.setFixedSize(26, 26)
+-        close_drawer_btn.clicked.connect(lambda: self.settings_drawer.hide())
++        close_drawer_btn.clicked.connect(lambda: self.settings_toggle.setChecked(False))
+         drawer_hdr.addWidget(hdr_title)
+         drawer_hdr.addStretch(1)
+         drawer_hdr.addWidget(close_drawer_btn)
+@@ -672,10 +697,16 @@ class MainWindow(QMainWindow):
+         img_btn_row = QHBoxLayout()
+         self.btn_open_bg_image = QPushButton("Görsel Aç...")
+         self.btn_open_bg_image.clicked.connect(self._open_bg_image_dialog)
++        self.btn_edit_bg_image = QPushButton("Düzenle")
++        self.btn_edit_bg_image.setCheckable(True)
++        self.btn_edit_bg_image.setEnabled(False)
++        self.btn_edit_bg_image.setToolTip("Görselin köşe/kenarlarından tutarak boyutlandır ve taşı")
++        self.btn_edit_bg_image.toggled.connect(self._toggle_bg_image_edit)
+         self.btn_clear_bg_image = QPushButton("Kaldır")
+         self.btn_clear_bg_image.setEnabled(False)
+         self.btn_clear_bg_image.clicked.connect(self._clear_bg_image)
+         img_btn_row.addWidget(self.btn_open_bg_image)
++        img_btn_row.addWidget(self.btn_edit_bg_image)
+         img_btn_row.addWidget(self.btn_clear_bg_image)
+         img_lay.addLayout(img_btn_row)
+ 
+@@ -827,8 +858,9 @@ class MainWindow(QMainWindow):
+         drawer_layout.addStretch(1)
+         scroll.setWidget(drawer_content)
+         drawer_outer.addWidget(scroll)
+-        body_layout.addWidget(self.settings_drawer)
+         self.settings_drawer.hide()
++        self.settings_drawer.raise_()
++        self.settings_toggle.raise_()
+ 
+         self.camera_select.currentIndexChanged.connect(self._configuration_changed)
+         self.profile_select.currentTextChanged.connect(self._profile_changed)
+@@ -921,6 +953,7 @@ class MainWindow(QMainWindow):
+             self.board.camera_status_pill = None
+         self.equation_panel.apply_theme(self.toolbar.theme)
+         self._position_equation_panel()
++        self._position_floating_settings()
+         self.board.update()
+ 
+     def _cycle_layout_mode(self):
+@@ -941,8 +974,37 @@ class MainWindow(QMainWindow):
+             col = accent if btn.isChecked() else icon_color
+             btn.setIcon(tool_icon(bid, col, 16))
+ 
++    def _position_floating_settings(self):
++        if not hasattr(self, "_root") or not hasattr(self, "settings_drawer"):
++            return
++        w = max(320, self._root.width())
++        h = max(240, self._root.height())
++        top_y = 12
++        if self.header_bar.isVisible():
++            top_y += self.header_bar.height()
++        if self.ders_bar.isVisible():
++            top_y += self.ders_bar.height()
++        bottom_pad = 14
++        drawer_w = min(322, max(250, w - 28))
++        drawer_h = max(220, h - top_y - bottom_pad)
++        drawer_x = max(12, w - drawer_w - 14)
++        self.settings_drawer.setGeometry(drawer_x, top_y, drawer_w, drawer_h)
++
++        self.settings_toggle.adjustSize()
++        btn_w = max(96, self.settings_toggle.sizeHint().width())
++        btn_h = max(34, self.settings_toggle.sizeHint().height())
++        btn_y = top_y + max(0, (drawer_h - btn_h) // 2)
++        if self.settings_drawer.isVisible():
++            btn_x = max(10, drawer_x - btn_w - 8)
++        else:
++            btn_x = max(10, w - btn_w - 14)
++        self.settings_toggle.setGeometry(btn_x, btn_y, btn_w, btn_h)
++        self.settings_drawer.raise_()
++        self.settings_toggle.raise_()
++
+     def _settings_drawer_toggled(self, checked: bool):
+         self.settings_drawer.setVisible(checked)
++        self._position_floating_settings()
+ 
+     def _select_tool(self, tool_name: str):
+         self._reset_gesture()
+@@ -1468,15 +1530,48 @@ class MainWindow(QMainWindow):
+ 
+     def _on_board_image_dropped(self, path: str):
+         name = Path(path).name
+-        self.bg_image_status.setText(f"Yüklü: {name}")
++        self.bg_image_status.setText(f"Yüklü: {name} · Köşe/kenardan boyutlandırabilirsin.")
++        self.btn_edit_bg_image.setEnabled(True)
++        self.btn_edit_bg_image.blockSignals(True)
++        self.btn_edit_bg_image.setChecked(self.board.bg_image_selected)
++        self.btn_edit_bg_image.blockSignals(False)
+         self.btn_clear_bg_image.setEnabled(True)
+         self.bg_scale_slider.setEnabled(True)
+         self.bg_opacity_slider.setEnabled(True)
+-        self.statusBar().showMessage(f"Arka plan görseli yüklendi: {name}")
++        self.bg_scale_slider.blockSignals(True)
++        self.bg_scale_slider.setValue(100)
++        self.bg_scale_slider.blockSignals(False)
++        self.bg_scale_label.setText("%100")
++        self.statusBar().showMessage(f"Arka plan görseli yüklendi: {name} (boyutlandırmak için tutamaçları sürükle)")
++
++    def _on_board_image_rect_changed(self, scale: float):
++        pct = max(20, min(200, int(round(scale * 100))))
++        self.bg_scale_slider.blockSignals(True)
++        self.bg_scale_slider.setValue(pct)
++        self.bg_scale_slider.blockSignals(False)
++        self.bg_scale_label.setText(f"%{pct}")
++
++    def _on_board_image_selection_changed(self, selected: bool):
++        if hasattr(self, "btn_edit_bg_image"):
++            self.btn_edit_bg_image.blockSignals(True)
++            self.btn_edit_bg_image.setChecked(selected)
++            self.btn_edit_bg_image.blockSignals(False)
++
++    def _toggle_bg_image_edit(self, checked: bool):
++        self.board.bg_image_edit_mode = bool(checked)
++        self.board.set_background_image_selected(checked)
++        if checked:
++            self.statusBar().showMessage("Görsel düzenleme açık: köşe/kenardan boyutlandır veya taşı.")
++        else:
++            self.statusBar().showMessage("Görsel kilitlendi; üzerine rahatça çizebilirsin.")
+ 
+     def _clear_bg_image(self):
+         self.board.clear_background_image()
+         self.bg_image_status.setText("Görseli doğrudan tahtanın üstüne sürükleyip bırakabilirsin.")
++        self.btn_edit_bg_image.blockSignals(True)
++        self.btn_edit_bg_image.setChecked(False)
++        self.btn_edit_bg_image.setEnabled(False)
++        self.btn_edit_bg_image.blockSignals(False)
+         self.btn_clear_bg_image.setEnabled(False)
+         self.bg_scale_slider.setEnabled(False)
+         self.bg_opacity_slider.setEnabled(False)
+@@ -1787,6 +1882,8 @@ class MainWindow(QMainWindow):
+                         continue
+                     if self.toolbar.open_panel is not None:
+                         self.toolbar.close_popover()
++                    if self.board.bg_image_selected:
++                        self.board.set_background_image_selected(False)
+                     self._handle_drawing_event(event)
+                 elif event.kind == "point":
+                     if not self._toolbar_captured:
+@@ -1955,9 +2052,11 @@ class MainWindow(QMainWindow):
+             self.ders_bar.hide()
+             self.studio_rail.hide()
+             self.studio_inspector.hide()
++            self.settings_toggle.setChecked(False)
+             self.settings_drawer.hide()
+             self.statusBar().hide()
+             self.showFullScreen()
++            self._position_floating_settings()
+ 
+     def _exit_fullscreen(self):
+         if self.isFullScreen():
+@@ -1968,6 +2067,8 @@ class MainWindow(QMainWindow):
+             self.header_bar.show()
+             self.settings_drawer.setVisible(self.settings_toggle.isChecked())
+             self.set_layout_mode(self.layout_mode)
++        elif self.board.bg_image_selected:
++            self.board.set_background_image_selected(False)
+ 
+     def _landmarks_toggled(self, checked):
+         self.board.show_landmarks = checked
+@@ -2007,10 +2108,15 @@ class MainWindow(QMainWindow):
+             f"Arayüzde atlanan {data['delivery_drops']}"
+         )
+ 
++    def showEvent(self, event):
++        super().showEvent(event)
++        self._position_floating_settings()
++
+     def resizeEvent(self, event):
+         super().resizeEvent(event)
+         if hasattr(self, "equation_panel") and self.equation_panel.isVisible():
+             self._position_equation_panel()
++        self._position_floating_settings()
+ 
+     def closeEvent(self, event):
+         self._pending_ocr_image = None

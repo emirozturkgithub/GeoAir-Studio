@@ -226,7 +226,7 @@ class StudioBoardAndThemeTests(unittest.TestCase):
             toolbar.set_theme(theme)
             for mode in BOARD_MODES:
                 board.set_board_mode(mode)
-                for action in ("dock:pen", "dock:eraser", "dock:shape", "dock:collapse", "dock:collapse"):
+                for action in ("dock:pen", "dock:eraser", "dock:shape", "action:smart_shape", "dock:collapse", "dock:collapse"):
                     toolbar.apply(action, drawing)
                     board.grab()
 

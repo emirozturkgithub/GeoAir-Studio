@@ -51,3 +51,10 @@ class OneEuroFilter:
         self.raw = point
         self.time_ns = time_ns
         return self.value
+
+SMOOTHING_PRESETS: dict[str, tuple[str, float, float]] = {
+    "balanced": ("Dengeli El Yazısı (Önerilen)", 1.20, 0.040),
+    "smooth": ("Ultra Pürüzsüz Kaligrafi", 0.75, 0.025),
+    "fast": ("Hızlı Tepki", 2.20, 0.050),
+    "classic": ("Klasik GeoAir", 1.85, 0.015),
+}

@@ -2,7 +2,7 @@ from time import perf_counter_ns
 from typing import Literal
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPointingDevice
 from PySide6.QtWidgets import QWidget
 
@@ -151,19 +151,40 @@ def apply_chroma_key(
 
 
 class Board(QWidget):
-    def __init__(self, drawing, telemetry, toolbar=None, on_toolbar_click=None, on_pointer_event=None,
-                 on_image_drop=None):
+    def __init__(
+        self,
+        drawing,
+        telemetry,
+        toolbar=None,
+        on_toolbar_click=None,
+        on_pointer_event=None,
+        on_image_dropped=None,
+        on_image_rect_changed=None,
+        on_image_selection_changed=None,
+    ):
         super().__init__()
         self.drawing = drawing
         self.telemetry = telemetry
         self.toolbar = toolbar
         self.on_toolbar_click = on_toolbar_click
         self.on_pointer_event = on_pointer_event
-        self.on_image_drop = on_image_drop
-        self.setAcceptDrops(on_image_drop is not None)
+        self.on_image_dropped = on_image_dropped
+        self.on_image_rect_changed = on_image_rect_changed
+        self.on_image_selection_changed = on_image_selection_changed
+        self.bg_image: QImage | None = None
+        self.bg_image_path: str | None = None
+        self.bg_image_scale: float = 1.0
+        self.bg_image_opacity: float = 1.0
+        self.bg_image_rect: QRectF | None = None
+        self._bg_base_size: tuple[float, float] | None = None
+        self.bg_image_selected: bool = False
+        self.bg_image_edit_mode: bool = False
+        self._bg_drag_mode: str | None = None
+        self._bg_drag_start: tuple[float, float] | None = None
+        self._bg_drag_orig_rect: QRectF | None = None
+        self.setAcceptDrops(True)
+        self.setMouseTracking(True)
         self.cache = RasterCache()
-        self._reference = QImage()
-        self._scaled_reference = QImage()
         self.frame = self.image = self.observation = self.cursor = None
         self.raw_cursor: Point | None = None
         self._raw_pixels = None
@@ -178,7 +199,6 @@ class Board(QWidget):
         self.camera_status_pill: str | None = None
         self.camera_pill_active: bool = False
         self.board_mode: BoardMode = "camera"
-        self.desktop_palette = False
         self.board_opacity: float = 0.75
         self.guide: GuideKind = "none"
         self.roi_rect: tuple[float, float, float, float] | None = None
@@ -188,11 +208,6 @@ class Board(QWidget):
         self._mouse_captured_by_ui: bool = False
         self.setMinimumSize(300, 200)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
-
-    def set_reference_image(self, image: QImage):
-        self._reference = image
-        self._scaled_reference = QImage()
-        self.update()
 
     def set_board_mode(self, mode: BoardMode):
         if mode in BOARD_MODES and mode != self.board_mode:
@@ -208,6 +223,221 @@ class Board(QWidget):
     def set_board_opacity(self, opacity: float):
         self.board_opacity = max(0.65, min(0.85, opacity))
         self.update()
+
+    def set_background_image(self, path: str) -> bool:
+        img = QImage(path)
+        if img.isNull():
+            return False
+        self.bg_image = img
+        self.bg_image_path = path
+        base_fit = Fit.inside((img.width(), img.height()), BOARD_SIZE)
+        self._bg_base_size = (base_fit.width, base_fit.height)
+        self.bg_image_scale = 1.0
+        self.bg_image_rect = QRectF(base_fit.x, base_fit.y, base_fit.width, base_fit.height)
+        self.bg_image_selected = True
+        self.bg_image_edit_mode = False
+        self._bg_drag_mode = None
+        self._bg_drag_start = None
+        self._bg_drag_orig_rect = None
+        if self.on_image_selection_changed is not None:
+            self.on_image_selection_changed(True)
+        self.update()
+        return True
+
+    def clear_background_image(self):
+        self.bg_image = None
+        self.bg_image_path = None
+        self.bg_image_rect = None
+        self._bg_base_size = None
+        self.bg_image_selected = False
+        self.bg_image_edit_mode = False
+        self._bg_drag_mode = None
+        self._bg_drag_start = None
+        self._bg_drag_orig_rect = None
+        self.unsetCursor()
+        if self.on_image_selection_changed is not None:
+            self.on_image_selection_changed(False)
+        self.update()
+
+    def set_background_image_selected(self, selected: bool):
+        new_state = bool(selected) and self.bg_image is not None and self.bg_image_rect is not None
+        self.bg_image_selected = new_state
+        if not new_state:
+            self.bg_image_edit_mode = False
+            self._bg_drag_mode = None
+            self._bg_drag_start = None
+            self._bg_drag_orig_rect = None
+            self.unsetCursor()
+        if self.on_image_selection_changed is not None:
+            self.on_image_selection_changed(new_state)
+        self.update()
+
+    def set_background_image_scale(self, scale: float):
+        self.bg_image_scale = max(0.20, min(2.50, float(scale)))
+        if self.bg_image_rect is not None and self._bg_base_size is not None:
+            cx = self.bg_image_rect.center().x()
+            cy = self.bg_image_rect.center().y()
+            w = self._bg_base_size[0] * self.bg_image_scale
+            h = self._bg_base_size[1] * self.bg_image_scale
+            self.bg_image_rect = QRectF(cx - w * 0.5, cy - h * 0.5, w, h)
+        self.update()
+
+    def set_background_image_opacity(self, opacity: float):
+        self.bg_image_opacity = max(0.15, min(1.0, float(opacity)))
+        self.update()
+
+    def _bg_handle_points(self) -> dict[str, tuple[float, float]]:
+        rect = self.bg_image_rect
+        if rect is None:
+            return {}
+        x0, y0, x1, y1 = rect.left(), rect.top(), rect.right(), rect.bottom()
+        xm, ym = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+        return {
+            "tl": (x0, y0),
+            "tr": (x1, y0),
+            "bl": (x0, y1),
+            "br": (x1, y1),
+            "t": (xm, y0),
+            "b": (xm, y1),
+            "l": (x0, ym),
+            "r": (x1, ym),
+        }
+
+    def _hit_bg_handle(self, bp: tuple[float, float]) -> str | None:
+        if self.bg_image is None or self.bg_image_rect is None:
+            return None
+        px, py = bp
+        hit_r = 15.0
+        for name, (hx, hy) in self._bg_handle_points().items():
+            if abs(px - hx) <= hit_r and abs(py - hy) <= hit_r:
+                return name
+        if self.bg_image_rect.contains(QPointF(px, py)):
+            return "move"
+        return None
+
+    def _can_click_select_bg_image(self) -> bool:
+        if self.bg_image is None or self.bg_image_rect is None:
+            return False
+        if self.roi_mode or self._pointer_down:
+            return False
+        if self.bg_image_selected or self.bg_image_edit_mode:
+            return True
+        return self.drawing.tool == "pointer"
+
+    def _cursor_for_bg_hit(self, hit: str | None):
+        if hit in ("tl", "br"):
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        elif hit in ("tr", "bl"):
+            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+        elif hit in ("t", "b"):
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        elif hit in ("l", "r"):
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif hit == "move":
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+        else:
+            self.unsetCursor()
+
+    def _update_bg_drag(self, bp: tuple[float, float]):
+        if self._bg_drag_mode is None or self._bg_drag_start is None or self._bg_drag_orig_rect is None:
+            return
+        dx = bp[0] - self._bg_drag_start[0]
+        dy = bp[1] - self._bg_drag_start[1]
+        orig = self._bg_drag_orig_rect
+        min_dim = 48.0
+        mode = self._bg_drag_mode
+
+        if mode == "move":
+            nx = max(min_dim - orig.width(), min(BOARD_SIZE[0] - min_dim, orig.left() + dx))
+            ny = max(min_dim - orig.height(), min(BOARD_SIZE[1] - min_dim, orig.top() + dy))
+            self.bg_image_rect = QRectF(nx, ny, orig.width(), orig.height())
+        elif mode in ("l", "r", "t", "b"):
+            x0, y0, x1, y1 = orig.left(), orig.top(), orig.right(), orig.bottom()
+            if mode == "l":
+                x0 = min(x1 - min_dim, x0 + dx)
+            elif mode == "r":
+                x1 = max(x0 + min_dim, x1 + dx)
+            elif mode == "t":
+                y0 = min(y1 - min_dim, y0 + dy)
+            elif mode == "b":
+                y1 = max(y0 + min_dim, y1 + dy)
+            self.bg_image_rect = QRectF(x0, y0, x1 - x0, y1 - y0)
+        else:
+            # Corner handles preserve aspect ratio anchored at opposite corner
+            aspect = orig.width() / max(1.0, orig.height())
+            if mode == "br":
+                ax, ay = orig.left(), orig.top()
+                cand_w = max(min_dim, orig.width() + dx)
+                cand_h = max(min_dim, orig.height() + dy)
+                if abs(cand_w - orig.width()) >= abs(cand_h - orig.height()) * aspect:
+                    w = cand_w
+                    h = max(min_dim, w / aspect)
+                else:
+                    h = cand_h
+                    w = max(min_dim, h * aspect)
+                self.bg_image_rect = QRectF(ax, ay, w, h)
+            elif mode == "tl":
+                ax, ay = orig.right(), orig.bottom()
+                cand_w = max(min_dim, orig.width() - dx)
+                cand_h = max(min_dim, orig.height() - dy)
+                if abs(cand_w - orig.width()) >= abs(cand_h - orig.height()) * aspect:
+                    w = cand_w
+                    h = max(min_dim, w / aspect)
+                else:
+                    h = cand_h
+                    w = max(min_dim, h * aspect)
+                self.bg_image_rect = QRectF(ax - w, ay - h, w, h)
+            elif mode == "tr":
+                ax, ay = orig.left(), orig.bottom()
+                cand_w = max(min_dim, orig.width() + dx)
+                cand_h = max(min_dim, orig.height() - dy)
+                if abs(cand_w - orig.width()) >= abs(cand_h - orig.height()) * aspect:
+                    w = cand_w
+                    h = max(min_dim, w / aspect)
+                else:
+                    h = cand_h
+                    w = max(min_dim, h * aspect)
+                self.bg_image_rect = QRectF(ax, ay - h, w, h)
+            elif mode == "bl":
+                ax, ay = orig.right(), orig.top()
+                cand_w = max(min_dim, orig.width() - dx)
+                cand_h = max(min_dim, orig.height() + dy)
+                if abs(cand_w - orig.width()) >= abs(cand_h - orig.height()) * aspect:
+                    w = cand_w
+                    h = max(min_dim, w / aspect)
+                else:
+                    h = cand_h
+                    w = max(min_dim, h * aspect)
+                self.bg_image_rect = QRectF(ax - w, ay, w, h)
+
+        if self._bg_base_size is not None and self._bg_base_size[0] > 0 and self.bg_image_rect is not None:
+            self.bg_image_scale = max(0.20, min(2.50, self.bg_image_rect.width() / self._bg_base_size[0]))
+            if self.on_image_rect_changed is not None:
+                self.on_image_rect_changed(self.bg_image_scale)
+        self.update()
+
+    def dragEnterEvent(self, event):
+        mime = event.mimeData()
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile() and url.toLocalFile().lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif")):
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event):
+        mime = event.mimeData()
+        if mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    path = url.toLocalFile()
+                    if path.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif")):
+                        if self.set_background_image(path):
+                            if self.on_image_dropped is not None:
+                                self.on_image_dropped(path)
+                            event.acceptProposedAction()
+                            return
+        event.ignore()
 
     def set_frame(self, frame):
         if frame is None:
@@ -251,26 +481,21 @@ class Board(QWidget):
             and self.toolbar.theme == "nordic"
         )
         camera_backdrop = self.board_mode == "camera" and self.image is not None
-        desktop_canvas = self.desktop_palette and self.board_mode == "camera" and self.image is None
-        canvas_color = "#f8f5ec" if light_bg else "#202124"
         self.cache.update(
             self.drawing,
-            subtle_guides=desktop_canvas and self._reference.isNull(),
             guide=self.guide,
             guide_light=light_bg,
             camera_backdrop=camera_backdrop,
         )
         painter = QPainter(self)
         try:
-            painter.fillRect(self.rect(), QColor(canvas_color if desktop_canvas else "#09090b"))
+            painter.fillRect(self.rect(), QColor("#09090b"))
             window = Fit.inside(BOARD_SIZE, (max(1, self.width()), max(1, self.height())))
             painter.translate(window.x, window.y)
             painter.scale(window.width / BOARD_SIZE[0], window.height / BOARD_SIZE[1])
             painter.setClipRect(QRectF(0, 0, *BOARD_SIZE))
 
-            if desktop_canvas:
-                board_bg = QColor(canvas_color)
-            elif self.board_mode == "chalkboard_green":
+            if self.board_mode == "chalkboard_green":
                 board_bg = QColor("#162B22")
             elif self.board_mode == "chalkboard_dark":
                 board_bg = QColor("#141416")
@@ -288,8 +513,20 @@ class Board(QWidget):
             elif self.board_mode == "chalkboard_dark" and self.image is not None:
                 painter.fillRect(QRectF(0, 0, *BOARD_SIZE), QColor(20, 20, 22, round(255 * self.board_opacity)))
 
-            if not self._reference.isNull():
-                self._paint_reference(painter, window)
+            if self.bg_image is not None and not self.bg_image.isNull():
+                if self.bg_image_rect is None:
+                    base_fit = Fit.inside((self.bg_image.width(), self.bg_image.height()), BOARD_SIZE)
+                    self._bg_base_size = (base_fit.width, base_fit.height)
+                    scaled_w = base_fit.width * self.bg_image_scale
+                    scaled_h = base_fit.height * self.bg_image_scale
+                    dx = (BOARD_SIZE[0] - scaled_w) * 0.5
+                    dy = (BOARD_SIZE[1] - scaled_h) * 0.5
+                    self.bg_image_rect = QRectF(dx, dy, scaled_w, scaled_h)
+                painter.save()
+                painter.setOpacity(self.bg_image_opacity)
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawImage(self.bg_image_rect, self.bg_image)
+                painter.restore()
 
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             self.cache.draw(painter, self.drawing)
@@ -300,21 +537,6 @@ class Board(QWidget):
             painter.end()
         self.telemetry.rendered(perf_counter_ns())
 
-    def _paint_reference(self, painter, window: Fit):
-        # Cache at screen resolution so camera updates only blit the image.
-        ratio = self.devicePixelRatioF()
-        fit = Fit.inside(self._reference.size().toTuple(), (window.width, window.height))
-        size = QSize(max(1, round(fit.width * ratio)), max(1, round(fit.height * ratio)))
-        if self._scaled_reference.size() != size or self._scaled_reference.devicePixelRatio() != ratio:
-            self._scaled_reference = self._reference.scaled(
-                size, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation
-            )
-            self._scaled_reference.setDevicePixelRatio(ratio)
-        painter.save()
-        painter.resetTransform()
-        painter.drawImage(QPointF(window.x + fit.x, window.y + fit.y), self._scaled_reference)
-        painter.restore()
-
     def _paint_camera(self, painter):
         fit = Fit.cover((self.image.width(), self.image.height()), BOARD_SIZE)
         painter.save()
@@ -324,7 +546,41 @@ class Board(QWidget):
         painter.drawImage(QRectF(fit.x, fit.y, fit.width, fit.height), self.image)
         painter.restore()
 
+    def _paint_bg_image_handles(self, painter):
+        rect = self.bg_image_rect
+        if rect is None:
+            return
+        painter.save()
+        pen = QPen(QColor("#38bdf8"), 2.0)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(rect)
+
+        painter.setPen(QPen(QColor("#0284c7"), 1.8))
+        painter.setBrush(QColor("#ffffff"))
+        hs = 5.5
+        for _name, (hx, hy) in self._bg_handle_points().items():
+            painter.drawRoundedRect(QRectF(hx - hs, hy - hs, hs * 2.0, hs * 2.0), 2.5, 2.5)
+
+        hint_text = "Köşe/kenardan boyutlandır · Çizmek için dışarı tıkla"
+        badge_w, badge_h = 310.0, 24.0
+        bx = max(8.0, min(BOARD_SIZE[0] - badge_w - 8.0, rect.center().x() - badge_w * 0.5))
+        by = rect.top() - badge_h - 10.0 if rect.top() >= badge_h + 16.0 else min(BOARD_SIZE[1] - badge_h - 8.0, rect.bottom() + 10.0)
+        badge_rect = QRectF(bx, by, badge_w, badge_h)
+        painter.setPen(QPen(QColor("#38bdf8"), 1.2))
+        painter.setBrush(QColor(15, 23, 42, 224))
+        painter.drawRoundedRect(badge_rect, 12, 12)
+        font = QFont("Segoe UI", 9)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#f8fafc"))
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, hint_text)
+        painter.restore()
+
     def _paint_indicators(self, painter):
+        if self.bg_image is not None and self.bg_image_rect is not None and self.bg_image_selected:
+            self._paint_bg_image_handles(painter)
         observation = self.observation
         if self.show_landmarks and observation and observation.detected:
             fit = Fit.cover(observation.frame_size, BOARD_SIZE)
@@ -460,45 +716,63 @@ class Board(QWidget):
             return True
         return False
 
-    @staticmethod
-    def _dropped_path(event):
-        urls = event.mimeData().urls()
-        if len(urls) == 1 and urls[0].isLocalFile() and not urls[0].host():
-            return urls[0].toLocalFile()
-        return None
-
-    def dragEnterEvent(self, event):
-        if self._dropped_path(event) and event.possibleActions() & Qt.DropAction.CopyAction:
-            event.setDropAction(Qt.DropAction.CopyAction)
-            event.accept()
-        else:
-            event.ignore()
-
-    def dropEvent(self, event):
-        path = self._dropped_path(event)
-        if (path and self.on_image_drop and event.possibleActions() & Qt.DropAction.CopyAction
-                and self.on_image_drop(path)):
-            event.setDropAction(Qt.DropAction.CopyAction)
-            event.accept()
-        else:
-            event.ignore()
-
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             bp = self._board_point(event.position())
-            if bp is not None and self._begin_pointer(bp, False, event):
-                return
+            if bp is not None:
+                if self._consume_toolbar(bp):
+                    self._mouse_captured_by_ui = True
+                    event.accept()
+                    return
+                if not self.roi_mode and self.bg_image is not None and self.bg_image_rect is not None:
+                    if self.bg_image_selected:
+                        hit = self._hit_bg_handle(bp)
+                        if hit is not None:
+                            self._bg_drag_mode = hit
+                            self._bg_drag_start = bp
+                            self._bg_drag_orig_rect = QRectF(self.bg_image_rect)
+                            self._cursor_for_bg_hit(hit)
+                            event.accept()
+                            return
+                        self.set_background_image_selected(False)
+                        event.accept()
+                        return
+                    if self._can_click_select_bg_image() and self.bg_image_rect.contains(QPointF(bp[0], bp[1])):
+                        self.set_background_image_selected(True)
+                        self._bg_drag_mode = "move"
+                        self._bg_drag_start = bp
+                        self._bg_drag_orig_rect = QRectF(self.bg_image_rect)
+                        self._cursor_for_bg_hit("move")
+                        event.accept()
+                        return
+                if self._begin_pointer(bp, False, event):
+                    return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
-        if event.buttons() & Qt.MouseButton.LeftButton:
-            bp = self._board_point(event.position())
-            if bp is not None and self._move_pointer(bp, False, event):
+        bp = self._board_point(event.position())
+        if bp is not None:
+            if self._bg_drag_mode is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+                self._update_bg_drag(bp)
+                event.accept()
                 return
+            if event.buttons() & Qt.MouseButton.LeftButton:
+                if self._move_pointer(bp, False, event):
+                    return
+            elif self.bg_image_selected and not self._pointer_down:
+                self._cursor_for_bg_hit(self._hit_bg_handle(bp))
+            else:
+                self.unsetCursor()
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._bg_drag_mode is not None:
+                self._bg_drag_mode = None
+                self._bg_drag_start = None
+                self._bg_drag_orig_rect = None
+                event.accept()
+                return
             bp = self._board_point(event.position())
             if bp is not None and self._end_pointer(bp, False, event):
                 return

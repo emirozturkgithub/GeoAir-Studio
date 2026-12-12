@@ -1,9 +1,10 @@
 from dataclasses import dataclass
+from statistics import median
 from typing import Literal
 
 from .config import BOARD_SIZE, TRACKING_GAP_NS, Point
 from .filtering import OneEuroFilter
-from .geometry import Fit, distance, finger_posture, is_fist, pinch_metrics, pinch_ratio
+from .geometry import Fit, distance, finger_posture, is_fist, is_open_palm, pinch_metrics
 from .observations import HandObservation
 
 EventKind = Literal["begin", "point", "end"]
@@ -33,6 +34,8 @@ RELEASE_CLEAR_MARGIN = 0.10
 # FIST_END_FRAMES frames); shorter fist readings are usually landmark collapses during fast motion.
 FIST_END_FRAMES = 3
 FIST_END_NS = 150_000_000
+PALM_ERASER_FRAMES = 4
+PALM_ERASER_RELEASE_FRAMES = 2
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,7 @@ class PenEvent:
     point: Point | None = None
     ratio: float | None = None
     opening: bool = False
+    eraser: bool = False
 
 
 class GestureEngine:
@@ -54,14 +58,21 @@ class GestureEngine:
         mode: GestureMode = "pinch",
         pinch_start: float = DEFAULT_PINCH_START,
         pinch_end: float = DEFAULT_PINCH_END,
+        active_margin: float = 0.0,
+        z_weight: float = 0.38,
+        palm_eraser: bool = False,
     ):
         self.filter = OneEuroFilter(min_cutoff, beta)
         self.mirror = mirror
         self.sensitivity = sensitivity
         self.pinch_start = pinch_start
         self.pinch_end = pinch_end
+        self.active_margin = max(0.0, min(0.20, float(active_margin)))
+        self.z_weight = max(0.0, min(1.0, float(z_weight)))
+        self.palm_eraser = bool(palm_eraser)
         self.mode: GestureMode = mode if mode in GESTURE_MODES else "pinch"
         self.active = False
+        self.palm_erasing = False
         self.reset()
 
     @property
@@ -83,10 +94,17 @@ class GestureEngine:
         return (far - self.last_ratio) / max(far - start, 1e-6)
 
     def reset(self, time_ns: int = 0) -> tuple[PenEvent, ...]:
-        events = (PenEvent("end", time_ns),) if self.active else ()
+        events: tuple[PenEvent, ...] = ()
+        if self.palm_erasing:
+            events += (PenEvent("end", time_ns, eraser=True),)
+        elif self.active:
+            events += (PenEvent("end", time_ns),)
         self.active = False
+        self.palm_erasing = False
+        self._palm_streak = 0
+        self._palm_off_streak = 0
         self.armed = False
-        self.close_since = self.open_since = self.last_time = None
+        self.close_since = self.last_time = None
         self.close_point = None
         self.close_raw_point: Point | None = None
         self.close_marginal = False
@@ -144,14 +162,14 @@ class GestureEngine:
 
         aspect = width / height
         if self.mode == "index":
-            posture = finger_posture(observation.landmarks, aspect, observation.depths)
+            posture = finger_posture(observation.landmarks, aspect, observation.depths, self.z_weight)
             if posture is None:
                 return self._handle_missing(time_ns, events)
             metrics = None
             start_ratio = None
             ratio = None
         else:
-            metrics = pinch_metrics(observation.landmarks, aspect, observation.depths)
+            metrics = pinch_metrics(observation.landmarks, aspect, observation.depths, self.z_weight)
             if metrics is None:
                 return self._handle_missing(time_ns, events)
             start_ratio = metrics.tip_distance / metrics.palm
@@ -191,7 +209,15 @@ class GestureEngine:
                     index[1] * (1.0 - blend) + thumb[1] * blend,
                 )
         fit = Fit.cover(observation.frame_size, BOARD_SIZE)
-        index = tuple(max(0.0, min(1.0, coordinate)) for coordinate in index)
+        margin = max(0.0, min(0.20, self.active_margin))
+        if margin > 0.0:
+            span = max(1.0 - 2.0 * margin, 1e-6)
+            index = (
+                max(0.0, min(1.0, (index[0] - margin) / span)),
+                max(0.0, min(1.0, (index[1] - margin) / span)),
+            )
+        else:
+            index = (max(0.0, min(1.0, index[0])), max(0.0, min(1.0, index[1])))
         projected = fit.project(index, self.mirror)
         raw_cursor = (
             max(0.0, min(float(BOARD_SIZE[0]), projected[0])),
@@ -222,6 +248,48 @@ class GestureEngine:
         self.cursor = filtered_cursor
         self.raw_cursor = raw_cursor
 
+        if self.palm_eraser:
+            palm_open = is_open_palm(observation.landmarks, aspect, observation.depths, self.z_weight)
+            if palm_open:
+                self._palm_streak += 1
+                self._palm_off_streak = 0
+                if self._palm_streak >= PALM_ERASER_FRAMES:
+                    palm_pt = observation.landmarks[9]
+                    if margin > 0.0:
+                        span = max(1.0 - 2.0 * margin, 1e-6)
+                        palm_pt = (
+                            max(0.0, min(1.0, (palm_pt[0] - margin) / span)),
+                            max(0.0, min(1.0, (palm_pt[1] - margin) / span)),
+                        )
+                    else:
+                        palm_pt = (max(0.0, min(1.0, palm_pt[0])), max(0.0, min(1.0, palm_pt[1])))
+                    palm_proj = fit.project(palm_pt, self.mirror)
+                    palm_cursor = (
+                        max(0.0, min(float(BOARD_SIZE[0]), palm_proj[0])),
+                        max(0.0, min(float(BOARD_SIZE[1]), palm_proj[1])),
+                    )
+                    self.cursor = palm_cursor
+                    if self.active:
+                        self.active = False
+                        events += (PenEvent("end", time_ns, opening=True),)
+                    if not self.palm_erasing:
+                        self.palm_erasing = True
+                        events += (PenEvent("begin", time_ns, palm_cursor, eraser=True),)
+                    else:
+                        events += (PenEvent("point", time_ns, palm_cursor, eraser=True),)
+                    self.close_since = self.close_point = self.close_raw_point = None
+                    self.prev_cursor = self.cursor
+                    self.prev_raw_cursor = raw_cursor
+                    return events
+            else:
+                self._palm_streak = 0
+                if self.palm_erasing:
+                    self._palm_off_streak += 1
+                    if self._palm_off_streak >= PALM_ERASER_RELEASE_FRAMES:
+                        self.palm_erasing = False
+                        self._palm_off_streak = 0
+                        events += (PenEvent("end", time_ns, eraser=True),)
+
         if self.mode == "index":
             assert posture is not None
             if not self.armed:
@@ -229,7 +297,6 @@ class GestureEngine:
             elif self.active:
                 if posture.release_now or (jump_dist > JUMP_LIMIT and posture.opening_tendency):
                     self.active = False
-                    self.open_since = None
                     events += (PenEvent("end", time_ns, opening=True),)
                 else:
                     events += (PenEvent("point", time_ns, self.cursor, None),)
@@ -252,7 +319,7 @@ class GestureEngine:
 
         assert ratio is not None
         self.last_ratio = ratio
-        fist = is_fist(observation.landmarks, aspect, observation.depths)
+        fist = is_fist(observation.landmarks, aspect, observation.depths, self.z_weight)
         self.last_fist = fist
         if fist:
             if self._fist_streak == 0:
@@ -302,7 +369,6 @@ class GestureEngine:
             )
             if clear_open or confirmed_open or fast_opening or jump_release or fist_confirmed:
                 self.active = False
-                self.open_since = None
                 self._open_streak = 0
                 self._fist_streak = 0
                 self._fist_since = None
@@ -317,7 +383,6 @@ class GestureEngine:
                 self._pending_release_frames = 0
             else:
                 self._pending_release_frames = 0
-                self.open_since = None
                 events += (PenEvent("point", time_ns, self.cursor, ratio),)
         else:
             assert start_ratio is not None and metrics is not None
@@ -371,3 +436,56 @@ class GestureEngine:
         self.prev_cursor = self.cursor
         self.prev_raw_cursor = raw_cursor
         return events
+
+class PinchCalibrator:
+    """Two-stage guided hand calibrator computing personalized (pinch_start, pinch_end)."""
+
+    def __init__(self, samples_per_stage: int = 24, z_weight: float = 0.20):
+        self.samples_per_stage = max(8, int(samples_per_stage))
+        self.z_weight = max(0.0, min(1.0, float(z_weight)))
+        self.stage: Literal["open", "pinch", "done"] = "open"
+        self.open_samples: list[float] = []
+        self.pinch_samples: list[float] = []
+        self.result: tuple[float, float] | None = None
+
+    @property
+    def progress(self) -> float:
+        if self.stage == "open":
+            return len(self.open_samples) / self.samples_per_stage
+        if self.stage == "pinch":
+            return len(self.pinch_samples) / self.samples_per_stage
+        return 1.0
+
+    def feed(self, observation: HandObservation) -> tuple[float, float] | None:
+        if self.stage == "done":
+            return self.result
+        width, height = observation.frame_size
+        if width <= 0 or height <= 0 or not observation.detected:
+            return None
+        aspect = width / height
+        if is_fist(observation.landmarks, aspect, observation.depths, self.z_weight):
+            return None
+        metrics = pinch_metrics(observation.landmarks, aspect, observation.depths, self.z_weight)
+        if metrics is None:
+            return None
+        ratio = metrics.tip_distance / metrics.palm
+        if self.stage == "open":
+            # Accept clearly open hand readings (> 0.35)
+            if ratio >= 0.35:
+                self.open_samples.append(ratio)
+                if len(self.open_samples) >= self.samples_per_stage:
+                    self.stage = "pinch"
+        elif self.stage == "pinch":
+            open_med = median(self.open_samples)
+            # Accept pinched readings meaningfully tighter than open hand
+            if ratio < open_med * 0.78:
+                self.pinch_samples.append(ratio)
+                if len(self.pinch_samples) >= self.samples_per_stage:
+                    pinch_med = median(self.pinch_samples)
+                    gap = max(open_med - pinch_med, 0.12)
+                    start = round(max(0.16, min(0.44, pinch_med + 0.32 * gap)), 2)
+                    end = round(max(start + 0.09, min(0.58, pinch_med + 0.58 * gap)), 2)
+                    self.result = (start, end)
+                    self.stage = "done"
+                    return self.result
+        return None

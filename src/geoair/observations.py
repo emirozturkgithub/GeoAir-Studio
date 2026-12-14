@@ -2,6 +2,8 @@ from dataclasses import dataclass
 
 from .config import Point
 
+Point3D = tuple[float, float, float]
+
 
 @dataclass(frozen=True)
 class HandObservation:
@@ -10,6 +12,8 @@ class HandObservation:
     landmarks: tuple[Point, ...] = ()
     depths: tuple[float, ...] = ()
     secondary_landmarks: tuple[Point, ...] = ()
+    world_landmarks: tuple[Point3D, ...] = ()
+    handedness: str = ""
 
     @property
     def detected(self) -> bool:

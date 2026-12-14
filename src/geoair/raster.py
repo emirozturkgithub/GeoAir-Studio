@@ -363,9 +363,11 @@ def draw_cursor(
     theme=None,
     dwell_progress: float = 0.0,
     pinch_closeness: float = 0.0,
+    force_eraser: bool = False,
+    eraser_radius: float | None = None,
 ):
     center = QPointF(*cursor)
-    tool = getattr(drawing, "tool", "eraser" if drawing.eraser else "pen")
+    tool = "eraser" if force_eraser else getattr(drawing, "tool", "eraser" if drawing.eraser else "pen")
     ring_color = QColor(theme.icon) if theme is not None else QColor("#F8FAFC")
     accent_color = QColor(theme.accent) if theme is not None else QColor("#38BDF8")
     halo_color = QColor(15, 23, 42, 165)
@@ -401,15 +403,18 @@ def draw_cursor(
         painter.drawLine(QPointF(center.x() - 4.5, center.y()), QPointF(center.x() + 4.5, center.y()))
         painter.drawLine(QPointF(center.x(), center.y() - 4.5), QPointF(center.x(), center.y() + 4.5))
     elif tool == "eraser":
-        outer_r = float(drawing.eraser_radius)
-        if active:
-            painter.setBrush(QColor(255, 255, 255, 42))
+        outer_r = float(drawing.eraser_radius if eraser_radius is None else eraser_radius)
+        is_active = bool(active or force_eraser)
+        if is_active:
+            fill_col = QColor(249, 115, 22, 42) if force_eraser else QColor(255, 255, 255, 42)
+            stroke_col = QColor("#f97316") if force_eraser else ring_color
+            painter.setBrush(fill_col)
             painter.setPen(QPen(halo_color, 3.4))
             painter.drawEllipse(center, outer_r, outer_r)
-            painter.setPen(QPen(ring_color, 2.0))
+            painter.setPen(QPen(stroke_col, 2.0))
             painter.drawEllipse(center, outer_r, outer_r)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(ring_color)
+            painter.setBrush(stroke_col)
             painter.drawEllipse(center, 3.0, 3.0)
         else:
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -559,23 +564,55 @@ def draw_samples(
             painter.drawPath(_build_smooth_path(pts))
         return
 
-    for idx, sample in enumerate(samples):
-        point = QPointF(*sample.point)
+    pts = [previous.point] if previous is not None else []
+    pts.extend(sample.point for sample in samples)
+    if len(pts) == 1:
+        seg_color = _rainbow_color(step_offset) if color == "rainbow" else QColor(color)
+        seg_pen = QPen(seg_color, float(width))
+        seg_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        seg_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(seg_pen)
+        painter.drawPoint(QPointF(*pts[0]))
+        return
+
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    if len(pts) == 2:
         seg_width = float(width)
-        if pen_type == "fountain" and previous is not None:
-            seg_len = hypot(sample.point[0] - previous.point[0], sample.point[1] - previous.point[1])
-            factor = max(0.65, min(1.25, 1.25 - seg_len * 0.015))
-            seg_width = max(1.0, width * factor)
-        seg_color = _rainbow_color(step_offset + idx) if color == "rainbow" else QColor(color)
+        if pen_type == "fountain":
+            seg_len = hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+            seg_width = max(1.0, width * max(0.65, min(1.25, 1.25 - seg_len * 0.015)))
+        seg_color = _rainbow_color(step_offset) if color == "rainbow" else QColor(color)
         seg_pen = QPen(seg_color, seg_width)
         seg_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         seg_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(seg_pen)
-        if previous is None:
-            painter.drawPoint(point)
+        painter.drawLine(QPointF(*pts[0]), QPointF(*pts[1]))
+        return
+
+    # Smooth quadratic midpoint segments for fountain & rainbow pens
+    mid0 = ((pts[0][0] + pts[1][0]) * 0.5, (pts[0][1] + pts[1][1]) * 0.5)
+    for i in range(len(pts) - 1):
+        seg_width = float(width)
+        if pen_type == "fountain":
+            seg_len = hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+            seg_width = max(1.0, width * max(0.65, min(1.25, 1.25 - seg_len * 0.015)))
+        seg_color = _rainbow_color(step_offset + i) if color == "rainbow" else QColor(color)
+        seg_pen = QPen(seg_color, seg_width)
+        seg_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        seg_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(seg_pen)
+        seg_path = QPainterPath()
+        if i == 0:
+            seg_path.moveTo(QPointF(*pts[0]))
+            seg_path.lineTo(QPointF(*mid0))
         else:
-            painter.drawLine(QPointF(*previous.point), point)
-        previous = sample
+            prev_mid = ((pts[i - 1][0] + pts[i][0]) * 0.5, (pts[i - 1][1] + pts[i][1]) * 0.5)
+            curr_mid = ((pts[i][0] + pts[i + 1][0]) * 0.5, (pts[i][1] + pts[i + 1][1]) * 0.5)
+            seg_path.moveTo(QPointF(*prev_mid))
+            seg_path.quadTo(QPointF(*pts[i]), QPointF(*curr_mid))
+        painter.drawPath(seg_path)
+    last_mid = ((pts[-2][0] + pts[-1][0]) * 0.5, (pts[-2][1] + pts[-1][1]) * 0.5)
+    painter.drawLine(QPointF(*last_mid), QPointF(*pts[-1]))
 
 
 def draw_shape(
@@ -879,13 +916,16 @@ class RasterCache:
         guide_scale: float = 1.0,
         show_unit_circle_angles: bool = True,
     ):
+        guide_params_changed = guide != "none" and (
+            abs(guide_scale - self.guide_scale) > 1e-4
+            or bool(show_unit_circle_angles) != self.show_unit_circle_angles
+        )
         if (
             drawing.revision != self.revision
             or guide != self.guide
             or guide_light != self.guide_light
             or camera_backdrop != self.camera_backdrop
-            or abs(guide_scale - self.guide_scale) > 1e-4
-            or bool(show_unit_circle_angles) != self.show_unit_circle_angles
+            or guide_params_changed
         ):
             self.static.fill(Qt.GlobalColor.transparent)
             self.static_rebuilds += 1
@@ -974,19 +1014,44 @@ class RasterCache:
             self.active_uid, self.active_count = uid, 0
         if active and active.pen_type != "highlighter" and self.active_count < len(active.stable):
             start = self.active_count
-            previous = active.stable[start - 1] if start else None
             painter = self._painter(self.active)
             try:
-                draw_samples(
-                    painter,
-                    active.stable[start:],
-                    pen_for(active.color, active.width),
-                    previous,
-                    color=active.color,
-                    width=active.width,
-                    pen_type=active.pen_type,
-                    step_offset=start,
-                )
+                if active.pen_type == "marker" and active.color != "rainbow":
+                    painter.setPen(pen_for(active.color, active.width))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    stable = active.stable
+                    if start == 0 and len(stable) == 1:
+                        painter.drawPoint(QPointF(*stable[0].point))
+                    else:
+                        path = QPainterPath()
+                        for i in range(max(1, start), len(stable)):
+                            if i == 1:
+                                p0, p1 = stable[0].point, stable[1].point
+                                m0 = ((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5)
+                                path.moveTo(QPointF(*p0))
+                                path.lineTo(QPointF(*m0))
+                            else:
+                                p0 = stable[i - 2].point
+                                p1 = stable[i - 1].point
+                                p2 = stable[i].point
+                                m_prev = ((p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5)
+                                m_curr = ((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5)
+                                path.moveTo(QPointF(*m_prev))
+                                path.quadTo(QPointF(*p1), QPointF(*m_curr))
+                        if not path.isEmpty():
+                            painter.drawPath(path)
+                else:
+                    previous = active.stable[start - 1] if start else None
+                    draw_samples(
+                        painter,
+                        active.stable[start:],
+                        pen_for(active.color, active.width),
+                        previous,
+                        color=active.color,
+                        width=active.width,
+                        pen_type=active.pen_type,
+                        step_offset=start,
+                    )
             finally:
                 painter.end()
             self.active_count = len(active.stable)
@@ -1005,6 +1070,32 @@ class RasterCache:
                     width=active.width,
                     pen_type=active.pen_type,
                 )
+            elif active.pen_type == "marker" and active.color != "rainbow":
+                painter.drawImage(target, self.active)
+                stable = active.stable
+                tail_pts = [s.point for s in active.tail]
+                painter.setPen(pen_for(active.color, active.width))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                if len(stable) >= 2:
+                    s_prev2, s_prev1 = stable[-2].point, stable[-1].point
+                    m_start = ((s_prev2[0] + s_prev1[0]) * 0.5, (s_prev2[1] + s_prev1[1]) * 0.5)
+                    pts = [s_prev1, *tail_pts]
+                    path = QPainterPath()
+                    path.moveTo(QPointF(*m_start))
+                    if len(pts) == 1:
+                        path.lineTo(QPointF(*pts[0]))
+                    else:
+                        for j in range(len(pts) - 1):
+                            mid = ((pts[j][0] + pts[j + 1][0]) * 0.5, (pts[j][1] + pts[j + 1][1]) * 0.5)
+                            path.quadTo(QPointF(*pts[j]), QPointF(*mid))
+                        path.lineTo(QPointF(*pts[-1]))
+                    painter.drawPath(path)
+                else:
+                    pts = [s.point for s in stable] + tail_pts
+                    if len(pts) == 1:
+                        painter.drawPoint(QPointF(*pts[0]))
+                    elif len(pts) >= 2:
+                        painter.drawPath(_build_smooth_path(pts))
             else:
                 painter.drawImage(target, self.active)
                 if active.tail:

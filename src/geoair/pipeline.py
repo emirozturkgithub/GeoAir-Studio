@@ -3,12 +3,20 @@ from threading import Event, Lock, Thread
 from time import perf_counter_ns
 
 from .mailbox import LatestFrame, Observations
-from .tracking import HandTrackingEngine
+from .tracking import HandTrackingEngine, normalize_dominant_hand
 
 
 class CameraPipeline:
-    def __init__(self, camera, tracking_width, model_path, metrics,
-                 tracker_factory=HandTrackingEngine):
+    def __init__(
+        self,
+        camera,
+        tracking_width,
+        model_path,
+        metrics,
+        tracker_factory=HandTrackingEngine,
+        dominant_hand="auto",
+        mirror_handedness=False,
+    ):
         self.frames = LatestFrame()
         self.output = Observations()
         self.camera = camera
@@ -19,11 +27,27 @@ class CameraPipeline:
         self.stop = Event()
         self._lock = Lock()
         self._error = self._actual = None
+        self._dominant_hand = normalize_dominant_hand(dominant_hand)
+        self._mirror_handedness = bool(mirror_handedness)
+        self._pending_dominant_hand = None
+        self._stroke_locked = False
+        self._tracker = None
         self._tracked_frames = deque(maxlen=8)
         self._threads = (
             Thread(target=self._capture, name="GeoAir-Camera", daemon=True),
             Thread(target=self._track, name="GeoAir-Tracking", daemon=True),
         )
+
+    def set_dominant_hand(self, dominant_hand, mirror_handedness=None):
+        with self._lock:
+            self._dominant_hand = normalize_dominant_hand(dominant_hand)
+            if mirror_handedness is not None:
+                self._mirror_handedness = bool(mirror_handedness)
+            self._pending_dominant_hand = (self._dominant_hand, self._mirror_handedness)
+
+    def set_stroke_lock(self, locked: bool):
+        with self._lock:
+            self._stroke_locked = bool(locked)
 
     def start(self):
         for thread in self._threads:
@@ -86,18 +110,37 @@ class CameraPipeline:
         sequence = 0
         try:
             with self.tracker_factory(self.model_path) as tracker:
-                while not self.stop.is_set():
-                    frame = self.frames.claim(sequence)
-                    if frame is None or self.stop.is_set():
-                        break
-                    started = perf_counter_ns()
-                    observation, model_ms = tracker.detect(frame.pixels, frame.time_ns, self.tracking_width)
-                    finished = perf_counter_ns()
-                    self.metrics.tracked(finished, model_ms, (finished - started) / 1e6,
-                                         observation.detected, frame.sequence - sequence - 1)
+                with self._lock:
+                    self._tracker = tracker
+                    dom = self._dominant_hand
+                    mirror = self._mirror_handedness
+                    self._pending_dominant_hand = None
+                if hasattr(tracker, "set_dominant_hand"):
+                    tracker.set_dominant_hand(dom, mirror_handedness=mirror)
+                try:
+                    while not self.stop.is_set():
+                        frame = self.frames.claim(sequence)
+                        if frame is None or self.stop.is_set():
+                            break
+                        with self._lock:
+                            pending = self._pending_dominant_hand
+                            self._pending_dominant_hand = None
+                            stroke_locked = self._stroke_locked
+                        if pending is not None and hasattr(tracker, "set_dominant_hand"):
+                            tracker.set_dominant_hand(pending[0], mirror_handedness=pending[1])
+                        if hasattr(tracker, "set_stroke_lock"):
+                            tracker.set_stroke_lock(stroke_locked)
+                        started = perf_counter_ns()
+                        observation, model_ms = tracker.detect(frame.pixels, frame.time_ns, self.tracking_width)
+                        finished = perf_counter_ns()
+                        self.metrics.tracked(finished, model_ms, (finished - started) / 1e6,
+                                             observation.detected, frame.sequence - sequence - 1)
+                        with self._lock:
+                            self._tracked_frames.append(frame)
+                        self.output.publish(observation)
+                        sequence = frame.sequence
+                finally:
                     with self._lock:
-                        self._tracked_frames.append(frame)
-                    self.output.publish(observation)
-                    sequence = frame.sequence
+                        self._tracker = None
         except Exception as error:
             self._fail("El takibi hatası", error)

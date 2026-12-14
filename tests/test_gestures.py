@@ -108,7 +108,7 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         for ms, ratio in ((0, 0.7), (10, 0.18), (38, 0.18)):
             engine2.update(_pinch_obs(ms, ratio))
         self.assertTrue(engine2.active)
-        spike_ev = engine2.update(_pinch_obs(54, 0.38))
+        spike_ev = engine2.update(_pinch_obs(54, 0.34))
         self.assertEqual([e.kind for e in spike_ev], ["point"])
         self.assertTrue(engine2.active)
         recover_ev = engine2.update(_pinch_obs(70, 0.19))
@@ -116,10 +116,10 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         self.assertTrue(engine2.active)
 
         # 3. Two consecutive fast-opening frames cut cleanly below hard end threshold
-        ev_open1 = engine2.update(_pinch_obs(86, 0.366))
+        ev_open1 = engine2.update(_pinch_obs(86, 0.333))
         self.assertEqual([e.kind for e in ev_open1], ["point"])
         self.assertTrue(engine2.active)
-        ev_open2 = engine2.update(_pinch_obs(102, 0.394))
+        ev_open2 = engine2.update(_pinch_obs(102, 0.359))
         self.assertEqual([e.kind for e in ev_open2], ["end"])
         self.assertTrue(ev_open2[0].opening)
         self.assertFalse(engine2.active)
@@ -270,19 +270,21 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         engine.update(_dip_obs(40, 0.02))
         self.assertTrue(engine.active)
 
-        # Roll thumb onto index DIP pad: d(4,8)/palm = 0.42 (>= 0.40), while d_seg ~ 0.12
+        # Medium thumb-on-DIP posture with tip_ratio < pinch_end (0.34 < 0.36) preserves stroke,
+        # while clearly separated fingertips (tip_ratio = 0.42 >= 0.36) cuts within 2 frames even if hold_distance is small.
         for ms in (70, 100, 130):
-            ev = engine.update(_dip_obs(ms, thumb_y_offset=0.06, thumb_dx=0.06))
+            ev = engine.update(_dip_obs(ms, thumb_y_offset=0.055, thumb_dx=0.04))
             self.assertEqual([e.kind for e in ev], ["point"])
             self.assertTrue(engine.active)
 
-        # Open hand deliberately and verify inactive hand with extended index (iExt ~1.38)
-        # and tip-to-tip ratio 0.38 does NOT falsely start drawing
-        end_ev = engine.update(_dip_obs(160, thumb_y_offset=0.14))
-        self.assertEqual([e.kind for e in end_ev], ["end"])
+        dip_cut = []
+        dip_cut.extend(engine.update(_dip_obs(160, thumb_y_offset=0.06, thumb_dx=0.06)))
+        dip_cut.extend(engine.update(_dip_obs(190, thumb_y_offset=0.06, thumb_dx=0.06)))
+        self.assertEqual([e.kind for e in dip_cut], ["end"])
         self.assertFalse(engine.active)
 
-        for ms in (190, 220, 250):
+        # Inactive hand with extended index (iExt ~1.38) and tip-to-tip ratio 0.38 does NOT falsely start drawing
+        for ms in (220, 250, 280):
             ev = engine.update(_dip_obs(ms, thumb_y_offset=0.076, index_tip_dy=0.36))
             self.assertEqual(ev, ())
             self.assertFalse(engine.active)
@@ -305,15 +307,14 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         engine.update(_palm_obs(40, 0.20, 0.04))
         self.assertTrue(engine.active)
 
-        # Sudden wrist foreshortening shrinks palm 0.20 -> 0.134 for 4 frames while tip_gap=0.056
-        # (raw d/palm = 0.418 >= 0.40, yet active palm stabilization keeps stroke unbroken)
+        # Moderate wrist foreshortening shrinks palm 0.20 -> 0.165 while tip_gap=0.056 (tip_ratio = 0.339 < 0.36)
         for ms in (70, 100, 130, 160):
-            ev = engine.update(_palm_obs(ms, 0.134, 0.056))
+            ev = engine.update(_palm_obs(ms, 0.165, 0.056))
             self.assertEqual([e.kind for e in ev], ["point"])
             self.assertTrue(engine.active)
 
         # Genuine opening cuts cleanly
-        end_ev = engine.update(_palm_obs(190, 0.134, 0.12))
+        end_ev = engine.update(_palm_obs(190, 0.165, 0.12))
         self.assertEqual([e.kind for e in end_ev], ["end"])
         self.assertFalse(engine.active)
 
@@ -323,19 +324,18 @@ class FastReleaseAndDepthTests(unittest.TestCase):
             engine.update(_pinch_obs(ms, ratio))
         self.assertTrue(engine.active)
 
-        # Multi-frame borderline spike that is already closing back (dr <= -0.004)
-        for ms, ratio in ((70, 0.45), (100, 0.43), (130, 0.405)):
-            self.assertEqual(engine.update(_pinch_obs(ms, ratio)), ())
-            self.assertTrue(engine.active)
+        # Single-frame borderline spike that drops right back below release threshold recovers
+        self.assertEqual(engine.update(_pinch_obs(70, 0.41)), ())
+        self.assertTrue(engine.active)
 
-        resume_ev = engine.update(_pinch_obs(160, 0.20))
+        resume_ev = engine.update(_pinch_obs(100, 0.20))
         self.assertEqual([e.kind for e in resume_ev], ["point"])
         self.assertTrue(engine.active)
 
-        # Steady/increasing borderline opening still cuts on the 2nd borderline frame
-        self.assertEqual(engine.update(_pinch_obs(190, 0.41)), ())
+        # Two consecutive frames >= pinch_end ALWAYS cut cleanly on the 2nd frame
+        self.assertEqual(engine.update(_pinch_obs(130, 0.38)), ())
         self.assertTrue(engine.active)
-        end_ev = engine.update(_pinch_obs(220, 0.42))
+        end_ev = engine.update(_pinch_obs(160, 0.375))
         self.assertEqual([e.kind for e in end_ev], ["end"])
         self.assertFalse(engine.active)
 
@@ -707,7 +707,7 @@ class FastReleaseAndDepthTests(unittest.TestCase):
         self.assertIsNotNone(ratio_3d)
         self.assertGreater(ratio_3d, 0.50)
 
-        engine = GestureEngine()
+        engine = GestureEngine(z_weight=0.38)
         for ms, z in ((0, 0.16), (10, 0.0), (38, 0.0)):
             engine.update(_pinch_obs(ms, 0.0, z_diff=z))
         self.assertTrue(engine.active)
@@ -747,7 +747,7 @@ class FastReleaseAndDepthTests(unittest.TestCase):
             model = Path(directory) / "hand_landmarker.task"
             model.write_bytes(b"mock")
             with patch.dict(sys.modules, {"cv2": fake_cv, "mediapipe": fake_mp}):
-                with HandTrackingEngine(model) as tracker:
+                with HandTrackingEngine(model, onset_confirm_frames=1) as tracker:
                     obs, _ = tracker.detect(SimpleNamespace(ndim=3, shape=(240, 320, 3), size=1), 1000, 320)
         self.assertEqual(len(obs.depths), 21)
         self.assertAlmostEqual(obs.depths[4], -0.08)
@@ -862,8 +862,8 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
             "pinch_start": DEFAULT_PINCH_START,
             "pinch_end": DEFAULT_PINCH_END,
             "sensitivity": 1.0,
-            "min_cutoff": 1.85,
-            "beta": 0.015,
+            "min_cutoff": 1.20,
+            "beta": 0.045,
             "mirror": True,
             "gesture_mode": "pinch",
             "input_mode": "hybrid",
@@ -928,6 +928,12 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
             cfg = Path(directory) / "geoair_settings.json"
             w1 = MainWindow(auto_scan=False, settings_path=cfg)
             try:
+                w1.pinch_start_spin.setValue(0.32)
+                w1.pinch_end_spin.setValue(0.43)
+                w1.z_weight_spin.setValue(0.0)
+                self.assertEqual(w1.gesture.thresholds, (0.32, 0.43))
+                self.assertAlmostEqual(w1.gesture.z_weight, 0.0, places=4)
+
                 w1.pinch_start_spin.setValue(0.24)
                 w1.pinch_end_spin.setValue(0.35)
                 self.assertEqual(w1.gesture.thresholds, (0.24, 0.35))
@@ -1030,6 +1036,136 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
         finally:
             window.close()
 
+    def test_open_palm_and_palm_eraser_block_floating_ui_dwell_and_click_for_600ms(self):
+        from time import perf_counter_ns
+        from geoair.camera import Camera
+        from geoair.geometry import Fit
+        from geoair.toolbar import DWELL_NS
+        from geoair.ui import MainWindow, PALM_UI_LOCK_NS
+
+        class FakeMailbox:
+            def __init__(self):
+                self.items = []
+
+            def publish(self, obs):
+                self.items.append(obs)
+
+            def drain(self):
+                out = tuple(self.items)
+                self.items.clear()
+                return out, 0
+
+        class FakeFrames:
+            def peek(self):
+                return None
+
+        class FakePipeline:
+            def __init__(self, camera, *_):
+                self.camera = camera
+                self.alive = True
+                self.frames = FakeFrames()
+                self.output = FakeMailbox()
+
+            def start(self):
+                self.alive = True
+
+            def status(self):
+                return None, None
+
+            def shutdown(self):
+                self.alive = False
+
+            def join(self, _):
+                return True
+
+        def open_palm_over(ms: int, norm_xy: tuple[float, float]) -> HandObservation:
+            cx, cy = norm_xy
+            # Place landmark 8 & 9 near norm_xy with all 5 fingers clearly open (is_open_palm=True)
+            pts = [(cx, cy)] * 21
+            pts[0] = (cx, min(0.95, cy + 0.30))
+            pts[5] = (max(0.05, cx - 0.04), cy + 0.12)
+            pts[9] = (cx, min(0.90, cy + 0.10))  # palm = 0.20
+            pts[13] = (min(0.95, cx + 0.03), cy + 0.12)
+            pts[17] = (min(0.95, cx + 0.06), cy + 0.13)
+            pts[2] = (max(0.04, cx - 0.06), cy + 0.22)
+            pts[3] = (max(0.03, cx - 0.09), cy + 0.18)
+            pts[4] = (max(0.02, cx - 0.12), cy + 0.12)
+            pts[6], pts[7], pts[8] = (cx - 0.02, cy + 0.05), (cx - 0.01, cy + 0.02), (cx, cy)
+            pts[10], pts[11], pts[12] = (cx + 0.01, cy + 0.04), (cx + 0.01, cy + 0.01), (cx + 0.01, cy - 0.02)
+            pts[14], pts[15], pts[16] = (cx + 0.035, cy + 0.05), (cx + 0.035, cy + 0.02), (cx + 0.035, cy - 0.01)
+            pts[18], pts[19], pts[20] = (cx + 0.06, cy + 0.07), (cx + 0.06, cy + 0.04), (cx + 0.06, cy + 0.01)
+            return HandObservation(ms * 1_000_000, BOARD_SIZE, tuple(pts))
+
+        window = MainWindow(pipeline_factory=FakePipeline, auto_scan=False, settings_path=None)
+        try:
+            window.resize(1280, 760)
+            window.show()
+            window._dismiss_onboarding_card()
+            self.app.processEvents()
+            window.camera_select.addItem("Test", Camera(0, "DSHOW"))
+            window._start_camera()
+            window.palm_eraser_check.setChecked(True)
+
+            btn = window.header_clear_btn
+            clicks = []
+            btn.clicked.connect(lambda: clicks.append(True))
+
+            # Map floating header_clear_btn center into normalized camera coordinates
+            btn_root_pt = btn.mapTo(window._root, btn.rect().center())
+            board_pos = window.board.mapFrom(window._root, btn_root_pt)
+            bx = float(board_pos.x()) * BOARD_SIZE[0] / max(1, window.board.width())
+            by = float(board_pos.y()) * BOARD_SIZE[1] / max(1, window.board.height())
+            fit = Fit.cover(BOARD_SIZE, BOARD_SIZE)
+            norm_btn = fit.unproject((bx, by), mirror=window.gesture.mirror)
+
+            base_ns = perf_counter_ns() + 100_000_000
+            t_ms = base_ns // 1_000_000
+
+            # 1) Five open fingers over header_clear_btn (even across > DWELL_NS) MUST block hover/dwell/click
+            dwell_ms = DWELL_NS // 1_000_000
+            for step_ms in (0, 100, 200, 300, 420, 540, 660, dwell_ms + 150):
+                cur_ns = (t_ms + step_ms) * 1_000_000
+                window.session.output.publish(open_palm_over(t_ms + step_ms, norm_btn))
+                with patch("geoair.ui.perf_counter_ns", return_value=cur_ns):
+                    window._tick()
+                self.assertEqual(window.board.air_dwell_progress, 0.0)
+            self.assertTrue(window.gesture.palm_erasing)
+            self.assertEqual(clicks, [])
+
+            # 2) Close palm eraser by switching to closed/relaxed hand over the same button;
+            # within 600 ms lockout window, dwell AND pinch begin over button MUST remain blocked!
+            t_end_ms = t_ms + dwell_ms + 200
+            for k in range(3):
+                cur_ms = t_end_ms + k * 40
+                cur_ns = cur_ms * 1_000_000
+                window.session.output.publish(_pinch_obs(cur_ms, 0.65, x=norm_btn[0], y=max(0.02, norm_btn[1])))
+                with patch("geoair.ui.perf_counter_ns", return_value=cur_ns):
+                    window._tick()
+            self.assertFalse(window.gesture.palm_erasing)
+
+            # Hover + pinch begin inside 600 ms post-eraser lockout -> zero clicks
+            for k in range(1, 5):
+                cur_ms = t_end_ms + 80 + k * 100  # up to +480 ms < 600 ms
+                self.assertLess(cur_ms * 1_000_000, window._palm_ui_lock_until_ns)
+                ratio = 0.65 if k < 3 else 0.15
+                window.session.output.publish(_pinch_obs(cur_ms, ratio, x=norm_btn[0], y=max(0.02, norm_btn[1])))
+                with patch("geoair.ui.perf_counter_ns", return_value=cur_ms * 1_000_000):
+                    window._tick()
+                self.assertEqual(window.board.air_dwell_progress, 0.0)
+            self.assertEqual(clicks, [])
+
+            # After 600 ms lockout expires, normal dwell without open palm clicks once
+            after_lock_ms = (window._palm_ui_lock_until_ns // 1_000_000) + 50
+            for step_ms in (0, 150, 300, 450, dwell_ms + 30):
+                cur_ms = after_lock_ms + step_ms
+                window.session.output.publish(_pinch_obs(cur_ms, 0.65, x=norm_btn[0], y=max(0.02, norm_btn[1])))
+                with patch("geoair.ui.perf_counter_ns", return_value=cur_ms * 1_000_000):
+                    window._tick()
+            self.assertEqual(len(clicks), 1)
+            self.assertGreaterEqual(PALM_UI_LOCK_NS, 600_000_000)
+        finally:
+            window.close()
+
     def test_developer_debug_cursors_only_render_when_developer_mode_open(self):
         from PySide6.QtGui import QColor, QImage, QPainter
         from geoair.ui import MainWindow
@@ -1126,19 +1262,74 @@ class ImprovedTrackingEngineTests(unittest.TestCase):
         from geoair.gestures import PinchCalibrator
         cal = PinchCalibrator(samples_per_stage=8, z_weight=0.20)
         self.assertEqual(cal.stage, "open")
-        for i in range(8):
+        # 3 stability warm-up frames + 8 open samples
+        for i in range(11):
             res = cal.feed(_pinch_obs(i * 30, 0.75))
             self.assertIsNone(res)
         self.assertEqual(cal.stage, "pinch")
         result = None
-        for i in range(8):
-            result = cal.feed(_pinch_obs(300 + i * 30, 0.22))
+        # Wait past the 3-second transition delay, then 3 stability warm-up + 8 pinch samples
+        for i in range(11):
+            result = cal.feed(_pinch_obs(3500 + i * 30, 0.22))
         self.assertEqual(cal.stage, "done")
         self.assertIsNotNone(result)
         start, end = result
         self.assertGreaterEqual(start, 0.16)
-        self.assertLessEqual(start, 0.44)
+        self.assertLessEqual(start, 0.40)
         self.assertGreaterEqual(end, start + 0.09)
+
+    def test_pinch_calibrator_waits_for_transition_pause_and_stable_closed_pinch(self):
+        from geoair.gestures import PinchCalibrator
+
+        cal = PinchCalibrator(samples_per_stage=8, z_weight=0.20)
+        # Moving ratios during open stage MUST NOT be collected (delta > 0.035)
+        t_ms = 0
+        for r in (0.80, 0.65, 0.55, 0.72, 0.50):
+            cal.feed(_pinch_obs(t_ms, r))
+            t_ms += 30
+        self.assertEqual(len(cal.open_samples), 0)
+
+        # Stationary open hand stabilizes after 3 frames and completes open stage
+        for _ in range(11):
+            cal.feed(_pinch_obs(t_ms, 0.76))
+            t_ms += 30
+        self.assertEqual(cal.stage, "pinch")
+        self.assertGreater(cal.pinch_pause_remaining_s, 2.5)
+
+        # Even closed-pinch frames during the 3-second transition pause MUST NOT be collected
+        entered_ms = t_ms - 30
+        while t_ms < entered_ms + 2900:
+            cal.feed(_pinch_obs(t_ms, 0.18))
+            t_ms += 250
+        self.assertEqual(len(cal.pinch_samples), 0)
+
+        # After the 3s pause: moving hand from open toward partial pinch (0.80 -> 0.65 -> 0.55)
+        # or holding partial pinch (0.48) MUST NOT collect any samples
+        t_ms = entered_ms + 3100
+        for r in (0.80, 0.65, 0.55, 0.48, 0.48, 0.48, 0.48):
+            cal.feed(_pinch_obs(t_ms, r))
+            t_ms += 30
+        self.assertEqual(len(cal.pinch_samples), 0)
+        self.assertEqual(cal.stage, "pinch")
+
+        # True full closed pinch moving 0.25 -> 0.21 -> 0.19 then holding steady ~0.18-0.21
+        for r in (0.30, 0.24, 0.19):
+            cal.feed(_pinch_obs(t_ms, r))
+            t_ms += 30
+        self.assertEqual(len(cal.pinch_samples), 0)
+
+        result = None
+        for idx in range(11):
+            r = 0.19 if idx < 8 else 0.21
+            result = cal.feed(_pinch_obs(t_ms, r))
+            t_ms += 30
+        self.assertEqual(cal.stage, "done")
+        self.assertIsNotNone(result)
+        start, end = result
+        self.assertGreaterEqual(start, 0.16)
+        self.assertLessEqual(start, 0.38)
+        self.assertGreaterEqual(end, start + 0.09)
+        self.assertLessEqual(end, 0.52)
 
     def test_smoothing_presets_and_open_palm(self):
         from geoair.filtering import SMOOTHING_PRESETS
@@ -1186,4 +1377,107 @@ class ImprovedTrackingEngineTests(unittest.TestCase):
             end_events.extend(engine.update(_pinch_obs(200 + i * 30, 0.65)))
         self.assertFalse(engine.palm_erasing)
         self.assertTrue(any(e.kind == "end" and e.eraser for e in end_events))
+
+    def test_pinch_release_with_custom_thresholds_and_open_palm_never_sticks(self):
+        def make_open_palm_obs(ms: int, dx: float = 0.0) -> HandObservation:
+            pts = [(0.5 + dx, 0.5)] * 21
+            pts[0] = (0.5 + dx, 0.80)
+            pts[9] = (0.5 + dx, 0.50)
+            pts[5] = (0.42 + dx, 0.52)
+            pts[17] = (0.58 + dx, 0.54)
+            pts[3] = (0.38 + dx, 0.64)
+            pts[4] = (0.28 + dx, 0.52)
+            pts[6], pts[8] = (0.42 + dx, 0.36), (0.42 + dx, 0.20)
+            pts[10], pts[12] = (0.50 + dx, 0.34), (0.50 + dx, 0.18)
+            pts[14], pts[16] = (0.56 + dx, 0.36), (0.56 + dx, 0.22)
+            pts[18], pts[20] = (0.62 + dx, 0.42), (0.64 + dx, 0.30)
+            return HandObservation(ms * 1_000_000, BOARD_SIZE, tuple(pts))
+
+        for palm_eraser_enabled in (False, True):
+            with self.subTest(palm_eraser=palm_eraser_enabled):
+                engine = GestureEngine(
+                    mirror=False,
+                    pinch_start=0.32,
+                    pinch_end=0.43,
+                    z_weight=0.0,
+                    palm_eraser=palm_eraser_enabled,
+                )
+                self.assertEqual(engine.thresholds, (0.32, 0.43))
+
+                # 1) Start stroke, then separate fingers to ratio=0.50 while moving -> MUST end within 2 frames
+                engine.update(_pinch_obs(0, 0.70, x=0.30))
+                engine.update(_pinch_obs(20, 0.22, x=0.30))
+                engine.update(_pinch_obs(55, 0.22, x=0.31))
+                self.assertTrue(engine.active)
+
+                rel_events = []
+                rel_events.extend(engine.update(_pinch_obs(90, 0.50, x=0.34)))
+                rel_events.extend(engine.update(_pinch_obs(125, 0.495, x=0.37)))
+                self.assertTrue(any(e.kind == "end" and not e.eraser for e in rel_events))
+                self.assertFalse(engine.active)
+
+                # 2) Start stroke again, then wide open ratio=0.75 -> MUST end on 1st frame
+                engine.update(_pinch_obs(220, 0.65, x=0.40))
+                engine.update(_pinch_obs(250, 0.20, x=0.40))
+                engine.update(_pinch_obs(290, 0.20, x=0.41))
+                self.assertTrue(engine.active)
+
+                wide_events = engine.update(_pinch_obs(325, 0.75, x=0.43))
+                self.assertEqual([e.kind for e in wide_events], ["end"])
+                self.assertFalse(engine.active)
+
+                # 3) Start stroke again, then open all 5 fingers (is_open_palm) -> MUST end on 1st frame
+                # and never emit pen point events while hand stays open
+                engine.update(_pinch_obs(420, 0.65, x=0.45))
+                engine.update(_pinch_obs(450, 0.20, x=0.45))
+                engine.update(_pinch_obs(490, 0.20, x=0.46))
+                self.assertTrue(engine.active)
+
+                open_ev_1 = engine.update(make_open_palm_obs(525, dx=0.0))
+                self.assertTrue(any(e.kind == "end" and not e.eraser for e in open_ev_1))
+                self.assertFalse(engine.active)
+                for step_i in range(1, 4):
+                    follow_ev = engine.update(make_open_palm_obs(525 + step_i * 33, dx=step_i * 0.02))
+                    self.assertFalse(any(e.kind == "point" and not e.eraser for e in follow_ev))
+                    self.assertFalse(engine.active)
+
+    def test_slow_finger_separation_cuts_within_two_frames_using_tip_ratio_even_with_low_hold_distance(self):
+        w, h = BOARD_SIZE
+        aspect = w / h
+
+        def slow_sep_obs(ms: int, tip_ratio_target: float, keep_low_hold: bool = True, x: float = 0.45):
+            palm = 0.20
+            pts = [(x, 0.6)] * 21
+            pts[0] = (x, 0.70)
+            pts[9] = (x, 0.50)  # palm = 0.20
+            pts[5] = (x - 0.04 / aspect, 0.50)
+            pts[6] = (x - 0.04 / aspect, 0.44)
+            pts[8] = (x - 0.04 / aspect, 0.38)
+            pts[7] = (x - 0.04 / aspect, 0.41)
+            if keep_low_hold:
+                # Thumb pulls down slightly toward DIP pad (7) while tips separate (4<->8 = tip_ratio_target * palm)
+                tip_gap = tip_ratio_target * palm
+                pts[4] = (x - 0.04 / aspect + (0.60 * tip_gap) / aspect, 0.38 + 0.80 * tip_gap)
+            else:
+                pts[4] = (x - 0.04 / aspect + (tip_ratio_target * palm) / aspect, 0.38)
+            return HandObservation(ms * 1_000_000, BOARD_SIZE, tuple(pts))
+
+        engine = GestureEngine(mirror=False)
+        self.assertEqual(engine.thresholds, (0.28, 0.36))
+        engine.update(slow_sep_obs(0, 0.70, keep_low_hold=False))
+        engine.update(slow_sep_obs(10, 0.22, keep_low_hold=False))
+        engine.update(slow_sep_obs(40, 0.22, keep_low_hold=False))
+        self.assertTrue(engine.active)
+
+        # Slowly separating: 0.25 -> 0.32 -> 0.37 -> 0.39 even while hold_distance stays low (< 0.36)
+        engine.update(slow_sep_obs(65, 0.25, keep_low_hold=True))
+        ev_32 = engine.update(slow_sep_obs(90, 0.32, keep_low_hold=True))
+        self.assertEqual([e.kind for e in ev_32], ["point"])
+        self.assertTrue(engine.active)
+
+        release_evs = []
+        release_evs.extend(engine.update(slow_sep_obs(150, 0.37, keep_low_hold=True)))
+        release_evs.extend(engine.update(slow_sep_obs(210, 0.39, keep_low_hold=True)))
+        self.assertEqual([e.kind for e in release_evs], ["end"])
+        self.assertFalse(engine.active)
 

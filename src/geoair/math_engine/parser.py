@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import math
 import re
 
 import sympy as sp
@@ -75,12 +76,20 @@ _SAFE_GLOBALS: dict[str, object] = {
     "Float": sp.Float,
     "Rational": sp.Rational,
     "Symbol": sp.Symbol,
+    "Add": sp.Add,
+    "Mul": sp.Mul,
+    "Pow": sp.Pow,
 }
 
 _TRANSFORMATIONS = standard_transformations + (
     implicit_multiplication_application,
     convert_xor,
 )
+
+MAX_EQUATION_LENGTH = 200
+MAX_CONSTANT_EXPONENT = 300.0
+MAX_EXPR_NODES = 120
+_INVALID_VALUES = (sp.zoo, sp.oo, -sp.oo, sp.nan)
 
 
 def _read_braced(text: str, pos: int) -> tuple[str, int] | None:
@@ -163,6 +172,8 @@ def _normalize_equation(raw: str) -> str:
     text = raw.strip()
     if not text:
         raise EquationParseError("Lütfen bir denklem girin.")
+    if len(text) > MAX_EQUATION_LENGTH:
+        raise EquationParseError(f"Denklem çok uzun (en fazla {MAX_EQUATION_LENGTH} karakter).")
 
     lowered = text.lower()
     for token in _FORBIDDEN_PATTERNS:
@@ -215,22 +226,74 @@ def _normalize_equation(raw: str) -> str:
     return text
 
 
+def _validate_unevaluated_expr(expr: object) -> sp.Expr:
+    if not isinstance(expr, sp.Expr):
+        raise EquationParseError("Geçersiz matematiksel ifade.")
+    node_count = 0
+    for node in sp.postorder_traversal(expr):
+        node_count += 1
+        if node_count > MAX_EXPR_NODES:
+            raise EquationParseError("İfade çok karmaşık.")
+        if isinstance(node, sp.Pow):
+            base, exp = node.args
+            if not exp.free_symbols:
+                try:
+                    exp_c = complex(exp.evalf(15))
+                except (OverflowError, ValueError, TypeError) as error:
+                    raise EquationParseError("Üs değeri çok büyük veya geçersiz.") from error
+                if not (math.isfinite(exp_c.real) and math.isfinite(exp_c.imag)) or abs(exp_c) > MAX_CONSTANT_EXPONENT:
+                    raise EquationParseError("Üs değeri çok büyük; hesaplama sınırını aşıyor.")
+                if not base.free_symbols:
+                    try:
+                        base_c = complex(base.evalf(15))
+                    except (OverflowError, ValueError, TypeError) as error:
+                        raise EquationParseError("Taban değeri çok büyük veya geçersiz.") from error
+                    if not (math.isfinite(base_c.real) and math.isfinite(base_c.imag)):
+                        raise EquationParseError("Üs işlemi sayısal sınırı aşıyor.")
+                    mag = abs(base_c)
+                    if mag > 1.0 and abs(exp_c) * math.log10(mag) > 308.0:
+                        raise EquationParseError("Üs işlemi sayısal sınırı aşıyor.")
+    return expr
+
+
+def _validate_evaluated_expr(expr: object) -> sp.Expr:
+    if not isinstance(expr, sp.Expr):
+        raise EquationParseError("Geçersiz matematiksel ifade.")
+    if expr.has(*_INVALID_VALUES):
+        raise EquationParseError("İfade tanımsız veya sonsuz değer üretiyor.")
+    return expr
+
+
+def _parse_safe(normalized: str, local_dict: dict[str, object], *, evaluate: bool = True) -> sp.Expr:
+    uneval = parse_expr(
+        normalized,
+        local_dict=local_dict,
+        global_dict=_SAFE_GLOBALS,
+        transformations=_TRANSFORMATIONS,
+        evaluate=False,
+    )
+    _validate_unevaluated_expr(uneval)
+    if not evaluate:
+        return uneval
+    expr = parse_expr(
+        normalized,
+        local_dict=local_dict,
+        global_dict=_SAFE_GLOBALS,
+        transformations=_TRANSFORMATIONS,
+        evaluate=True,
+    )
+    return _validate_evaluated_expr(expr)
+
+
 def parse_equation(raw: str) -> ParsedEquation:
     """Safely parse mathematical expressions / LaTeX strings into a SymPy expression over x."""
     normalized = _normalize_equation(raw)
     try:
-        expr = parse_expr(
-            normalized,
-            local_dict=_SAFE_LOCALS,
-            global_dict=_SAFE_GLOBALS,
-            transformations=_TRANSFORMATIONS,
-            evaluate=True,
-        )
+        expr = _parse_safe(normalized, _SAFE_LOCALS, evaluate=True)
+    except EquationParseError:
+        raise
     except Exception as error:
         raise EquationParseError(f"Denklem ayrıştırılamadı: {error}") from error
-
-    if not isinstance(expr, sp.Basic):
-        raise EquationParseError("Geçersiz matematiksel ifade.")
 
     extra = expr.free_symbols - {_X}
     if extra:
@@ -271,16 +334,8 @@ def detect_parameters(raw: str) -> tuple[str, ...]:
     """Return sorted parameter names (subset of a, b, c, k, m) used in raw expression."""
     try:
         normalized = _normalize_equation(raw)
-        expr = parse_expr(
-            normalized,
-            local_dict=_PARAM_LOCALS,
-            global_dict=_SAFE_GLOBALS,
-            transformations=_TRANSFORMATIONS,
-            evaluate=True,
-        )
+        expr = _parse_safe(normalized, _PARAM_LOCALS, evaluate=False)
     except Exception:
-        return ()
-    if not isinstance(expr, sp.Basic):
         return ()
     used = {sym.name for sym in expr.free_symbols if sym.name in _PARAM_SYMBOLS}
     return tuple(p for p in PARAM_NAMES if p in used)
@@ -293,18 +348,11 @@ def parse_parametric_equation(
     """Parse an equation optionally containing live slider parameters (a, b, c, k, m)."""
     normalized = _normalize_equation(raw)
     try:
-        expr = parse_expr(
-            normalized,
-            local_dict=_PARAM_LOCALS,
-            global_dict=_SAFE_GLOBALS,
-            transformations=_TRANSFORMATIONS,
-            evaluate=True,
-        )
+        expr = _parse_safe(normalized, _PARAM_LOCALS, evaluate=True)
+    except EquationParseError:
+        raise
     except Exception as error:
         raise EquationParseError(f"Denklem ayrıştırılamadı: {error}") from error
-
-    if not isinstance(expr, sp.Basic):
-        raise EquationParseError("Geçersiz matematiksel ifade.")
 
     allowed = {_X, *_PARAM_SYMBOLS.values()}
     extra = expr.free_symbols - allowed
@@ -319,6 +367,11 @@ def parse_parametric_equation(
             _PARAM_SYMBOLS[p]: sp.Float(vals.get(p, 1.0 if p in ("a", "k", "m") else 0.0))
             for p in used_params
         }
-        expr = expr.subs(subs_map)
+        try:
+            expr = _validate_evaluated_expr(expr.subs(subs_map))
+        except EquationParseError:
+            raise
+        except Exception as error:
+            raise EquationParseError(f"Parametre değeri geçersiz: {error}") from error
 
     return ParsedEquation(raw=raw.strip(), normalized=normalized, expr=expr, variable=_X), used_params

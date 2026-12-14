@@ -20,11 +20,13 @@ class BoardPage:
     redo_stack: deque["UndoAction"] = field(default_factory=deque)
     redo_weight: int = 0
     bg_image: Any = None
+    bg_image_path: str | None = None
     bg_image_rect: Any = None
     bg_image_scale: float = 1.0
     bg_image_opacity: float = 1.0
     guide: str = "grid"
     guide_scale: float = 1.0
+    show_unit_circle_angles: bool = True
     title: str = ""
 
 
@@ -57,11 +59,13 @@ class PageManager:
         page.redo_weight = drawing.redo_weight
         if board is not None:
             page.bg_image = board.bg_image
+            page.bg_image_path = getattr(board, "bg_image_path", None)
             page.bg_image_rect = board.bg_image_rect
             page.bg_image_scale = board.bg_image_scale
             page.bg_image_opacity = board.bg_image_opacity
             page.guide = board.guide
             page.guide_scale = board.guide_scale
+            page.show_unit_circle_angles = bool(getattr(board, "show_unit_circle_angles", True))
 
     def restore_to(self, index: int, drawing: "StrokeEngine", board: Any) -> None:
         """Load target page into live drawing & board without altering tool/color/width."""
@@ -83,6 +87,8 @@ class PageManager:
         drawing.revision += 1
         if board is not None:
             board.bg_image = page.bg_image
+            if hasattr(board, "bg_image_path"):
+                board.bg_image_path = page.bg_image_path
             board.bg_image_rect = page.bg_image_rect
             board.bg_image_scale = page.bg_image_scale
             board.bg_image_opacity = page.bg_image_opacity
@@ -96,6 +102,8 @@ class PageManager:
                 board._bg_base_size = None
             board.guide = page.guide
             board.guide_scale = page.guide_scale
+            if hasattr(board, "show_unit_circle_angles"):
+                board.show_unit_circle_angles = bool(page.show_unit_circle_angles)
             if hasattr(board, "clear_laser"):
                 board.clear_laser()
             board.update()
@@ -180,17 +188,37 @@ def render_pdf_to_qimages(pdf_path: str | Path, max_pages: int = 30) -> tuple[li
         import pypdfium2 as pdfium  # type: ignore
 
         doc = pdfium.PdfDocument(path_str)
-        images = []
-        n = min(len(doc), max_pages)
-        for i in range(n):
-            page = doc[i]
-            bitmap = page.render(scale=1.75)
-            pil_img = bitmap.to_pil().convert("RGBA")
-            w, h = pil_img.size
-            raw = pil_img.tobytes("raw", "RGBA")
-            qimg = QImage(raw, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
-            images.append(qimg)
-        return images, None
+        try:
+            images = []
+            n = min(len(doc), max_pages)
+            for i in range(n):
+                page = None
+                bitmap = None
+                pil_raw = None
+                pil_img = None
+                try:
+                    page = doc[i]
+                    bitmap = page.render(scale=1.75)
+                    pil_raw = bitmap.to_pil()
+                    pil_img = pil_raw.convert("RGBA")
+                    w, h = pil_img.size
+                    raw = pil_img.tobytes("raw", "RGBA")
+                    qimg = QImage(raw, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+                    images.append(qimg)
+                finally:
+                    for obj in (pil_img, pil_raw, bitmap, page):
+                        if obj is not None and hasattr(obj, "close"):
+                            try:
+                                obj.close()
+                            except Exception:
+                                pass
+            return images, None
+        finally:
+            if hasattr(doc, "close"):
+                try:
+                    doc.close()
+                except Exception:
+                    pass
     except ImportError:
         pass
     except Exception as exc:
@@ -200,14 +228,14 @@ def render_pdf_to_qimages(pdf_path: str | Path, max_pages: int = 30) -> tuple[li
     try:
         import fitz  # type: ignore
 
-        doc = fitz.open(path_str)
-        images = []
-        n = min(len(doc), max_pages)
-        for i in range(n):
-            pix = doc[i].get_pixmap(matrix=fitz.Matrix(1.75, 1.75), alpha=False)
-            qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
-            images.append(qimg)
-        return images, None
+        with fitz.open(path_str) as doc:
+            images = []
+            n = min(len(doc), max_pages)
+            for i in range(n):
+                pix = doc[i].get_pixmap(matrix=fitz.Matrix(1.75, 1.75), alpha=False)
+                qimg = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
+                images.append(qimg)
+            return images, None
     except ImportError:
         return [], "PDF içe aktarmak için 'pip install pypdfium2' kurabilir veya birden fazla PNG/JPG seçebilirsin."
     except Exception as exc:
@@ -461,18 +489,43 @@ def render_page_thumbnail(
             )
 
         for stroke in page.strokes:
+            if not stroke.samples:
+                continue
             shp = getattr(stroke, "shape", None)
             if shp == "text":
-                draw_text_stroke(painter, stroke)
+                draw_text_stroke(
+                    painter,
+                    getattr(stroke, "label", "") or "",
+                    stroke.samples[0].point,
+                    stroke.samples[-1].point,
+                    stroke.color,
+                    stroke.width,
+                )
             elif shp == "keypoint":
-                draw_keypoint_stroke(painter, stroke, light_background=light_theme)
+                draw_keypoint_stroke(
+                    painter,
+                    stroke.samples[0].point,
+                    getattr(stroke, "label", "") or "",
+                    stroke.color,
+                    light_background=light_theme,
+                )
             elif shp is not None:
-                draw_shape(painter, stroke)
+                draw_shape(
+                    painter,
+                    shp,
+                    stroke.samples[0].point,
+                    stroke.samples[-1].point,
+                    stroke.color,
+                    stroke.width,
+                    stroke.pen_type,
+                    stroke.samples,
+                    getattr(stroke, "angle", 0.0),
+                )
             else:
                 draw_samples(
                     painter,
                     stroke.samples,
-                    pen=pen_for(stroke.color, stroke.width, stroke.pen_type),
+                    pen=pen_for(stroke.color, stroke.width),
                     color=stroke.color,
                     width=stroke.width,
                     pen_type=stroke.pen_type,

@@ -34,11 +34,29 @@ class OneEuroFilter:
             return self.value
         dx = (point[0] - self.raw[0]) / dt
         dy = (point[1] - self.raw[1]) / dt
+        prev_vx, prev_vy = self.velocity
+        prev_speed = hypot(prev_vx, prev_vy)
+        inst_speed = hypot(dx, dy)
         alpha = self._alpha(self.derivative_cutoff, dt)
-        vx = self.velocity[0] + alpha * (dx - self.velocity[0])
-        vy = self.velocity[1] + alpha * (dy - self.velocity[1])
-        ax = self._alpha(self.min_cutoff + self.beta * abs(vx), dt)
-        ay = self._alpha(self.min_cutoff + self.beta * abs(vy), dt)
+        # Gently damp single-frame high-acceleration off-axis motion-blur spikes during fast
+        # writing without adding lag to slow/fine handwriting or smooth curves.
+        spike_damp = 1.0
+        if prev_speed >= 260.0 and inst_speed >= 260.0:
+            cos_dir = (dx * prev_vx + dy * prev_vy) / (inst_speed * prev_speed)
+            perp_speed = abs(dx * prev_vy - dy * prev_vx) / prev_speed
+            excess = 0.0
+            if perp_speed > 550.0:
+                excess = min(1.0, (perp_speed - 550.0) / 1100.0)
+            if cos_dir < 0.0:
+                excess = max(excess, min(1.0, -cos_dir))
+            if excess > 0.0:
+                spike_damp = 1.0 - 0.55 * excess
+        vel_alpha = alpha * spike_damp
+        vx = prev_vx + vel_alpha * (dx - prev_vx)
+        vy = prev_vy + vel_alpha * (dy - prev_vy)
+        # Use isotropic speed so X and Y experience equal phase lag on curved strokes.
+        speed = hypot(vx, vy)
+        ax = ay = self._alpha(self.min_cutoff + self.beta * speed, dt) * spike_damp
         if self.deadband > 0:
             dist = hypot(point[0] - self.value[0], point[1] - self.value[1])
             if 0.0 < dist < self.deadband:
@@ -52,9 +70,32 @@ class OneEuroFilter:
         self.time_ns = time_ns
         return self.value
 
+    def predict(
+        self,
+        time_ns: int,
+        damping: float = 0.65,
+        max_horizon_s: float = 0.10,
+        max_displacement: float = 160.0,
+    ) -> Point | None:
+        """Predict a damped short-horizon cursor position for brief motion-blur dropouts."""
+        if self.time_ns is None:
+            return None
+        dt = (time_ns - self.time_ns) * 1e-9
+        if dt <= 0:
+            return self.raw
+        dt_eff = min(dt, max_horizon_s)
+        dx = self.velocity[0] * dt_eff * damping
+        dy = self.velocity[1] * dt_eff * damping
+        disp = hypot(dx, dy)
+        if disp > max_displacement > 0.0:
+            scale = max_displacement / disp
+            dx *= scale
+            dy *= scale
+        return (self.raw[0] + dx, self.raw[1] + dy)
+
 SMOOTHING_PRESETS: dict[str, tuple[str, float, float]] = {
-    "balanced": ("Dengeli El Yazısı (Önerilen)", 1.20, 0.040),
-    "smooth": ("Ultra Pürüzsüz Kaligrafi", 0.75, 0.025),
-    "fast": ("Hızlı Tepki", 2.20, 0.050),
+    "balanced": ("Dengeli El Yazısı (Önerilen)", 1.20, 0.032),
+    "smooth": ("Ultra Pürüzsüz Kaligrafi", 0.75, 0.022),
+    "fast": ("Hızlı Tepki", 2.20, 0.045),
     "classic": ("Klasik GeoAir", 1.85, 0.015),
 }

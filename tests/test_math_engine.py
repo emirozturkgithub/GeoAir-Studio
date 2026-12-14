@@ -276,6 +276,7 @@ class MathAndPointerQtTests(unittest.TestCase):
                 window.close()
                 until(lambda: not window.findChildren(OcrWorker))
 
+    @unittest.skipUnless(find_spec("rapid_latex_ocr") is not None, "rapid_latex_ocr kurulu değil.")
     def test_offline_ocr_with_blocked_network(self):
         import inspect
         from pathlib import Path

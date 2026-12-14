@@ -1,7 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller single-file (.exe) build specification for GeoAir Studio."""
 
+from importlib.util import find_spec
 from pathlib import Path
+import sys
 from PyInstaller.utils.hooks import (
     collect_all,
     collect_data_files,
@@ -11,6 +13,8 @@ from PyInstaller.utils.hooks import (
 
 PROJECT_ROOT = Path(SPECPATH).resolve()
 SRC_DIR = PROJECT_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
 datas = [
     (str(PROJECT_ROOT / "assets" / "models" / "hand_landmarker.task"), "assets/models"),
@@ -26,7 +30,6 @@ if ocr_dir.is_dir():
 binaries = []
 hiddenimports = [
     "sympy.parsing.sympy_parser",
-    "matplotlib.backends.backend_agg",
 ]
 
 # Collect all GeoAir submodules cleanly
@@ -34,19 +37,28 @@ hiddenimports += collect_submodules("geoair")
 
 # Collect native libraries and data assets for MediaPipe, PyPDFium2, OpenCV, SoundDevice
 for pkg in ("mediapipe", "pypdfium2", "pypdfium2_raw"):
-    try:
-        pkg_datas, pkg_bins, pkg_hidden = collect_all(pkg)
-        datas += pkg_datas
-        binaries += pkg_bins
-        hiddenimports += pkg_hidden
-    except Exception:
-        pass
+    pkg_datas, pkg_bins, pkg_hidden = collect_all(pkg)
+    datas += pkg_datas
+    binaries += pkg_bins
+    hiddenimports += pkg_hidden
 
-for optional_pkg in ("_sounddevice_data", "rapid_latex_ocr"):
-    try:
-        datas += collect_data_files(optional_pkg)
-    except Exception:
-        pass
+if find_spec("sounddevice") is not None:
+    hiddenimports.append("sounddevice")
+if find_spec("_sounddevice_data") is not None:
+    datas += collect_data_files("_sounddevice_data")
+if find_spec("imageio_ffmpeg") is not None:
+    ff_datas, ff_bins, ff_hidden = collect_all("imageio_ffmpeg")
+    datas += ff_datas
+    binaries += ff_bins
+    hiddenimports += ff_hidden
+
+if find_spec("rapid_latex_ocr") is not None:
+    for ocr_pkg in ("rapid_latex_ocr", "onnxruntime"):
+        if find_spec(ocr_pkg) is not None:
+            pkg_datas, pkg_bins, pkg_hidden = collect_all(ocr_pkg)
+            datas += pkg_datas
+            binaries += pkg_bins
+            hiddenimports += pkg_hidden
 
 try:
     binaries += collect_dynamic_libs("cv2")

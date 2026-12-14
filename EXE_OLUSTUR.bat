@@ -28,6 +28,7 @@ echo.
 echo [2/3] GeoAirStudio.exe tek dosya olarak derleniyor...
 echo (Bu islem bilgisayar hizina gore 1-3 dakika surebilir.)
 echo.
+set "PYTHONPATH=%CD%\src"
 "%PYTHON_EXE%" -m PyInstaller --clean --noconfirm geoair.spec
 if errorlevel 1 goto :build_failed
 

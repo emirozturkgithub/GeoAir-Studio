@@ -64,6 +64,7 @@ def _serialize_stroke(stroke: Stroke) -> dict[str, Any]:
             else None
         ),
         "is_graph": bool(stroke.is_graph),
+        "graph_id": stroke.graph_id,
     }
 
 
@@ -87,6 +88,7 @@ def _deserialize_stroke(data: dict[str, Any]) -> Stroke:
         label=data.get("label"),
         label_point=(float(lp[0]), float(lp[1])) if lp is not None and len(lp) >= 2 else None,
         is_graph=bool(data.get("is_graph", False)),
+        graph_id=data.get("graph_id"),
     )
 
 

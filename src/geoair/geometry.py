@@ -3,6 +3,14 @@ from math import hypot, isfinite
 
 from .config import Point
 
+Point3D = tuple[float, float, float]
+
+# Pure V0.6-style 2D image-space pinch (with mild image-space z_weight);
+# 3D world_landmarks contribution is disabled to eliminate monocular Z-jitter.
+WORLD_PINCH_WEIGHT = 0.0
+WORLD_PINCH_MAX_DELTA = 0.0
+MIN_WORLD_PALM_M = 0.025
+
 
 @dataclass(frozen=True)
 class Fit:
@@ -43,6 +51,8 @@ class PinchMetrics:
     palm: float
     tip_distance: float
     hold_distance: float
+    world_tip_ratio: float | None = None
+    world_hold_ratio: float | None = None
 
 
 @dataclass(frozen=True)
@@ -75,11 +85,81 @@ def _iso_distance(
     return hypot(dx, dy)
 
 
+def _world_distance(world_landmarks: tuple[Point3D, ...], i: int, j: int) -> float:
+    a, b = world_landmarks[i], world_landmarks[j]
+    return hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _world_pinch_ratios(
+    world_landmarks: tuple[Point3D, ...],
+) -> tuple[float, float] | None:
+    """Compute metric 3D (tip_ratio, hold_ratio) from MediaPipe hand_world_landmarks."""
+    if len(world_landmarks) != 21:
+        return None
+    indices = (0, 4, 8, 9)
+    if not all(
+        len(world_landmarks[idx]) == 3 and all(isfinite(c) for c in world_landmarks[idx])
+        for idx in indices
+    ):
+        return None
+    world_palm = _world_distance(world_landmarks, 0, 9)
+    if all(
+        len(world_landmarks[idx]) == 3 and all(isfinite(c) for c in world_landmarks[idx])
+        for idx in (5, 17)
+    ):
+        world_palm = max(world_palm, _world_distance(world_landmarks, 5, 17) * 1.25)
+    if not isfinite(world_palm) or world_palm < MIN_WORLD_PALM_M:
+        return None
+
+    tip_dist = _world_distance(world_landmarks, 4, 8)
+    hold_dist = tip_dist
+    if all(
+        len(world_landmarks[idx]) == 3 and all(isfinite(c) for c in world_landmarks[idx])
+        for idx in (6, 7)
+    ):
+        d67 = _world_distance(world_landmarks, 6, 7)
+        d78 = _world_distance(world_landmarks, 7, 8)
+        d68 = _world_distance(world_landmarks, 6, 8)
+        i_ext = _world_distance(world_landmarks, 0, 8) / max(
+            _world_distance(world_landmarks, 0, 6), 1e-6
+        )
+        if (
+            0.02 * world_palm < d78 < 0.45 * world_palm
+            and (d67 + d78) <= 1.35 * max(d68, 1e-6)
+            and i_ext < 1.28
+        ):
+            ax, ay, az = world_landmarks[7]
+            bx, by, bz = world_landmarks[8]
+            px, py, pz = world_landmarks[4]
+            abx, aby, abz = bx - ax, by - ay, bz - az
+            seg_len_sq = abx * abx + aby * aby + abz * abz
+            t = (
+                max(
+                    0.0,
+                    min(
+                        1.0,
+                        ((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / seg_len_sq,
+                    ),
+                )
+                if seg_len_sq > 1e-12
+                else 1.0
+            )
+            d_seg = hypot(px - (ax + t * abx), py - (ay + t * aby), pz - (az + t * abz))
+            hold_dist = 0.5 * (tip_dist + d_seg)
+    return tip_dist / world_palm, hold_dist / world_palm
+
+
+def blend_pinch_ratio(ratio_2d: float, ratio_3d: float | None) -> float:
+    """Return the V0.6-style 2D pinch ratio without 3D world_landmarks contribution."""
+    return ratio_2d
+
+
 def pinch_metrics(
     landmarks: tuple[Point, ...],
     aspect: float,
     depths: tuple[float, ...] = (),
     z_weight: float = 0.38,
+    world_landmarks: tuple[Point3D, ...] = (),
 ) -> PinchMetrics | None:
     """Measure palm scale, thumb-index tip distance, and DIP-assisted hold distance."""
     if len(landmarks) != 21 or not isfinite(aspect) or aspect <= 0:
@@ -138,7 +218,13 @@ def pinch_metrics(
             )
             d_seg = hypot(px - (ax + t * abx), py - (ay + t * aby), pz - (az + t * abz))
             hold_distance = 0.5 * (tip_distance + d_seg)
-    return PinchMetrics(palm=palm, tip_distance=tip_distance, hold_distance=hold_distance)
+    return PinchMetrics(
+        palm=palm,
+        tip_distance=tip_distance,
+        hold_distance=hold_distance,
+        world_tip_ratio=None,
+        world_hold_ratio=None,
+    )
 
 
 def pinch_ratio(
@@ -146,9 +232,12 @@ def pinch_ratio(
     aspect: float,
     depths: tuple[float, ...] = (),
     z_weight: float = 0.38,
+    world_landmarks: tuple[Point3D, ...] = (),
 ) -> float | None:
     metrics = pinch_metrics(landmarks, aspect, depths, z_weight)
-    return None if metrics is None else metrics.tip_distance / metrics.palm
+    if metrics is None:
+        return None
+    return metrics.tip_distance / metrics.palm
 
 
 def finger_posture(
@@ -247,9 +336,10 @@ def is_fist(
     pinky_ext = d(0, 20) / max(d(0, 18), 1e-6)
 
     # Require all four fingertips genuinely curled well inside PIP joints so natural
-    # front-facing pencil-grip postures (ext ~0.93-1.05) are never misclassified as fists.
+    # front-facing / side-angled pencil-grip postures (arched index + curled other fingers)
+    # are never misclassified as closed fists.
     all_curled = (
-        index_ext < 0.92
+        index_ext < 0.88
         and middle_ext < 0.92
         and ring_ext < 0.92
         and pinky_ext < 0.92
@@ -257,11 +347,11 @@ def is_fist(
     if not all_curled:
         return False
     return (
-        d(5, 8) < 0.65 * palm
+        d(5, 8) < 0.55 * palm
         and d(9, 12) < 0.65 * palm
         and d(13, 16) < 0.65 * palm
         and d(17, 20) < 0.65 * palm
-        and d(0, 8) < 1.32 * palm
+        and d(0, 8) < 1.28 * palm
         and d(0, 12) < 1.32 * palm
         and d(0, 16) < 1.32 * palm
         and d(0, 20) < 1.32 * palm
@@ -319,4 +409,5 @@ def is_open_palm(
         and d(0, 16) / max(d(0, 14), 1e-6) >= 1.14
         and d(0, 20) / max(d(0, 18), 1e-6) >= 1.12
         and d(4, 5) / palm >= 0.45
+        and d(4, 8) / palm >= 0.45
     )

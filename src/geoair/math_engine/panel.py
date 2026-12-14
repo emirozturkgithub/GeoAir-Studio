@@ -1,4 +1,4 @@
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -181,12 +181,17 @@ class EquationPanel(QFrame):
         self.setFixedWidth(404)
         self._theme_id = "obsidian"
         self._entries: list[dict] = []
+        self._archived_entries: dict[str, dict] = {}
         self._next_index = 0
         self._entry_seq = 0
         self._active_param_entry_id: str | None = None
         self._param_value_labels: dict[str, QLabel] = {}
         self._selected_color: str | None = None  # None => Auto-cycle GeoGebra palette
         self._color_buttons: dict[str, QPushButton] = {}
+        self._validate_timer = QTimer(self)
+        self._validate_timer.setSingleShot(True)
+        self._validate_timer.setInterval(120)
+        self._validate_timer.timeout.connect(self._validate_current_input)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
@@ -564,6 +569,7 @@ class EquationPanel(QFrame):
         raw = text.strip()
         fn_name, _color = self.next_function_meta()
         if not raw:
+            self._validate_timer.stop()
             self.preview_label.setText(f"Önizleme: {fn_name} = x² − 4")
             self._set_badge("Hazır", "EqBadgeMuted")
             return
@@ -574,7 +580,12 @@ class EquationPanel(QFrame):
         else:
             pretty_full = pretty
         self.preview_label.setText(pretty_full)
+        self._validate_timer.start()
 
+    def _validate_current_input(self):
+        raw = self.input_edit.text().strip()
+        if not raw:
+            return
         params = detect_parameters(raw)
         try:
             if params:
@@ -632,6 +643,7 @@ class EquationPanel(QFrame):
         color: str,
         stroke_uids: list[str] | tuple[str, ...],
         params: dict[str, float] | None = None,
+        graph_id: str | None = None,
     ) -> str:
         self._entry_seq += 1
         entry_id = f"eq_{self._entry_seq}"
@@ -643,7 +655,10 @@ class EquationPanel(QFrame):
             "color": color,
             "stroke_uids": tuple(stroke_uids),
             "params": dict(params) if params else {},
+            "graph_id": graph_id,
         }
+        if graph_id:
+            self._archived_entries[graph_id] = dict(entry)
         self._entries.append(entry)
         self._next_index += 1
         if entry["params"]:
@@ -656,6 +671,7 @@ class EquationPanel(QFrame):
 
     def clear_plotted_entries(self):
         self._entries.clear()
+        self._archived_entries.clear()
         self._next_index = 0
         self._active_param_entry_id = None
         self._rebuild_param_sliders()
@@ -665,37 +681,72 @@ class EquationPanel(QFrame):
 
     def sync_from_strokes(self, strokes):
         """Keep the plotted-functions Algebra list in sync with active canvas strokes."""
-        live_by_uid = {s.uid: s for s in (strokes or ())}
+        live_list = list(strokes or ())
+        live_by_uid = {s.uid: s for s in live_list}
+        by_graph_id: dict[str, list] = {}
+        for s in live_list:
+            gid = getattr(s, "graph_id", None)
+            if gid:
+                by_graph_id.setdefault(gid, []).append(s)
+
         kept: list[dict] = []
         covered_uids: set = set()
         for entry in self._entries:
-            live_uids = tuple(u for u in entry["stroke_uids"] if u in live_by_uid)
-            if live_uids:
+            gid = entry.get("graph_id")
+            if gid and gid in by_graph_id:
+                group = by_graph_id[gid]
+                live_uids = tuple(s.uid for s in group)
+                lead = next((s for s in group if getattr(s, "shape", None) != "keypoint"), group[0])
+            else:
+                live_uids = tuple(u for u in entry["stroke_uids"] if u in live_by_uid)
+                lead = live_by_uid[live_uids[0]] if live_uids else None
+            if live_uids and lead is not None:
                 updated = dict(entry)
                 updated["stroke_uids"] = live_uids
-                updated["color"] = live_by_uid[live_uids[0]].color
+                updated["color"] = lead.color
                 kept.append(updated)
+                if gid:
+                    self._archived_entries[gid] = dict(updated)
                 covered_uids.update(live_uids)
+            elif gid:
+                self._archived_entries[gid] = dict(entry)
 
-        for s in (strokes or ()):
+        for s in live_list:
             if getattr(s, "shape", None) in ("text", "keypoint"):
                 continue
             lbl = getattr(s, "label", None)
             if lbl and s.uid not in covered_uids:
-                self._entry_seq += 1
-                fn_name = lbl.split("=")[0].strip() if "=" in lbl else "f(x)"
-                kept.append(
-                    {
+                gid = getattr(s, "graph_id", None)
+                if gid and gid in by_graph_id:
+                    group = by_graph_id[gid]
+                    group_uids = tuple(item.uid for item in group)
+                else:
+                    group_uids = (s.uid,)
+                archived = self._archived_entries.get(gid) if gid else None
+                if archived is not None:
+                    restored = dict(archived)
+                    restored["stroke_uids"] = group_uids
+                    restored["color"] = s.color
+                    restored["params"] = dict(archived.get("params") or {})
+                    kept.append(restored)
+                else:
+                    self._entry_seq += 1
+                    fn_name = lbl.split("=")[0].strip() if "=" in lbl else "f(x)"
+                    raw_rhs = lbl.split("=", 1)[1].strip() if "=" in lbl else lbl
+                    new_entry = {
                         "id": f"eq_{self._entry_seq}",
                         "fn_name": fn_name,
                         "pretty_expr": lbl,
-                        "raw_expr": lbl,
+                        "raw_expr": raw_rhs,
                         "color": s.color,
-                        "stroke_uids": (s.uid,),
+                        "stroke_uids": group_uids,
                         "params": {},
+                        "graph_id": gid,
                     }
-                )
-                covered_uids.add(s.uid)
+                    if gid:
+                        self._archived_entries[gid] = dict(new_entry)
+                    kept.append(new_entry)
+                covered_uids.update(group_uids)
 
         self._entries = kept
         self._next_index = len(self._entries)

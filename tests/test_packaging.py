@@ -12,7 +12,11 @@ class PackagingTests(unittest.TestCase):
     def test_resolve_roots_in_source_mode(self):
         root, app_root = config._resolve_roots()
         self.assertEqual(root, app_root)
-        self.assertTrue((root / "assets" / "models" / "hand_landmarker.task").is_file())
+        self.assertEqual(config.MODEL_PATH, root / "assets" / "models" / "hand_landmarker.task")
+
+    @unittest.skipUnless(config.MODEL_PATH.is_file(), "hand_landmarker.task yerel olarak indirilmemiş.")
+    def test_bundled_hand_landmarker_model_exists(self):
+        self.assertTrue(config.MODEL_PATH.is_file())
 
     def test_resolve_roots_in_frozen_mode_writable_exe_dir(self):
         with tempfile.TemporaryDirectory() as tmp:

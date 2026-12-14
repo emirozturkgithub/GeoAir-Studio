@@ -56,22 +56,26 @@ def extract_roi_bw_image(layer_image, roi_rect: tuple[float, float, float, float
 
     cropped = layer_image.copy(crop_rect)
     rgb_img = QImage(cropped.size(), QImage.Format.Format_RGBA8888)
-    rgb_img.fill(QColor(0, 0, 0, 255))
+    rgb_img.fill(QColor(0, 0, 0, 0))
     painter = QPainter(rgb_img)
     try:
-        painter.fillRect(rgb_img.rect(), QColor(0, 0, 0, 255))
         painter.drawImage(0, 0, cropped)
     finally:
         painter.end()
 
     ptr = rgb_img.constBits()
     arr = np.frombuffer(ptr, dtype=np.uint8).reshape((rgb_img.height(), rgb_img.width(), 4))
-    gray = (
-        0.299 * arr[:, :, 0].astype(np.float32)
-        + 0.587 * arr[:, :, 1].astype(np.float32)
-        + 0.114 * arr[:, :, 2].astype(np.float32)
-    )
-    ink_mask = gray > 24.0
+    alpha = arr[:, :, 3]
+    if np.any(alpha < 250):
+        ink_mask = alpha > 24
+    else:
+        gray = (
+            0.299 * arr[:, :, 0].astype(np.float32)
+            + 0.587 * arr[:, :, 1].astype(np.float32)
+            + 0.114 * arr[:, :, 2].astype(np.float32)
+        )
+        bg_luma = float(np.median(gray[[0, -1], :]))
+        ink_mask = (gray < 200.0) if bg_luma > 127.0 else (gray > 24.0)
     if not np.any(ink_mask):
         return np.full((max(32, rgb_img.height()), max(32, rgb_img.width())), 255, dtype=np.uint8)
 
@@ -91,7 +95,7 @@ def render_handwriting_roi_bw(
     board_size: tuple[int, int] = BOARD_SIZE,
 ) -> np.ndarray:
     """Render only freehand/user strokes inside roi_rect onto a clean black-on-white uint8 array."""
-    from ..raster import draw_samples, draw_shape, pen_for
+    from ..raster import draw_samples, draw_shape, draw_text_stroke, pen_for
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QImage, QPainter
 
@@ -101,12 +105,24 @@ def render_handwriting_roi_bw(
     try:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         for stroke in strokes:
-            if getattr(stroke, "is_graph", False):
+            if getattr(stroke, "is_graph", False) or not getattr(stroke, "samples", None):
                 continue
-            if stroke.shape is not None:
+            shp = getattr(stroke, "shape", None)
+            if shp == "keypoint":
+                continue
+            if shp == "text":
+                draw_text_stroke(
+                    painter,
+                    getattr(stroke, "label", "") or "",
+                    stroke.samples[0].point,
+                    stroke.samples[-1].point,
+                    "#ffffff",
+                    stroke.width,
+                )
+            elif shp is not None:
                 draw_shape(
                     painter,
-                    stroke.shape,
+                    shp,
                     stroke.samples[0].point,
                     stroke.samples[-1].point,
                     "#ffffff",

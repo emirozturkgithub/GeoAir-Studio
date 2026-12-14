@@ -14,27 +14,32 @@ def sample_equation(
     """Sample a SymPy equation vectorized across x_range and split vertical asymptotes."""
     if num_points < 2:
         return []
+    if not isinstance(parsed.expr, sp.Expr) or parsed.expr.has(sp.zoo, sp.oo, -sp.oo, sp.nan):
+        return []
 
     bw, bh = coords.board_size
     x_min, x_max = coords.x_range
     xs = np.linspace(x_min, x_max, num_points, dtype=np.float64)
 
-    fn = sp.lambdify(parsed.variable, parsed.expr, modules=["numpy"])
-    with np.errstate(all="ignore"):
-        raw_ys = fn(xs)
+    try:
+        fn = sp.lambdify(parsed.variable, parsed.expr, modules=["numpy"])
+        with np.errstate(all="ignore"):
+            raw_ys = fn(xs)
 
-    if np.ndim(raw_ys) == 0:
-        ys = np.full(xs.shape, complex(raw_ys), dtype=np.complex128)
-    else:
-        ys = np.asarray(raw_ys)
-        if ys.shape != xs.shape:
-            ys = np.broadcast_to(ys, xs.shape)
+        if np.ndim(raw_ys) == 0:
+            ys = np.full(xs.shape, complex(raw_ys), dtype=np.complex128)
+        else:
+            ys = np.asarray(raw_ys)
+            if ys.shape != xs.shape:
+                ys = np.broadcast_to(ys, xs.shape)
 
-    if np.iscomplexobj(ys):
-        real_mask = np.isfinite(ys.real) & np.isfinite(ys.imag) & (np.abs(ys.imag) < 1e-8)
-        y_vals = np.where(real_mask, ys.real.astype(np.float64), np.nan)
-    else:
-        y_vals = ys.astype(np.float64, copy=False)
+        if np.iscomplexobj(ys):
+            real_mask = np.isfinite(ys.real) & np.isfinite(ys.imag) & (np.abs(ys.imag) < 1e-8)
+            y_vals = np.where(real_mask, ys.real.astype(np.float64), np.nan)
+        else:
+            y_vals = ys.astype(np.float64, copy=False)
+    except (KeyError, OverflowError, ValueError, TypeError, ZeroDivisionError, NameError, SyntaxError, MemoryError):
+        return []
 
     ox, oy = coords.origin
     ppu = coords.pixels_per_unit

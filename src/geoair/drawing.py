@@ -5,7 +5,7 @@ from math import atan2, cos, hypot, pi, radians, sin
 from typing import Literal, Sequence
 
 from .config import BOARD_SIZE, Point
-from .geometry import distance, segment_distance
+from .geometry import distance, point_segment_distance, segment_distance
 from .gestures import PenEvent
 from .shapes import RecognizedShape, recognize_shape
 
@@ -98,6 +98,7 @@ class Stroke:
     label: str | None = None
     label_point: Point | None = None
     is_graph: bool = False
+    graph_id: str | None = None
 
     @classmethod
     def finish(cls, active: "ActiveStroke", samples: list[Sample]):
@@ -353,6 +354,7 @@ class StrokeEngine:
         self.redo_stack: deque[UndoAction] = deque()
         self.redo_weight = 0
         self.next_uid = 0
+        self._graph_seq = 0
         self.selected_uids: set[int] = set()
         self.select_box: tuple[float, float, float, float] | None = None
         self._select_anchor: Point | None = None
@@ -420,9 +422,13 @@ class StrokeEngine:
         if self.tool == "select":
             self._handle_select(event)
             return
+        if self.tool == "text":
+            return
         if self.tool == "eraser":
             if event.kind == "begin":
                 self.finish()
+                self.erase_previous = event.point
+            elif self.erase_previous is None:
                 self.erase_previous = event.point
             if self.erase_previous is not None:
                 self._erase(self.erase_previous, event.point)
@@ -451,13 +457,15 @@ class StrokeEngine:
             return
         if event.kind == "begin":
             self.finish()
-            if self.limit_reached:
+            if self.limit_reached or (self.symmetry and MAX_DOCUMENT_POINTS - self.point_count < 2):
                 return "document_limit"
             self.next_uid += 1
             self.active = ActiveStroke(self.next_uid, self.color, self.width, self.pen_type)
         if self.active is not None:
             self.active.append(Sample(event.point, event.time_ns, event.ratio))
-            maximum = min(MAX_STROKE_POINTS, MAX_DOCUMENT_POINTS - self.point_count)
+            remaining = MAX_DOCUMENT_POINTS - self.point_count
+            cap = (remaining // 2) if self.symmetry else remaining
+            maximum = min(MAX_STROKE_POINTS, max(1, cap))
             if len(self.active.stable) + len(self.active.tail) >= maximum:
                 self.finish()
                 if maximum < MAX_STROKE_POINTS or self.limit_reached:
@@ -489,10 +497,13 @@ class StrokeEngine:
                         self.next_uid + 1, recognized, self.active.color, self.active.width,
                         self.active.pen_type, samples[0].time_ns, samples[-1].time_ns,
                     )
-                if self.symmetry and recognized is None:
+                if self.symmetry:
                     if len(stroke.samples) * 2 > available:
+                        if reserve_points == 0:
+                            self.active = None
                         return False
-                    self.next_uid += 1
+                    base_uid = stroke.uid if recognized is not None else self.next_uid
+                    self.next_uid = base_uid + 1
                     mirrored = self._mirror_stroke_x(stroke, BOARD_SIZE[0], self.next_uid)
                     self.strokes.append(stroke)
                     self.strokes.append(mirrored)
@@ -500,6 +511,8 @@ class StrokeEngine:
                     self._remember(UndoAction(added_many=(stroke, mirrored)))
                 else:
                     if len(stroke.samples) > available:
+                        if reserve_points == 0:
+                            self.active = None
                         return False
                     self.strokes.append(stroke)
                     self.point_count += len(stroke.samples)
@@ -511,6 +524,8 @@ class StrokeEngine:
         if self.active_shape is not None:
             if distance(self.active_shape.start, self.active_shape.end) >= 4.0:
                 if available < 2:
+                    if reserve_points == 0:
+                        self.active_shape = None
                     return False
                 stroke = Stroke.finish_shape(self.active_shape)
                 self.strokes.append(stroke)
@@ -561,10 +576,16 @@ class StrokeEngine:
         time_ns: int = 0,
         key_points: list[tuple[Point, str, str]] | None = None,
         record_history: bool = True,
+        graph_id: str | None = None,
     ) -> list[Stroke]:
         branches = [branch for branch in branches if len(branch) >= 2]
         if not branches or not self.finish(reserve_points=sum(map(len, branches))):
             return []
+        if graph_id is None:
+            self._graph_seq += 1
+            gid = f"g_{self._graph_seq}"
+        else:
+            gid = graph_id
         use_color = color if color is not None else self.color
         use_width = width if width is not None else max(3, min(6, self.width))
         added: list[Stroke] = []
@@ -585,6 +606,7 @@ class StrokeEngine:
                 label=label if idx == 0 else None,
                 label_point=label_point if idx == 0 else None,
                 is_graph=True,
+                graph_id=gid,
             )
             self.strokes.append(stroke)
             added.append(stroke)
@@ -604,6 +626,7 @@ class StrokeEngine:
                 label=kp_label,
                 label_point=kp_pt,
                 is_graph=True,
+                graph_id=gid,
             )
             self.strokes.append(kp_stroke)
             added.append(kp_stroke)
@@ -623,13 +646,29 @@ class StrokeEngine:
         width: int | None = None,
         time_ns: int = 0,
         key_points: list[tuple[Point, str, str]] | None = None,
+        graph_id: str | None = None,
     ) -> list[Stroke]:
         """Replace a parametric graph in-place during live slider drag without flooding Undo."""
         uid_set = set(old_uids or ())
-        if uid_set:
-            self.strokes = [s for s in self.strokes if s.uid not in uid_set]
-            self.selected_uids.difference_update(uid_set)
-            self.point_count = sum(len(s.samples) for s in self.strokes)
+        existing_gid = next(
+            (s.graph_id for s in self.strokes if s.uid in uid_set and s.graph_id),
+            graph_id,
+        )
+        removed_any = False
+        if uid_set or existing_gid:
+            before_len = len(self.strokes)
+            removed_uids: set[int] = set()
+            kept_strokes: list[Stroke] = []
+            for s in self.strokes:
+                if s.uid in uid_set or (existing_gid and s.graph_id == existing_gid):
+                    removed_uids.add(s.uid)
+                else:
+                    kept_strokes.append(s)
+            if len(kept_strokes) < before_len:
+                removed_any = True
+                self.strokes = kept_strokes
+                self.selected_uids.difference_update(removed_uids)
+                self.point_count = sum(len(s.samples) for s in self.strokes)
         added = self.add_graph_strokes(
             branches,
             label=label,
@@ -639,12 +678,20 @@ class StrokeEngine:
             time_ns=time_ns,
             key_points=key_points,
             record_history=False,
+            graph_id=existing_gid,
         )
-        if uid_set and added:
+        if removed_any and not added:
+            self.revision += 1
+        if uid_set or existing_gid:
             for idx in range(len(self.history) - 1, -1, -1):
                 act = self.history[idx]
-                if act.added_many and any(s.uid in uid_set for s in act.added_many):
-                    self.history[idx] = UndoAction(added_many=tuple(added))
+                if act.added_many and any(
+                    (s.uid in uid_set or (existing_gid and s.graph_id == existing_gid))
+                    for s in act.added_many
+                ):
+                    new_act = UndoAction(added_many=tuple(added))
+                    self.history[idx] = new_act
+                    self.history_weight += new_act.weight - act.weight
                     break
         return added
 
@@ -708,7 +755,7 @@ class StrokeEngine:
             if self.eraser_mode == "area" and stroke.shape is None and len(stroke.samples) >= 2:
                 hit_r = radius + effective_width(stroke.width, stroke.pen_type) / 2.0
                 keep_flags = [
-                    segment_distance(s.point, s.point, a, b) > hit_r
+                    point_segment_distance(s.point, a, b) > hit_r
                     for s in stroke.samples
                 ]
                 # Also break segments whose interior crosses the eraser circle
@@ -734,6 +781,7 @@ class StrokeEngine:
                     continue
 
                 changed = True
+                self.selected_uids.discard(stroke.uid)
                 if stroke in self.erased_added:
                     self.erased_added.remove(stroke)
                 else:
@@ -754,12 +802,14 @@ class StrokeEngine:
                         shape=None,
                         angle=0.0,
                         is_graph=stroke.is_graph,
+                        graph_id=stroke.graph_id,
                     )
                     survivors.append(frag)
                     self.erased_added.append(frag)
                     self.point_count += len(frag.samples)
             elif self._hits(stroke, a, b):
                 changed = True
+                self.selected_uids.discard(stroke.uid)
                 if stroke in self.erased_added:
                     self.erased_added.remove(stroke)
                 else:
@@ -773,6 +823,20 @@ class StrokeEngine:
 
     def _hits(self, stroke: Stroke, a: Point, b: Point) -> bool:
         radius = self.eraser_radius + effective_width(stroke.width, stroke.pen_type) / 2
+        if stroke.shape == "text":
+            sx, sy, ex, ey = stroke.bounds
+            pad = float(self.eraser_radius)
+            if (sx - pad <= a[0] <= ex + pad and sy - pad <= a[1] <= ey + pad) or (
+                sx - pad <= b[0] <= ex + pad and sy - pad <= b[1] <= ey + pad
+            ):
+                return True
+            rect_edges = (
+                ((sx, sy), (ex, sy)),
+                ((ex, sy), (ex, ey)),
+                ((ex, ey), (sx, ey)),
+                ((sx, ey), (sx, sy)),
+            )
+            return any(segment_distance(p1, p2, a, b) <= pad for p1, p2 in rect_edges)
         if stroke.shape is not None:
             for p1, p2 in shape_segments(
                 stroke.shape,
@@ -860,6 +924,7 @@ class StrokeEngine:
             label=None,
             label_point=None,
             is_graph=stroke.is_graph,
+            graph_id=stroke.graph_id,
         )
 
     @staticmethod
@@ -886,6 +951,7 @@ class StrokeEngine:
             label=stroke.label,
             label_point=new_lp,
             is_graph=stroke.is_graph,
+            graph_id=stroke.graph_id,
         )
 
     def clear_selection(self):
@@ -915,6 +981,8 @@ class StrokeEngine:
         sx, sy, ex, ey = stroke.bounds
         if pt[0] < sx - tolerance or pt[0] > ex + tolerance or pt[1] < sy - tolerance or pt[1] > ey + tolerance:
             return False
+        if stroke.shape == "text":
+            return True
         radius = tolerance + effective_width(stroke.width, stroke.pen_type) / 2.0
         if stroke.shape is not None:
             for p1, p2 in shape_segments(

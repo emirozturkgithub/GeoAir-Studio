@@ -6,6 +6,32 @@ from .config import APP_ROOT
 
 DEFAULT_SETTINGS_PATH = APP_ROOT / "geoair_settings.json"
 
+CUSTOM_PRESET_BOUNDS: dict[str, tuple[float, float, float]] = {
+    "pinch_start": (0.12, 0.45, 0.28),
+    "pinch_end": (0.20, 0.60, 0.36),
+    "sensitivity": (0.60, 1.50, 1.0),
+    "min_cutoff": (0.30, 8.00, 1.20),
+    "beta": (0.00, 0.25, 0.045),
+    "active_margin": (0.00, 0.18, 0.0),
+    "z_weight": (0.00, 0.60, 0.0),
+}
+
+
+def sanitize_custom_preset(raw: object, fallback: dict[str, float] | None = None) -> dict[str, float]:
+    """Return a validated custom writing preset dict from persisted settings JSON."""
+    fb_dict = fallback if isinstance(fallback, dict) else {}
+    src = raw if isinstance(raw, dict) else fb_dict
+    out: dict[str, float] = {}
+    for key, (lo, hi, default) in CUSTOM_PRESET_BOUNDS.items():
+        fb_val = max(lo, min(hi, get_finite_number(fb_dict, key, default))) if fb_dict else default
+        val = max(lo, min(hi, get_finite_number(src, key, fb_val)))
+        digits = 4 if key == "beta" else 3
+        out[key] = round(val, digits)
+    min_end = round(min(0.60, out["pinch_start"] + 0.04), 3)
+    if out["pinch_end"] < min_end:
+        out["pinch_end"] = min_end
+    return out
+
 
 def load_settings(path: Path = DEFAULT_SETTINGS_PATH) -> dict:
     """Load persisted user preferences from JSON without crashing on missing or corrupt files."""
@@ -29,9 +55,18 @@ def get_finite_number(data: dict, key: str, default: float) -> float:
     return number if isfinite(number) else default
 
 
-def save_settings(data: dict, path: Path = DEFAULT_SETTINGS_PATH) -> None:
+def save_settings(data: dict, path: Path = DEFAULT_SETTINGS_PATH) -> bool:
     """Persist user preferences cleanly to a local JSON config file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+        return True
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        return False

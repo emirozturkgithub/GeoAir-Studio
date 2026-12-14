@@ -42,7 +42,7 @@ class ModernLayoutQtTests(unittest.TestCase):
     def test_studio_ders_odak_layouts_render_and_sync_controls(self):
         from geoair.ui import MainWindow, STUDIO_COLORS
 
-        window = MainWindow(auto_scan=False, default_layout="studio")
+        window = MainWindow(auto_scan=False, default_layout="studio", settings_path=None)
         window.show()
         self.app.processEvents()
         try:
@@ -88,16 +88,565 @@ class ModernLayoutQtTests(unittest.TestCase):
         finally:
             window.close()
 
+    def test_advanced_settings_toggle_no_horizontal_jump_and_outside_click_closes_drawer(self):
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtWidgets import QApplication, QWidget
+        from geoair.ui import MainWindow
+
+        window = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            window.resize(1280, 760)
+            window.show()
+            window.settings_toggle.setChecked(True)
+            self.app.processEvents()
+
+            self.assertTrue(window.settings_drawer.isVisible())
+            self.assertEqual(
+                window._settings_scroll.verticalScrollBarPolicy(),
+                Qt.ScrollBarPolicy.ScrollBarAlwaysOn,
+            )
+            self.assertEqual(window.advanced_toggle.text(), "Gelişmiş Ayarlar ▾")
+            self.assertFalse(window.controls.isVisible())
+            vp_w_before = window._settings_scroll.viewport().width()
+
+            # Expand Advanced Settings: arrow flips to ▴, controls become visible, viewport width stays stable
+            window.advanced_toggle.click()
+            self.app.processEvents()
+            self.assertTrue(window.controls.isVisible())
+            self.assertEqual(window.advanced_toggle.text(), "Gelişmiş Ayarlar ▴")
+            self.assertEqual(window._settings_scroll.viewport().width(), vp_w_before)
+
+            # Expand Gelişmiş / Geliştirici (F8): telemetry group becomes visible, scrolled into view,
+            # and viewport width stays unchanged
+            self.assertFalse(window.developer.isVisible())
+            window.developer_toggle.click()
+            self.app.processEvents()
+            self.assertTrue(window.developer.isVisible())
+            self.assertTrue(window.board.show_debug_cursors)
+            self.assertEqual(window._settings_scroll.viewport().width(), vp_w_before)
+            dev_rect_in_vp = window._settings_scroll.viewport().rect().intersected(
+                window.developer.geometry().translated(
+                    window._settings_drawer_content.pos()
+                )
+            )
+            self.assertFalse(dev_rect_in_vp.isEmpty())
+
+            # Collapse Gelişmiş / Geliştirici (F8): hides cleanly with zero viewport width shift
+            window.developer_toggle.click()
+            self.app.processEvents()
+            self.assertFalse(window.developer.isVisible())
+            self.assertFalse(window.board.show_debug_cursors)
+            self.assertEqual(window._settings_scroll.viewport().width(), vp_w_before)
+
+            # Collapse Advanced Settings: arrow returns to ▾, viewport width unchanged
+            window.advanced_toggle.click()
+            self.app.processEvents()
+            self.assertFalse(window.controls.isVisible())
+            self.assertEqual(window.advanced_toggle.text(), "Gelişmiş Ayarlar ▾")
+            self.assertEqual(window._settings_scroll.viewport().width(), vp_w_before)
+
+            # Clicking a popup widget (like a QComboBox dropdown) MUST NOT close settings_drawer
+            popup = QWidget(window.settings_drawer, Qt.WindowType.Popup)
+            popup.resize(120, 80)
+            popup.show()
+            self.app.processEvents()
+            popup_pos = QPointF(20.0, 20.0)
+            popup_gpos = QPointF(popup.mapToGlobal(popup_pos.toPoint()))
+            popup_press = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                popup_pos,
+                popup_gpos,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(popup, popup_press)
+            self.app.processEvents()
+            popup.close()
+            self.assertTrue(window.settings_drawer.isVisible())
+
+            # Clicking outside on the board MUST close settings_drawer AND leave zero strokes
+            window.drawing.tool = "pen"
+            window._dismiss_onboarding_card()
+            self.app.processEvents()
+            board_pos = QPointF(180.0, 220.0)
+            board_gpos = QPointF(window.board.mapToGlobal(board_pos.toPoint()))
+            press = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                board_pos,
+                board_gpos,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            release = QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                board_pos,
+                board_gpos,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(window.board, press)
+            QApplication.sendEvent(window.board, release)
+            self.app.processEvents()
+
+            self.assertFalse(window.settings_toggle.isChecked())
+            self.assertFalse(window.settings_drawer.isVisible())
+            self.assertEqual(len(window.drawing.strokes), 0)
+            self.assertIsNone(window.drawing.active)
+        finally:
+            window.close()
+
+    def test_simple_sliders_and_advanced_spinboxes_sync_bidirectionally(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from geoair.filtering import SMOOTHING_PRESETS
+        from geoair.ui import MainWindow
+
+        window = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            slider_signals = {"smooth": 0, "pinch": 0}
+            window.smooth_slider.valueChanged.connect(
+                lambda _v: slider_signals.__setitem__("smooth", slider_signals["smooth"] + 1)
+            )
+            window.pinch_slider.valueChanged.connect(
+                lambda _v: slider_signals.__setitem__("pinch", slider_signals["pinch"] + 1)
+            )
+
+            # 1) Simple smooth_slider -> advanced cutoff & beta spinboxes
+            window.smooth_slider.setValue(5)
+            self.assertAlmostEqual(window.cutoff.value(), 0.45, places=2)
+            self.assertAlmostEqual(window.beta.value(), 0.015, places=3)
+            self.assertEqual(window.smooth_slider_label.text(), "Çok Düzgün")
+            self.assertAlmostEqual(window.gesture.filter.min_cutoff, 0.45, places=2)
+            self.assertAlmostEqual(window.gesture.filter.beta, 0.015, places=3)
+
+            window.smooth_slider.setValue(1)
+            self.assertAlmostEqual(window.cutoff.value(), 2.50, places=2)
+            self.assertAlmostEqual(window.beta.value(), 0.080, places=3)
+            self.assertEqual(window.smooth_slider_label.text(), "Çok Hızlı")
+            self.assertEqual(window.smooth_preset_select.currentData(), "custom")
+
+            # 2) Advanced cutoff / beta spinboxes -> smooth_slider & label (without signal loop)
+            before_smooth_sigs = slider_signals["smooth"]
+            window.cutoff.setValue(0.75)
+            window.beta.setValue(0.025)
+            self.assertEqual(window.smooth_slider.value(), 4)
+            self.assertEqual(window.smooth_slider_label.text(), "Yumuşak")
+            self.assertEqual(slider_signals["smooth"], before_smooth_sigs)
+
+            # 3) Yazım profili combobox -> cutoff, beta & smooth_slider
+            balanced_idx = window.smooth_preset_select.findData("balanced")
+            self.assertGreaterEqual(balanced_idx, 0)
+            window.smooth_preset_select.setCurrentIndex(balanced_idx)
+            _, bal_cut, bal_beta = SMOOTHING_PRESETS["balanced"]
+            self.assertAlmostEqual(window.cutoff.value(), bal_cut, places=2)
+            self.assertAlmostEqual(window.beta.value(), bal_beta, places=3)
+            self.assertEqual(window.smooth_slider.value(), 3)
+            self.assertEqual(window.smooth_slider_label.text(), "Dengeli")
+            self.assertEqual(window.smooth_preset_select.currentData(), "balanced")
+            self.assertEqual(slider_signals["smooth"], before_smooth_sigs)
+
+            # 4) Advanced pinch spinboxes & sensitivity -> pinch_slider & label (no signal loop)
+            before_pinch_sigs = slider_signals["pinch"]
+            window.pinch_start_spin.setValue(0.22)
+            window.pinch_end_spin.setValue(0.34)
+            self.assertEqual(window.pinch_slider.value(), 22)
+            self.assertEqual(window.pinch_slider_label.text(), "Sıkı")
+            window.sensitivity.setValue(1.40)
+            self.assertEqual(window.pinch_slider.value(), 31)  # round(0.22 * 1.40 * 100)
+            self.assertEqual(window.pinch_slider_label.text(), "Normal")
+            self.assertEqual(slider_signals["pinch"], before_pinch_sigs)
+
+            # 5) Simple pinch_slider -> pinch_start_spin, pinch_end_spin & sensitivity reset to 1.00
+            window.pinch_slider.setValue(39)
+            self.assertAlmostEqual(window.pinch_start_spin.value(), 0.39, places=2)
+            self.assertAlmostEqual(window.pinch_end_spin.value(), 0.50, places=2)
+            self.assertAlmostEqual(window.sensitivity.value(), 1.00, places=2)
+            self.assertEqual(window.pinch_slider_label.text(), "Kolay")
+            self.assertEqual(window.gesture.thresholds, (0.39, 0.50))
+        finally:
+            window.close()
+
+        # 6) Startup loads saved advanced values into simple sliders consistently
+        with TemporaryDirectory() as directory:
+            cfg = Path(directory) / "geoair_settings.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "min_cutoff": 0.45,
+                        "beta": 0.015,
+                        "pinch_start": 0.22,
+                        "pinch_end": 0.34,
+                        "sensitivity": 1.25,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            w_saved = MainWindow(auto_scan=False, settings_path=cfg)
+            try:
+                self.assertEqual(w_saved.smooth_slider.value(), 5)
+                self.assertEqual(w_saved.smooth_slider_label.text(), "Çok Düzgün")
+                self.assertEqual(w_saved.pinch_slider.value(), 28)
+                self.assertEqual(w_saved.pinch_slider_label.text(), "Normal")
+            finally:
+                w_saved.close()
+
+    def test_custom_preset_persists_across_preset_switches_and_restarts(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from geoair.filtering import SMOOTHING_PRESETS
+        from geoair.settings import sanitize_custom_preset
+        from geoair.ui import MainWindow
+
+        self.assertEqual(sanitize_custom_preset(["corrupt"]), sanitize_custom_preset(None))
+
+        with TemporaryDirectory() as directory:
+            cfg = Path(directory) / "geoair_settings.json"
+            w1 = MainWindow(auto_scan=False, settings_path=cfg)
+            try:
+                # 1) Enter custom values: 0.17, 0.24, 1.20, 0.040, 0.00
+                w1.pinch_start_spin.setValue(0.17)
+                w1.pinch_end_spin.setValue(0.24)
+                w1.cutoff.setValue(1.20)
+                w1.beta.setValue(0.040)
+                w1.z_weight_spin.setValue(0.00)
+                self.assertEqual(w1.smooth_preset_select.currentData(), "custom")
+
+                # 2) Switch to another built-in preset ("fast") -> updates active filter, keeps custom_preset
+                fast_idx = w1.smooth_preset_select.findData("fast")
+                self.assertGreaterEqual(fast_idx, 0)
+                w1.smooth_preset_select.setCurrentIndex(fast_idx)
+                _, fast_cut, fast_beta = SMOOTHING_PRESETS["fast"]
+                self.assertAlmostEqual(w1.cutoff.value(), fast_cut, places=2)
+                self.assertAlmostEqual(w1.beta.value(), fast_beta, places=3)
+                self.assertAlmostEqual(w1.gesture.filter.min_cutoff, fast_cut, places=2)
+                self.assertAlmostEqual(w1.gesture.filter.beta, fast_beta, places=3)
+
+                saved = json.loads(cfg.read_text(encoding="utf-8"))
+                cp = saved.get("custom_preset", {})
+                self.assertAlmostEqual(cp.get("pinch_start", 0.0), 0.17, places=3)
+                self.assertAlmostEqual(cp.get("pinch_end", 0.0), 0.24, places=3)
+                self.assertAlmostEqual(cp.get("min_cutoff", 0.0), 1.20, places=3)
+                self.assertAlmostEqual(cp.get("beta", 0.0), 0.040, places=4)
+                self.assertAlmostEqual(cp.get("z_weight", -1.0), 0.00, places=3)
+
+                # Switch once more in-session to custom, verify restoration
+                custom_idx = w1.smooth_preset_select.findData("custom")
+                w1.smooth_preset_select.setCurrentIndex(custom_idx)
+                self.assertAlmostEqual(w1.pinch_start_spin.value(), 0.17, places=2)
+                self.assertAlmostEqual(w1.pinch_end_spin.value(), 0.24, places=2)
+                self.assertAlmostEqual(w1.cutoff.value(), 1.20, places=2)
+                self.assertAlmostEqual(w1.beta.value(), 0.040, places=3)
+                self.assertAlmostEqual(w1.z_weight_spin.value(), 0.00, places=2)
+
+                # Switch back to "balanced" before closing to verify persistence across restart
+                bal_idx = w1.smooth_preset_select.findData("balanced")
+                w1.smooth_preset_select.setCurrentIndex(bal_idx)
+                self.assertEqual(w1.smooth_preset_select.currentData(), "balanced")
+            finally:
+                w1.close()
+
+            # 3) Restart app on saved JSON ("balanced" active, custom_preset still saved) -> choose Özel Ayar
+            w2 = MainWindow(auto_scan=False, settings_path=cfg)
+            try:
+                self.assertEqual(w2.smooth_preset_select.currentData(), "balanced")
+                slider_sigs = {"smooth": 0, "pinch": 0}
+                w2.smooth_slider.valueChanged.connect(
+                    lambda _v: slider_sigs.__setitem__("smooth", slider_sigs["smooth"] + 1)
+                )
+                w2.pinch_slider.valueChanged.connect(
+                    lambda _v: slider_sigs.__setitem__("pinch", slider_sigs["pinch"] + 1)
+                )
+
+                custom_idx2 = w2.smooth_preset_select.findData("custom")
+                w2.smooth_preset_select.setCurrentIndex(custom_idx2)
+                self.assertEqual(w2.smooth_preset_select.currentData(), "custom")
+                self.assertAlmostEqual(w2.pinch_start_spin.value(), 0.17, places=2)
+                self.assertAlmostEqual(w2.pinch_end_spin.value(), 0.24, places=2)
+                self.assertAlmostEqual(w2.cutoff.value(), 1.20, places=2)
+                self.assertAlmostEqual(w2.beta.value(), 0.040, places=3)
+                self.assertAlmostEqual(w2.z_weight_spin.value(), 0.00, places=2)
+                self.assertAlmostEqual(w2.gesture.pinch_start, 0.17, places=2)
+                self.assertAlmostEqual(w2.gesture.pinch_end, 0.24, places=2)
+                self.assertAlmostEqual(w2.gesture.filter.min_cutoff, 1.20, places=2)
+                self.assertAlmostEqual(w2.gesture.filter.beta, 0.040, places=3)
+                self.assertAlmostEqual(w2.gesture.z_weight, 0.00, places=2)
+                self.assertEqual(w2.pinch_slider.value(), 17)
+                self.assertEqual(w2.smooth_slider.value(), 3)
+                self.assertEqual(slider_sigs, {"smooth": 0, "pinch": 0})
+            finally:
+                w2.close()
+
+    def test_pinch_calibration_guide_card_lifecycle_and_themes(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from time import perf_counter_ns
+        from geoair.camera import Camera
+        from geoair.observations import HandObservation
+        from geoair.ui import MainWindow, UI_THEME_ORDER
+
+        class FakeMailbox:
+            def __init__(self):
+                self.items = []
+
+            def publish(self, obs):
+                self.items.append(obs)
+
+            def drain(self):
+                out = tuple(self.items)
+                self.items.clear()
+                return out, 0
+
+        class FakeFrames:
+            def peek(self):
+                return None
+
+        class FakePipeline:
+            def __init__(self, camera, *_):
+                self.camera = camera
+                self.alive = True
+                self.frames = FakeFrames()
+                self.output = FakeMailbox()
+
+            def start(self):
+                self.alive = True
+
+            def status(self):
+                return None, None
+
+            def shutdown(self):
+                self.alive = False
+
+            def join(self, _):
+                return True
+
+        def make_cal_obs(t_ns: int, ratio: float, detected: bool = True) -> HandObservation:
+            if not detected:
+                return HandObservation(t_ns, BOARD_SIZE, ())
+            w, h = BOARD_SIZE
+            pts = [(0.5, 0.5)] * 21
+            pts[0] = (0.5, 0.70)
+            pts[9] = (0.5, 0.50)  # palm = 0.20
+            pts[10], pts[11], pts[12] = (0.52, 0.36), (0.52, 0.30), (0.52, 0.24)  # middle open -> not fist
+            pts[14], pts[16] = (0.56, 0.38), (0.56, 0.28)
+            pts[18], pts[20] = (0.60, 0.40), (0.60, 0.32)
+            pts[5], pts[6], pts[7], pts[8] = (0.46, 0.45), (0.45, 0.36), (0.45, 0.30), (0.45, 0.26)
+            pts[4] = (0.45 + ratio * 0.20 * h / w, 0.26)
+            return HandObservation(t_ns, BOARD_SIZE, tuple(pts), handedness="right")
+
+        with TemporaryDirectory() as directory:
+            model_file = Path(directory) / "hand_landmarker.task"
+            model_file.write_bytes(b"mock")
+            window = MainWindow(
+                pipeline_factory=FakePipeline,
+                auto_scan=False,
+                settings_path=None,
+                model_path=model_file,
+            )
+            try:
+                window.resize(1280, 760)
+                window.show()
+                window.camera_select.addItem("Test Cam", Camera(0, "DSHOW"))
+                window._start_camera()
+                window.settings_toggle.setChecked(True)
+                self.app.processEvents()
+
+                init_cutoff = window.cutoff.value()
+                init_beta = window.beta.value()
+                init_smooth = window.smooth_slider.value()
+
+                # 1) Stage 1 (Intro): clicking "Elimi Tanı" closes settings drawer and opens preparation instructions
+                # without starting PinchCalibrator yet, with cyclic hand animation active
+                window._start_pinch_calibration()
+                self.app.processEvents()
+                self.assertFalse(window.settings_drawer.isVisible())
+                self.assertTrue(window.calibration_card.isVisible())
+                self.assertIsNone(window._calibrator)
+                self.assertFalse(window._calibration_countdown_timer.isActive())
+                self.assertEqual(window.calibration_title.text(), "El kalibrasyonu")
+                self.assertTrue(window.calibration_intro_strip.isVisible())
+                self.assertTrue(window.calibration_start_btn.isVisible())
+                self.assertEqual(window.calibration_start_btn.text(), "El Kalibrasyonunu Başlat")
+                self.assertFalse(window.calibration_progress_row.isVisible())
+                self.assertTrue(window.calibration_hand_preview.isVisible())
+                self.assertEqual(window.calibration_hand_preview._mode, "cycle")
+                self.assertTrue(window.calibration_hand_preview.is_animating())
+                intro_h = window.calibration_card.height()
+                self.assertLess(intro_h, 390)
+
+                # Theme check across all 3 themes while intro & vector hand animation are visible
+                for theme_name in UI_THEME_ORDER:
+                    window._set_ui_theme(theme_name)
+                    self.app.processEvents()
+                    self.assertTrue(window.calibration_card.isVisible())
+                    for tip_lbl in window._calibration_intro_icons.values():
+                        self.assertFalse(tip_lbl.pixmap().isNull())
+                    card_pm = window.calibration_card.grab()
+                    anim_pm = window.calibration_hand_preview.grab()
+                    self.assertFalse(card_pm.isNull())
+                    self.assertFalse(anim_pm.isNull())
+                    self.assertGreater(anim_pm.width(), 0)
+                    self.assertGreater(anim_pm.height(), 0)
+
+                # 2) Stage 2 (5-second countdown): clicking "El Kalibrasyonunu Başlat" starts 5..1 countdown
+                # and MUST NOT create/feed PinchCalibrator before countdown hits 0; height shrinks cleanly
+                window.calibration_start_btn.click()
+                self.app.processEvents()
+                self.assertIsNone(window._calibrator)
+                self.assertTrue(window._calibration_countdown_timer.isActive())
+                self.assertEqual(window._calibration_countdown_sec, 5)
+                self.assertEqual(window.calibration_countdown_lbl.text(), "5")
+                self.assertIn("Hazırlan — 5", window.calibration_title.text())
+                self.assertIn("kameranın ortasında açık tut", window.calibration_subtitle.text())
+                self.assertFalse(window.calibration_start_btn.isVisible())
+                self.assertEqual(window.calibration_hand_preview._mode, "open")
+                self.assertTrue(window.calibration_hand_preview.is_animating())
+                self.assertLess(window.calibration_card.height(), intro_h)
+
+                base_ns = perf_counter_ns() + 100_000_000
+                # Feed frames during countdown -> calibrator stays None, no accidental board strokes
+                for step_sec in (4, 3, 2, 1):
+                    window.session.output.publish(make_cal_obs(base_ns + (5 - step_sec) * 33_000_000, 0.18))
+                    window._tick()
+                    self.assertIsNone(window._calibrator)
+                    self.assertEqual(len(window.drawing.strokes), 0)
+                    window._on_calibration_countdown_tick()
+                    self.app.processEvents()
+                    self.assertEqual(window._calibration_countdown_sec, step_sec)
+                    self.assertEqual(window.calibration_countdown_lbl.text(), str(step_sec))
+                    self.assertIn(f"Hazırlan — {step_sec}", window.calibration_title.text())
+
+                # Final countdown tick starts PinchCalibrator in Stage 3 ("open")
+                window._on_calibration_countdown_tick()
+                self.app.processEvents()
+                self.assertFalse(window._calibration_countdown_timer.isActive())
+                self.assertIsNotNone(window._calibrator)
+                self.assertEqual(window._calibrator.stage, "open")
+                self.assertEqual(window.calibration_title.text(), "Elini açık tut")
+                self.assertEqual(window.calibration_progress.value(), 0)
+                self.assertEqual(window.calibration_hint.text(), "Elini kameraya göster")
+                self.assertEqual(window.calibration_hand_preview._mode, "open")
+                self.assertTrue(window.calibration_hand_preview.is_animating())
+
+                # Theme check while live calibration preview is visible
+                for theme_name in UI_THEME_ORDER:
+                    window._set_ui_theme(theme_name)
+                    self.app.processEvents()
+                    self.assertFalse(window.calibration_hand_preview.grab().isNull())
+
+                # 3) Stage 3 (Live open -> pinch -> done): missing hand warns, open advances to pinch
+                window.session.output.publish(make_cal_obs(base_ns + 500_000_000, 0.65, detected=False))
+                window._tick()
+                self.assertEqual(window.calibration_hint.text(), "Elini kameraya göster")
+
+                for idx in range(27):
+                    window.session.output.publish(make_cal_obs(base_ns + (20 + idx) * 33_000_000, 0.65))
+                    window._tick()
+                    if idx == 14:
+                        self.assertGreater(window.calibration_progress.value(), 0)
+                        self.assertIn("Sabit tut", window.calibration_hint.text())
+
+                self.assertIsNotNone(window._calibrator)
+                self.assertEqual(window._calibrator.stage, "pinch")
+                self.assertIn("Parmaklarını birleştir", window.calibration_title.text())
+                self.assertIn("Şimdi parmaklarını birleştir", window.calibration_subtitle.text())
+                self.assertEqual(window.calibration_progress.value(), 0)
+                self.assertEqual(window.calibration_hand_preview._mode, "pinch")
+                self.assertTrue(window.calibration_hand_preview.is_animating())
+
+                # After the 3s transition pause, while hand is still open/unpinched, card shows waiting hint
+                pinch_ready_ns = base_ns + (47 * 33_000_000) + 3_150_000_000
+                window.session.output.publish(make_cal_obs(pinch_ready_ns, 0.65))
+                window._tick()
+                self.assertEqual(window.calibration_progress.value(), 0)
+                self.assertEqual(window.calibration_hint.text(), "Parmaklarını birleştirip sabit tut...")
+
+                # Pinch samples (3 stability + 24 collected) complete calibration, stop loop timer & update thresholds
+                for idx in range(27):
+                    window.session.output.publish(make_cal_obs(pinch_ready_ns + (idx + 1) * 33_000_000, 0.18))
+                    window._tick()
+
+                self.assertIsNone(window._calibrator)
+                self.assertTrue(window.calibration_card.isVisible())
+                self.assertIn("Kalibrasyon tamamlandı", window.calibration_title.text())
+                self.assertEqual(window.calibration_progress.value(), 100)
+                self.assertTrue(window._calibration_done_timer.isActive())
+                self.assertEqual(window.calibration_hand_preview._mode, "done")
+                self.assertFalse(window.calibration_hand_preview.is_animating())
+                self.assertFalse(window.calibration_card.grab().isNull())
+                self.assertAlmostEqual(window.cutoff.value(), init_cutoff, places=2)
+                self.assertAlmostEqual(window.beta.value(), init_beta, places=3)
+                self.assertEqual(window.smooth_slider.value(), init_smooth)
+
+                saved_start = window.pinch_start_spin.value()
+                saved_end = window.pinch_end_spin.value()
+                self.assertEqual(window.pinch_slider.value(), int(round(saved_start * window.sensitivity.value() * 100)))
+
+                # Timer callback closes the completed card cleanly
+                window._hide_calibration_card()
+                self.assertFalse(window.calibration_card.isVisible())
+                self.assertFalse(window.calibration_hand_preview.is_animating())
+
+                # 4) Cancel during countdown stops countdown + animation timers, hides card & preserves thresholds
+                window._start_pinch_calibration()
+                self.app.processEvents()
+                window.calibration_start_btn.click()
+                self.app.processEvents()
+                self.assertTrue(window._calibration_countdown_timer.isActive())
+                self.assertTrue(window.calibration_hand_preview.is_animating())
+                window.calibration_cancel_btn.click()
+                self.app.processEvents()
+                self.assertFalse(window._calibration_countdown_timer.isActive())
+                self.assertFalse(window.calibration_hand_preview.is_animating())
+                self.assertIsNone(window._calibrator)
+                self.assertFalse(window.calibration_card.isVisible())
+                self.assertAlmostEqual(window.pinch_start_spin.value(), saved_start, places=2)
+                self.assertAlmostEqual(window.pinch_end_spin.value(), saved_end, places=2)
+
+                # 5) Close button (×) during intro also cancels cleanly, stops animation & restores calibrate button text
+                window._start_pinch_calibration()
+                self.app.processEvents()
+                self.assertTrue(window.calibration_card.isVisible())
+                self.assertTrue(window.calibration_hand_preview.is_animating())
+                window.calibration_close_btn.click()
+                self.app.processEvents()
+                self.assertFalse(window.calibration_card.isVisible())
+                self.assertFalse(window.calibration_hand_preview.is_animating())
+                self.assertEqual(window.calibrate_btn.text(), "Elimi Tanı (Otomatik Ayar)")
+            finally:
+                window.close()
+
 
 class UiConfigAndQssTests(unittest.TestCase):
     def test_default_settings_use_procreate_dark_and_first_launch_prompt(self):
         import json
         from pathlib import Path
-        cfg = json.loads((Path(__file__).resolve().parents[1] / "geoair_settings.json").read_text(encoding="utf-8"))
-        self.assertEqual(cfg.get("ui_theme"), "goodnotes_light")
-        self.assertFalse(cfg.get("theme_chosen"))
-        self.assertEqual(cfg.get("active_margin"), 0.0)
-        self.assertTrue(cfg.get("palm_eraser"))
+        from tempfile import TemporaryDirectory
+        from geoair.ui import DEFAULT_UI_THEME, MainWindow
+
+        self.assertEqual(DEFAULT_UI_THEME, "goodnotes_light")
+        with TemporaryDirectory() as directory:
+            cfg_path = Path(directory) / "geoair_settings.json"
+            win = MainWindow(auto_scan=False, settings_path=cfg_path)
+            try:
+                self.assertEqual(win.ui_theme, "goodnotes_light")
+                self.assertFalse(win._theme_chosen)
+                self.assertEqual(win.gesture.active_margin, 0.0)
+                self.assertEqual(win.input_mode, "hybrid")
+            finally:
+                win.close()
+
+            cfg_path.write_text(json.dumps({"palm_eraser": True}), encoding="utf-8")
+            win2 = MainWindow(auto_scan=False, settings_path=cfg_path)
+            try:
+                self.assertTrue(win2.gesture.palm_eraser)
+            finally:
+                win2.close()
 
     def test_build_qss_renders_all_three_themes_without_format_errors(self):
         import ast
@@ -125,6 +674,14 @@ class UiConfigAndQssTests(unittest.TestCase):
         self.assertIn("QPushButton#DockRestoreBtn {", q_apple)
         self.assertIn("QDialog#ThemePickerDialog {", q_apple)
         self.assertIn("QPushButton#ThemeSettingBtn {", q_apple)
+        for q_theme in (q_goodnotes, q_apple, q_notion):
+            self.assertIn("QFrame#OnboardingCard {", q_theme)
+            self.assertIn("QFrame#OnboardingStrip {", q_theme)
+            self.assertIn("QFrame#OnboardingTipsBox {", q_theme)
+            self.assertIn("QPushButton#OnboardingTipsToggle {", q_theme)
+            self.assertIn("QFrame#CalibrationCard {", q_theme)
+            self.assertIn("QLabel#CalibrationCountdown {", q_theme)
+            self.assertIn("QProgressBar#CalibrationProgress {", q_theme)
         # Notion Dark primary action buttons must use dark text (#191919) on light accent (#D4D3CE)
         self.assertIn("color: #191919;", q_notion)
 

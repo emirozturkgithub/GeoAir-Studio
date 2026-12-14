@@ -208,9 +208,12 @@ class Board(QWidget):
         self._backdrop_cache: dict = {}
         self._chroma_buffers: _ChromaBuffers | None = None
         self.mirror = True
+        self.active_margin: float = 0.0
         self.show_landmarks = False
         self.show_debug_cursors = False
         self.drawing_active = False
+        self.palm_erasing: bool = False
+        self.effective_eraser_radius: float | None = None
         self.pinch_closeness: float = 0.0
         self.camera_status_pill: str | None = None
         self.camera_pill_active: bool = False
@@ -220,6 +223,7 @@ class Board(QWidget):
         self._status_close_rect: QRectF | None = None
         self.air_dwell_progress: float = 0.0
         self.show_onboarding_hint: bool = True
+        self.ui_theme: str | None = None
         self.board_mode: BoardMode = "pip_board"
         self.board_opacity: float = 0.75
         self.guide: GuideKind = "none"
@@ -244,6 +248,11 @@ class Board(QWidget):
         self.spotlight_radius: float = 155.0
         self.setMinimumSize(300, 200)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+
+    def _is_light_theme(self) -> bool:
+        if self.ui_theme is not None:
+            return str(self.ui_theme).strip().lower() in ("goodnotes_light", "light", "goodnotes")
+        return self.toolbar is not None and self.toolbar.theme == "nordic"
 
     def set_board_mode(self, mode: BoardMode):
         if mode in BOARD_MODES and mode != self.board_mode:
@@ -342,16 +351,11 @@ class Board(QWidget):
         if rect is None:
             return {}
         x0, y0, x1, y1 = rect.left(), rect.top(), rect.right(), rect.bottom()
-        xm, ym = (x0 + x1) * 0.5, (y0 + y1) * 0.5
         return {
             "tl": (x0, y0),
             "tr": (x1, y0),
             "bl": (x0, y1),
             "br": (x1, y1),
-            "t": (xm, y0),
-            "b": (xm, y1),
-            "l": (x0, ym),
-            "r": (x1, ym),
         }
 
     def _hit_bg_handle(self, bp: tuple[float, float]) -> str | None:
@@ -373,7 +377,7 @@ class Board(QWidget):
             return False
         if self.bg_image_selected or self.bg_image_edit_mode:
             return True
-        return self.drawing.tool == "pointer"
+        return self.drawing.tool in ("pointer", "select")
 
     def _cursor_for_bg_hit(self, hit: str | None):
         if hit in ("tl", "br"):
@@ -530,7 +534,7 @@ class Board(QWidget):
         self.image = QImage(pixels.data, width, height, pixels.strides[0], QImage.Format.Format_BGR888)
 
     def paintEvent(self, event):
-        is_light_theme = self.toolbar is not None and self.toolbar.theme == "nordic"
+        is_light_theme = self._is_light_theme()
         light_bg = (
             (self.board_mode == "pip_board" and is_light_theme)
             or (self.board_mode == "camera" and self.image is None and is_light_theme)
@@ -546,7 +550,7 @@ class Board(QWidget):
         )
         painter = QPainter(self)
         try:
-            outer_bg = QColor("#f1f5f9") if (self.toolbar is not None and self.toolbar.theme == "nordic") else QColor("#050507")
+            outer_bg = QColor("#f1f5f9") if self._is_light_theme() else QColor("#050507")
             painter.fillRect(self.rect(), outer_bg)
             window = Fit.inside(BOARD_SIZE, (max(1, self.width()), max(1, self.height())))
             painter.translate(window.x, window.y)
@@ -600,6 +604,8 @@ class Board(QWidget):
             show_unit_circle_angles=self.show_unit_circle_angles,
                 )
             self.cache.draw(painter, self.drawing)
+            self._paint_measurements(painter)
+            self._paint_symmetry_overlay(painter)
             if self.focus_overlay_mode != "none":
                 self._paint_focus_overlay(painter)
             if self.toolbar is not None and not self.toolbar.collapsed:
@@ -643,7 +649,7 @@ class Board(QWidget):
         elif self.focus_overlay_mode == "spotlight":
             sx, sy = self.spotlight_pos
             if self.cursor is not None:
-                sx, sy = float(self.cursor.x), float(self.cursor.y)
+                sx, sy = float(self.cursor[0]), float(self.cursor[1])
             r = max(70.0, min(380.0, float(self.spotlight_radius)))
             path = QPainterPath()
             path.setFillRule(Qt.FillRule.OddEvenFill)
@@ -760,7 +766,7 @@ class Board(QWidget):
             painter.drawText(foot_rect.adjusted(0.0, 0.0, -8.0, -4.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom, ratio_txt)
 
         painter.setClipping(False)
-        is_light_pip = self.toolbar is not None and self.toolbar.theme == "nordic"
+        is_light_pip = self._is_light_theme()
         border_col = QColor(15, 23, 42, 60) if is_light_pip else QColor(255, 255, 255, 42)
         painter.setPen(QPen(border_col, 1.2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -794,18 +800,35 @@ class Board(QWidget):
         rect = self.bg_image_rect
         if rect is None:
             return
+        theme_key = str(self.ui_theme or "").strip().lower()
+        if theme_key in ("goodnotes_light", "light", "goodnotes"):
+            accent = QColor("#007AFF")
+            handle_fill = QColor("#FFFFFF")
+            halo = QColor(0, 122, 255, 36)
+        elif theme_key in ("notion_dark", "notion"):
+            accent = QColor("#D4D3CE")
+            handle_fill = QColor("#202020")
+            halo = QColor(212, 211, 206, 40)
+        else:
+            accent = QColor("#0A84FF")
+            handle_fill = QColor("#FFFFFF")
+            halo = QColor(10, 132, 255, 44)
         painter.save()
-        pen = QPen(QColor("#38bdf8"), 2.0)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(accent, 1.6)
         pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(rect)
 
-        painter.setPen(QPen(QColor("#0284c7"), 1.8))
-        painter.setBrush(QColor("#ffffff"))
-        hs = 5.5
+        hs = 6.0
         for _name, (hx, hy) in self._bg_handle_points().items():
-            painter.drawRoundedRect(QRectF(hx - hs, hy - hs, hs * 2.0, hs * 2.0), 2.5, 2.5)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(halo)
+            painter.drawEllipse(QPointF(hx, hy), hs + 3.0, hs + 3.0)
+            painter.setPen(QPen(accent, 1.8))
+            painter.setBrush(handle_fill)
+            painter.drawEllipse(QPointF(hx, hy), hs, hs)
 
         actions = self._bg_action_rects()
         font = QFont("Segoe UI", 9)
@@ -897,7 +920,7 @@ class Board(QWidget):
         painter.restore()
         if not self._laser_timer_armed:
             self._laser_timer_armed = True
-            QTimer.singleShot(20, self._laser_fade_tick)
+            QTimer.singleShot(20, self, self._laser_fade_tick)
 
     def _paint_selection_overlay(self, painter):
         select_box = getattr(self.drawing, "select_box", None)
@@ -1060,7 +1083,7 @@ class Board(QWidget):
         font.setBold(True)
         painter.setFont(font)
         fm = painter.fontMetrics()
-        is_light = self.toolbar is not None and self.toolbar.theme == "nordic"
+        is_light = self._is_light_theme()
         for tag in tags:
             tw = fm.horizontalAdvance(tag.text) + 12.0
             th = 18.0
@@ -1083,8 +1106,6 @@ class Board(QWidget):
         painter.restore()
 
     def _paint_indicators(self, painter):
-        self._paint_measurements(painter)
-        self._paint_symmetry_overlay(painter)
         self._paint_selection_overlay(painter)
         self._paint_laser_trail(painter)
         if self.bg_image is not None and self.bg_image_rect is not None and self.bg_image_selected:
@@ -1092,11 +1113,22 @@ class Board(QWidget):
         observation = self.observation
         if (self.board_mode == "pip_board" or self.show_landmarks) and observation and observation.detected:
             fit = Fit.cover(observation.frame_size, BOARD_SIZE)
-            points = [QPointF(*fit.project(point, self.mirror)) for point in observation.landmarks]
+            margin = max(0.0, min(0.25, float(getattr(self, "active_margin", 0.0))))
+            if margin > 0.0:
+                span = max(1.0 - 2.0 * margin, 1e-6)
+                points = [
+                    QPointF(*fit.project((
+                        max(0.0, min(1.0, (point[0] - margin) / span)),
+                        max(0.0, min(1.0, (point[1] - margin) / span)),
+                    ), self.mirror))
+                    for point in observation.landmarks
+                ]
+            else:
+                points = [QPointF(*fit.project(point, self.mirror)) for point in observation.landmarks]
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             if self.board_mode == "pip_board":
-                is_light_pip = self.toolbar is not None and self.toolbar.theme == "nordic"
+                is_light_pip = self._is_light_theme()
                 if self.drawing_active:
                     skel_col = QColor(59, 130, 246, 160) if is_light_pip else QColor(96, 165, 250, 175)
                     joint_col = QColor(37, 99, 235, 185) if is_light_pip else QColor(147, 197, 253, 195)
@@ -1129,6 +1161,14 @@ class Board(QWidget):
                 painter.setBrush(QColor("#47dfcb"))
                 for point in points:
                     painter.drawEllipse(point, 2, 2)
+                if getattr(observation, "two_hands_detected", False):
+                    pts2 = [QPointF(*fit.project(point, self.mirror)) for point in observation.secondary_landmarks]
+                    painter.setPen(QPen(QColor("#a855f7"), 1.8))
+                    for a, b in HAND_EDGES:
+                        painter.drawLine(pts2[a], pts2[b])
+                    painter.setBrush(QColor("#a855f7"))
+                    for pt2 in pts2:
+                        painter.drawEllipse(pt2, 2, 2)
             painter.restore()
         if self.board_mode == "pip_board" and self.image is not None and self.image.width() > 0 and self.image.height() > 0:
             self._paint_pip_camera(painter)
@@ -1176,10 +1216,12 @@ class Board(QWidget):
                 painter,
                 self.cursor,
                 self.drawing,
-                self.drawing_active,
+                self.drawing_active or self.palm_erasing,
                 self.toolbar.current_theme if self.toolbar is not None else None,
                 dwell,
                 pinch_closeness=self.pinch_closeness,
+                force_eraser=self.palm_erasing,
+                eraser_radius=self.effective_eraser_radius if self.palm_erasing else None,
             )
             if self.show_debug_cursors and self.raw_cursor is not None:
                 draw_debug_cursors(painter, self.raw_cursor, self.cursor)
@@ -1216,59 +1258,6 @@ class Board(QWidget):
             painter.restore()
         else:
             self._status_close_rect = None
-        if (
-            self.show_onboarding_hint
-            and self.live_status_text
-            and not self.drawing.strokes
-            and not self.drawing.has_active
-            and not self.bg_image_selected
-            and not self.roi_mode
-        ):
-            painter.save()
-            card_w, card_h = 316.0, 118.0
-            cx, cy = 20.0, 18.0
-            painter.setPen(QPen(QColor(255, 255, 255, 36), 1.2))
-            painter.setBrush(QColor(10, 10, 13, 234))
-            painter.drawRoundedRect(QRectF(cx, cy, card_w, card_h), 16, 16)
-
-            # Mini illustration 1: Pinch circle + finger dots (Write)
-            ic1 = QRectF(cx + 14, cy + 14, 40, 40)
-            painter.setPen(QPen(QColor("#22c55e"), 1.6))
-            painter.setBrush(QColor(34, 197, 94, 42))
-            painter.drawRoundedRect(ic1, 10, 10)
-            painter.setPen(QPen(QColor("#4ade80"), 2.2))
-            painter.drawLine(QPointF(cx + 25, cy + 44), QPointF(cx + 34, cy + 28))
-            painter.drawLine(QPointF(cx + 43, cy + 44), QPointF(cx + 34, cy + 28))
-            painter.setBrush(QColor("#22c55e"))
-            painter.drawEllipse(QPointF(cx + 34, cy + 28), 4.0, 4.0)
-
-            font = QFont("Segoe UI", 10)
-            font.setBold(True)
-            painter.setFont(font)
-            painter.setPen(QColor("#f8fafc"))
-            painter.drawText(QRectF(cx + 64, cy + 14, card_w - 76, 22), Qt.AlignmentFlag.AlignVCenter, "Başparmak + İşaret = Yaz")
-            font_sub = QFont("Segoe UI", 8)
-            painter.setFont(font_sub)
-            painter.setPen(QColor("#94a3b8"))
-            painter.drawText(QRectF(cx + 64, cy + 34, card_w - 76, 18), Qt.AlignmentFlag.AlignVCenter, "Parmak uçlarını birleştirip yaz")
-
-            # Mini illustration 2: 5-finger open palm (Erase)
-            ic2 = QRectF(cx + 14, cy + 64, 40, 40)
-            painter.setPen(QPen(QColor("#f97316"), 1.6))
-            painter.setBrush(QColor(249, 115, 22, 42))
-            painter.drawRoundedRect(ic2, 10, 10)
-            painter.setPen(QPen(QColor("#fb923c"), 2.0))
-            palm_base = QPointF(cx + 34, cy + 94)
-            for fx, fy in ((cx + 22, cy + 82), (cx + 27, cy + 72), (cx + 34, cy + 70), (cx + 41, cy + 72), (cx + 46, cy + 78)):
-                painter.drawLine(palm_base, QPointF(fx, fy))
-
-            painter.setFont(font)
-            painter.setPen(QColor("#f8fafc"))
-            painter.drawText(QRectF(cx + 64, cy + 64, card_w - 76, 22), Qt.AlignmentFlag.AlignVCenter, "5 Parmak Aç = Sil")
-            painter.setFont(font_sub)
-            painter.setPen(QColor("#94a3b8"))
-            painter.drawText(QRectF(cx + 64, cy + 84, card_w - 76, 18), Qt.AlignmentFlag.AlignVCenter, "İlk çizgiden sonra gizlenir")
-            painter.restore()
         if self.camera_status_pill:
             area = self.toolbar.area if self.toolbar is not None else Fit(0, 0, *BOARD_SIZE)
             pill_w, pill_h = 132.0, 30.0
@@ -1404,13 +1393,22 @@ class Board(QWidget):
                         event.accept()
                         return
                     if self._can_click_select_bg_image() and self.bg_image_rect.contains(QPointF(bp[0], bp[1])):
-                        self.set_background_image_selected(True)
-                        self._bg_drag_mode = "move"
-                        self._bg_drag_start = bp
-                        self._bg_drag_orig_rect = QRectF(self.bg_image_rect)
-                        self._cursor_for_bg_hit("move")
-                        event.accept()
-                        return
+                        # If a drawn stroke sits right under the click in select mode, let stroke selection win.
+                        stroke_on_top = (
+                            self.drawing.tool == "select"
+                            and hasattr(self.drawing, "select_at")
+                            and self.drawing.select_at(bp) is not None
+                        )
+                        if not stroke_on_top:
+                            if hasattr(self.drawing, "clear_selection"):
+                                self.drawing.clear_selection()
+                            self.set_background_image_selected(True)
+                            self._bg_drag_mode = "move"
+                            self._bg_drag_start = bp
+                            self._bg_drag_orig_rect = QRectF(self.bg_image_rect)
+                            self._cursor_for_bg_hit("move")
+                            event.accept()
+                            return
                 if self._begin_pointer(bp, False, event):
                     return
         super().mousePressEvent(event)
@@ -1450,6 +1448,13 @@ class Board(QWidget):
                 sb = self.drawing.selection_bounds() if hasattr(self.drawing, "selection_bounds") else None
                 if sb is not None and sb[0] - 10.0 <= bp[0] <= sb[2] + 10.0 and sb[1] - 10.0 <= bp[1] <= sb[3] + 10.0:
                     self.setCursor(Qt.CursorShape.SizeAllCursor)
+                elif (
+                    self.bg_image is not None
+                    and self.bg_image_rect is not None
+                    and self.bg_image_rect.contains(QPointF(bp[0], bp[1]))
+                    and (not hasattr(self.drawing, "select_at") or self.drawing.select_at(bp) is None)
+                ):
+                    self.setCursor(Qt.CursorShape.SizeAllCursor)
                 else:
                     self.setCursor(Qt.CursorShape.CrossCursor)
             elif self.focus_overlay_mode == "curtain" and not self._pointer_down and abs(bp[1] - self.curtain_y) <= 22.0:
@@ -1468,6 +1473,8 @@ class Board(QWidget):
                 self._bg_drag_mode = None
                 self._bg_drag_start = None
                 self._bg_drag_orig_rect = None
+                if self.on_image_rect_changed is not None:
+                    self.on_image_rect_changed(self.bg_image_scale)
                 event.accept()
                 return
             bp = self._board_point(event.position())
@@ -1498,3 +1505,16 @@ class Board(QWidget):
                 event.accept()
                 return
         super().wheelEvent(event)
+
+    def keyPressEvent(self, event):
+        if (
+            self.bg_image is not None
+            and self.bg_image_selected
+            and event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace)
+        ):
+            self.clear_background_image()
+            if self.on_image_cleared is not None:
+                self.on_image_cleared()
+            event.accept()
+            return
+        super().keyPressEvent(event)

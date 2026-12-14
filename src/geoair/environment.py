@@ -96,11 +96,15 @@ class TwoHandZoomController:
         release_threshold: float = 0.56,
         min_scale: float = 0.5,
         max_scale: float = 2.5,
+        confirm_frames: int = 2,
+        min_start_distance: float = 0.14,
     ):
         self.pinch_threshold = pinch_threshold
         self.release_threshold = release_threshold
         self.min_scale = min_scale
         self.max_scale = max_scale
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.min_start_distance = max(0.04, float(min_start_distance))
         self.active: bool = False
         self._streak: int = 0
         self._anchor_dist: float = 0.0
@@ -147,8 +151,20 @@ class TwoHandZoomController:
         hi = self.max_scale if max_scale is None else max_scale
 
         if not self.active:
+            p1 = (
+                0.5 * (observation.landmarks[0][0] + observation.landmarks[9][0]),
+                0.5 * (observation.landmarks[0][1] + observation.landmarks[9][1]),
+            )
+            p2 = (
+                0.5 * (observation.secondary_landmarks[0][0] + observation.secondary_landmarks[9][0]),
+                0.5 * (observation.secondary_landmarks[0][1] + observation.secondary_landmarks[9][1]),
+            )
+            palm_dist = hypot(p1[0] - p2[0], p1[1] - p2[1])
+            if dist < self.min_start_distance or palm_dist < self.min_start_distance:
+                self.reset()
+                return False, None
             self._streak += 1
-            if self._streak < 2:
+            if self._streak < self.confirm_frames:
                 return False, None
             self.active = True
             self._anchor_dist = dist

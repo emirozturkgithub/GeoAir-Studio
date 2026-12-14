@@ -35,7 +35,12 @@ def app_logo_icon(color: str = "#38BDF8", size: int = 22) -> QIcon:
     return QIcon(pixmap)
 
 
-def tool_icon(name: str, color: str = "#F1F5F9", size: int = 20) -> QIcon:
+def tool_icon(
+    name: str,
+    color: str = "#F1F5F9",
+    size: int = 20,
+    accent_color: str | None = None,
+) -> QIcon:
     dpr = 2.0
     pixmap = QPixmap(int(size * dpr), int(size * dpr))
     pixmap.setDevicePixelRatio(dpr)
@@ -361,6 +366,28 @@ def tool_icon(name: str, color: str = "#F1F5F9", size: int = 20) -> QIcon:
             right.lineTo(14.5, 18.0)
             right.closeSubpath()
             painter.drawPath(right)
+        elif name in ("mic_on", "mic_off"):
+            base_col = QColor(color)
+            if name == "mic_off" and base_col.alpha() == 255:
+                base_col.setAlphaF(0.68)
+            mic_pen = QPen(base_col, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(mic_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            # Capsule microphone head
+            painter.drawRoundedRect(QRectF(9.0, 3.2, 6.0, 10.6), 3.0, 3.0)
+            # U-shaped cradle arc
+            cradle = QPainterPath()
+            cradle.moveTo(6.2, 10.6)
+            cradle.arcTo(QRectF(6.2, 4.8, 11.6, 11.6), 180.0, 180.0)
+            painter.drawPath(cradle)
+            # Vertical stem & base line
+            painter.drawLine(QPointF(12.0, 16.4), QPointF(12.0, 20.0))
+            painter.drawLine(QPointF(8.4, 20.0), QPointF(15.6, 20.0))
+            if name == "mic_off":
+                slash_col = accent_color or "#EF4444"
+                slash_pen = QPen(QColor(slash_col), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+                painter.setPen(slash_pen)
+                painter.drawLine(QPointF(4.6, 19.4), QPointF(19.4, 4.6))
     finally:
         painter.end()
     return QIcon(pixmap)

@@ -1,9 +1,11 @@
 import sys
-from dataclasses import dataclass
-from time import perf_counter_ns
+from dataclasses import dataclass, field
+from time import perf_counter_ns, sleep
 from threading import Event
 
 from .mailbox import LatestFrame
+
+MSMF_RETRY_DELAY_S = 0.20
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,7 @@ class Camera:
 class CameraFormat:
     size: tuple[int, int]
     fps: float
+    backend: str = field(default="", compare=False)
 
 
 def backends():
@@ -31,7 +34,7 @@ def backends():
 
 
 def backend_id(cv, backend: str):
-    return {"DSHOW": cv.CAP_DSHOW, "MSMF": cv.CAP_MSMF, "AUTO": cv.CAP_ANY}[backend]
+    return {"DSHOW": cv.CAP_DSHOW, "MSMF": cv.CAP_MSMF, "AUTO": cv.CAP_ANY}.get(backend, cv.CAP_ANY)
 
 
 def list_cameras(cancel: Event, max_indices: int = 5) -> list[Camera]:
@@ -64,9 +67,16 @@ def list_cameras(cancel: Event, max_indices: int = 5) -> list[Camera]:
 
 
 class CameraEngine:
-    def __init__(self, device: Camera, requested: CameraFormat):
+    def __init__(
+        self,
+        device: Camera,
+        requested: CameraFormat,
+        msmf_retry_delay: float = MSMF_RETRY_DELAY_S,
+    ):
         self.device = device
         self.requested = requested
+        self.msmf_retry_delay = max(0.0, float(msmf_retry_delay))
+        self.actual_backend: str = ""
 
     def _candidate_backends(self) -> tuple[str, ...]:
         if self.device.backend == "AUTO":
@@ -76,15 +86,24 @@ class CameraEngine:
             return (self.device.backend, other)
         return (self.device.backend,)
 
-    def _open_capture(self, cv):
-        last_cap = None
+    def _open_capture(self, cv, stop: Event | None = None):
+        self.actual_backend = ""
         for backend in self._candidate_backends():
-            cap = cv.VideoCapture(self.device.index, backend_id(cv, backend))
-            if cap.isOpened():
-                return cap
-            cap.release()
-            last_cap = cap
-        return last_cap
+            attempts = 2 if backend == "MSMF" else 1
+            for attempt in range(attempts):
+                if stop is not None and stop.is_set():
+                    return None
+                cap = cv.VideoCapture(self.device.index, backend_id(cv, backend))
+                if cap.isOpened():
+                    self.actual_backend = backend
+                    return cap
+                cap.release()
+                if attempt + 1 < attempts and self.msmf_retry_delay > 0:
+                    if stop is not None:
+                        stop.wait(self.msmf_retry_delay)
+                    else:
+                        sleep(self.msmf_retry_delay)
+        return None
 
     def run(self, stop: Event, frames: LatestFrame, on_format, on_frame):
         from contextlib import closing
@@ -97,7 +116,7 @@ class CameraEngine:
     def capture(self, stop: Event, on_format):
         import cv2 as cv
 
-        cap = self._open_capture(cv)
+        cap = self._open_capture(cv, stop)
         try:
             if stop.is_set():
                 return
@@ -151,7 +170,7 @@ class CameraEngine:
                     if not reported_fps or reported_fps <= 0:
                         reported_fps = cap.get(cv.CAP_PROP_FPS)
                     current_size = width, height
-                    on_format(CameraFormat(current_size, reported_fps))
+                    on_format(CameraFormat(current_size, reported_fps, backend=self.actual_backend))
                 yield time_ns, pixels
         finally:
             if cap is not None:

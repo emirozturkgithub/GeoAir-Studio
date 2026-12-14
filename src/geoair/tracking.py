@@ -42,7 +42,7 @@ class HandTrackingEngine:
                 delegate=mp.tasks.BaseOptions.Delegate.CPU,
             ),
             running_mode=mp.tasks.vision.RunningMode.VIDEO,
-            num_hands=1,
+            num_hands=2,
             min_hand_detection_confidence=0.45,
             min_hand_presence_confidence=0.45,
             min_tracking_confidence=0.35,
@@ -92,4 +92,10 @@ class HandTrackingEngine:
             depths = ()
         elif not landmarks or not all(isfinite(z) for z in depths):
             depths = ()
-        return HandObservation(time_ns, (width, height), landmarks, depths), model_ms
+        secondary_landmarks = ()
+        if len(result.hand_landmarks) >= 2:
+            hand2 = result.hand_landmarks[1]
+            cand2 = tuple((point.x, point.y) for point in hand2)
+            if len(cand2) == 21 and all(isfinite(x) and isfinite(y) for x, y in cand2):
+                secondary_landmarks = cand2
+        return HandObservation(time_ns, (width, height), landmarks, depths, secondary_landmarks), model_ms

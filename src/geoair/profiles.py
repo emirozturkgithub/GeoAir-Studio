@@ -16,4 +16,13 @@ PROFILES = {
     "Studio": Profile("Studio", (1920, 1080), 640, 60, 60),
 }
 
+PROFILE_ORDER: tuple[str, ...] = ("Lite", "Balanced", "Studio")
+DEFAULT_PROFILE: str = "Balanced"
+
+PROFILE_LABELS: dict[str, str] = {
+    "Lite": "Hızlı · 480p (Düşük CPU)",
+    "Balanced": "Dengeli · 720p (Önerilen)",
+    "Studio": "Yüksek · 1080p",
+}
+
 CAMERA_SIZES = ((640, 480), (1280, 720), (1920, 1080))

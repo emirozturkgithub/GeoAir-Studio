@@ -1,10 +1,10 @@
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from math import atan2, cos, hypot, pi, radians, sin
 from typing import Literal, Sequence
 
-from .config import Point
+from .config import BOARD_SIZE, Point
 from .geometry import distance, segment_distance
 from .gestures import PenEvent
 from .shapes import RecognizedShape, recognize_shape
@@ -17,7 +17,7 @@ MAX_DOCUMENT_POINTS = 40_000
 MAX_HISTORY_POINTS = 40_000
 MAX_HISTORY_ACTIONS = 32
 
-ToolMode = Literal["pointer", "pen", "eraser", "shape"]
+ToolMode = Literal["pointer", "pen", "eraser", "shape", "select", "laser"]
 PenType = Literal["marker", "fountain", "highlighter"]
 ShapeKind = Literal["line", "dashed", "arrow", "rect", "ellipse", "triangle", "polygon"]
 
@@ -341,15 +341,25 @@ class StrokeEngine:
         self.pen_type: PenType = "marker"
         self.shape: ShapeKind = "line"
         self.smart_shapes: bool = False
+        self.symmetry: bool = False
         self.eraser_radius = 17
+        self.eraser_mode: Literal["stroke", "area"] = "stroke"
         self.erase_previous: Point | None = None
         self.erased: list[Stroke] = []
+        self.erased_added: list[Stroke] = []
         self.point_count = 0
         self.history: deque[UndoAction] = deque()
         self.history_weight = 0
         self.redo_stack: deque[UndoAction] = deque()
         self.redo_weight = 0
         self.next_uid = 0
+        self.selected_uids: set[int] = set()
+        self.select_box: tuple[float, float, float, float] | None = None
+        self._select_anchor: Point | None = None
+        self._select_dragging: bool = False
+        self._select_last_point: Point | None = None
+        self._select_orig_strokes: list[Stroke] = []
+        self._select_moved: bool = False
 
     @property
     def eraser(self) -> bool:
@@ -376,6 +386,7 @@ class StrokeEngine:
             self.active is not None
             or self.active_shape is not None
             or self.erase_previous is not None
+            or self._select_anchor is not None
         )
 
     def _push_history(self, action: UndoAction):
@@ -403,9 +414,12 @@ class StrokeEngine:
         if event.kind == "end":
             self.finish(event.opening, start_ratio, event.time_ns)
             return
-        if self.tool == "pointer":
+        if self.tool in ("pointer", "laser"):
             return
         assert event.point is not None
+        if self.tool == "select":
+            self._handle_select(event)
+            return
         if self.tool == "eraser":
             if event.kind == "begin":
                 self.finish()
@@ -475,14 +489,24 @@ class StrokeEngine:
                         self.next_uid + 1, recognized, self.active.color, self.active.width,
                         self.active.pen_type, samples[0].time_ns, samples[-1].time_ns,
                     )
-                if len(stroke.samples) > available:
-                    return False
-                self.strokes.append(stroke)
-                self.point_count += len(stroke.samples)
-                self._remember(UndoAction(added=raw_stroke))
-                if recognized is not None:
-                    self.next_uid = stroke.uid
-                    self._remember(UndoAction(added=stroke, removed=(raw_stroke,)))
+                if self.symmetry and recognized is None:
+                    if len(stroke.samples) * 2 > available:
+                        return False
+                    self.next_uid += 1
+                    mirrored = self._mirror_stroke_x(stroke, BOARD_SIZE[0], self.next_uid)
+                    self.strokes.append(stroke)
+                    self.strokes.append(mirrored)
+                    self.point_count += len(stroke.samples) + len(mirrored.samples)
+                    self._remember(UndoAction(added_many=(stroke, mirrored)))
+                else:
+                    if len(stroke.samples) > available:
+                        return False
+                    self.strokes.append(stroke)
+                    self.point_count += len(stroke.samples)
+                    self._remember(UndoAction(added=raw_stroke))
+                    if recognized is not None:
+                        self.next_uid = stroke.uid
+                        self._remember(UndoAction(added=stroke, removed=(raw_stroke,)))
             self.active = None
         if self.active_shape is not None:
             if distance(self.active_shape.start, self.active_shape.end) >= 4.0:
@@ -493,10 +517,12 @@ class StrokeEngine:
                 self.point_count += len(stroke.samples)
                 self._remember(UndoAction(added=stroke))
             self.active_shape = None
-        if self.erased:
-            self._remember(UndoAction(removed=tuple(self.erased)))
+        if self.erased or self.erased_added:
+            self._remember(UndoAction(removed=tuple(self.erased), added_many=tuple(self.erased_added)))
             self.erased.clear()
+            self.erased_added.clear()
         self.erase_previous = None
+        self._commit_select_interaction()
         return True
 
     def convert_last_stroke_to_shape(self, aspect_ratio: float = 1.0) -> RecognizedShape | None:
@@ -533,6 +559,8 @@ class StrokeEngine:
         color: str | None = None,
         width: int | None = None,
         time_ns: int = 0,
+        key_points: list[tuple[Point, str, str]] | None = None,
+        record_history: bool = True,
     ) -> list[Stroke]:
         branches = [branch for branch in branches if len(branch) >= 2]
         if not branches or not self.finish(reserve_points=sum(map(len, branches))):
@@ -561,8 +589,63 @@ class StrokeEngine:
             self.strokes.append(stroke)
             added.append(stroke)
             self.point_count += len(samples)
-        self._remember(UndoAction(added_many=tuple(added)))
+        for kp_pt, kp_label, _kp_kind in (key_points or ()):
+            if self.point_count + 2 > MAX_DOCUMENT_POINTS:
+                break
+            self.next_uid += 1
+            kp_stroke = Stroke(
+                uid=self.next_uid,
+                samples=(Sample(kp_pt, time_ns), Sample(kp_pt, time_ns)),
+                color=use_color,
+                width=use_width,
+                bounds=(kp_pt[0] - 8.0, kp_pt[1] - 8.0, kp_pt[0] + 8.0, kp_pt[1] + 8.0),
+                pen_type="marker",
+                shape="keypoint",
+                label=kp_label,
+                label_point=kp_pt,
+                is_graph=True,
+            )
+            self.strokes.append(kp_stroke)
+            added.append(kp_stroke)
+            self.point_count += 2
+        if record_history:
+            self._remember(UndoAction(added_many=tuple(added)))
         self.revision += 1
+        return added
+
+    def replace_strokes_silent(
+        self,
+        old_uids,
+        branches: list[list[Point]],
+        label: str | None = None,
+        label_point: Point | None = None,
+        color: str | None = None,
+        width: int | None = None,
+        time_ns: int = 0,
+        key_points: list[tuple[Point, str, str]] | None = None,
+    ) -> list[Stroke]:
+        """Replace a parametric graph in-place during live slider drag without flooding Undo."""
+        uid_set = set(old_uids or ())
+        if uid_set:
+            self.strokes = [s for s in self.strokes if s.uid not in uid_set]
+            self.selected_uids.difference_update(uid_set)
+            self.point_count = sum(len(s.samples) for s in self.strokes)
+        added = self.add_graph_strokes(
+            branches,
+            label=label,
+            label_point=label_point,
+            color=color,
+            width=width,
+            time_ns=time_ns,
+            key_points=key_points,
+            record_history=False,
+        )
+        if uid_set and added:
+            for idx in range(len(self.history) - 1, -1, -1):
+                act = self.history[idx]
+                if act.added_many and any(s.uid in uid_set for s in act.added_many):
+                    self.history[idx] = UndoAction(added_many=tuple(added))
+                    break
         return added
 
     def classify_roi(self, roi_rect: tuple[float, float, float, float]) -> Literal["empty", "graph_only", "handwriting"]:
@@ -612,18 +695,79 @@ class StrokeEngine:
         radius = self.eraser_radius
         left, right = sorted((a[0], b[0]))
         top, bottom = sorted((a[1], b[1]))
-        survivors = []
+        survivors: list[Stroke] = []
+        changed = False
         for stroke in self.strokes:
             sx, sy, ex, ey = stroke.bounds
             area_overlaps = left - radius <= ex and right + radius >= sx and (
                 top - radius <= ey and bottom + radius >= sy
             )
-            if area_overlaps and self._hits(stroke, a, b):
-                self.erased.append(stroke)
+            if not area_overlaps:
+                survivors.append(stroke)
+                continue
+            if self.eraser_mode == "area" and stroke.shape is None and len(stroke.samples) >= 2:
+                hit_r = radius + effective_width(stroke.width, stroke.pen_type) / 2.0
+                keep_flags = [
+                    segment_distance(s.point, s.point, a, b) > hit_r
+                    for s in stroke.samples
+                ]
+                # Also break segments whose interior crosses the eraser circle
+                runs: list[list[Sample]] = []
+                cur_run: list[Sample] = []
+                for idx, sample in enumerate(stroke.samples):
+                    if not keep_flags[idx]:
+                        if len(cur_run) >= 2:
+                            runs.append(cur_run)
+                        cur_run = []
+                    else:
+                        if cur_run and segment_distance(cur_run[-1].point, sample.point, a, b) <= hit_r:
+                            if len(cur_run) >= 2:
+                                runs.append(cur_run)
+                            cur_run = [sample]
+                        else:
+                            cur_run.append(sample)
+                if len(cur_run) >= 2:
+                    runs.append(cur_run)
+
+                if len(runs) == 1 and len(runs[0]) == len(stroke.samples):
+                    survivors.append(stroke)
+                    continue
+
+                changed = True
+                if stroke in self.erased_added:
+                    self.erased_added.remove(stroke)
+                else:
+                    self.erased.append(stroke)
+                self.point_count -= len(stroke.samples)
+                half_w = effective_width(stroke.width, stroke.pen_type) / 2.0
+                for run in runs:
+                    self.next_uid += 1
+                    xs = [pt.point[0] for pt in run]
+                    ys = [pt.point[1] for pt in run]
+                    frag = Stroke(
+                        self.next_uid,
+                        tuple(run),
+                        stroke.color,
+                        stroke.width,
+                        (min(xs) - half_w, min(ys) - half_w, max(xs) + half_w, max(ys) + half_w),
+                        pen_type=stroke.pen_type,
+                        shape=None,
+                        angle=0.0,
+                        is_graph=stroke.is_graph,
+                    )
+                    survivors.append(frag)
+                    self.erased_added.append(frag)
+                    self.point_count += len(frag.samples)
+            elif self._hits(stroke, a, b):
+                changed = True
+                if stroke in self.erased_added:
+                    self.erased_added.remove(stroke)
+                else:
+                    self.erased.append(stroke)
                 self.point_count -= len(stroke.samples)
             else:
                 survivors.append(stroke)
-        if len(survivors) != len(self.strokes):
+        if changed:
             self.strokes = survivors
             self.revision += 1
 
@@ -649,6 +793,7 @@ class StrokeEngine:
 
     def clear(self):
         self.finish()
+        self.clear_selection()
         if self.strokes:
             self._remember(UndoAction(removed=tuple(self.strokes)))
             self.strokes.clear()
@@ -669,6 +814,8 @@ class StrokeEngine:
         if action.removed:
             self.strokes = sorted([*self.strokes, *action.removed], key=lambda stroke: stroke.uid)
         self._push_redo(action)
+        live_uids = {stroke.uid for stroke in self.strokes}
+        self.selected_uids.intersection_update(live_uids)
         self.point_count = sum(len(stroke.samples) for stroke in self.strokes)
         self.revision += 1
         return True
@@ -688,6 +835,320 @@ class StrokeEngine:
         if to_add:
             self.strokes = sorted([*self.strokes, *to_add], key=lambda stroke: stroke.uid)
         self._push_history(action)
+        live_uids = {stroke.uid for stroke in self.strokes}
+        self.selected_uids.intersection_update(live_uids)
         self.point_count = sum(len(stroke.samples) for stroke in self.strokes)
         self.revision += 1
         return True
+
+    @staticmethod
+    def _mirror_stroke_x(stroke: Stroke, board_width: float, uid: int) -> Stroke:
+        new_samples = tuple(
+            Sample((board_width - s.point[0], s.point[1]), s.time_ns, s.ratio)
+            for s in stroke.samples
+        )
+        bx0, by0, bx1, by1 = stroke.bounds
+        return Stroke(
+            uid=uid,
+            samples=new_samples,
+            color=stroke.color,
+            width=stroke.width,
+            bounds=(board_width - bx1, by0, board_width - bx0, by1),
+            pen_type=stroke.pen_type,
+            shape=stroke.shape,
+            angle=-stroke.angle,
+            label=None,
+            label_point=None,
+            is_graph=stroke.is_graph,
+        )
+
+    @staticmethod
+    def _shift_stroke(stroke: Stroke, dx: float, dy: float, uid: int | None = None) -> Stroke:
+        new_samples = tuple(
+            Sample((s.point[0] + dx, s.point[1] + dy), s.time_ns, s.ratio)
+            for s in stroke.samples
+        )
+        bx0, by0, bx1, by1 = stroke.bounds
+        new_lp = (
+            (stroke.label_point[0] + dx, stroke.label_point[1] + dy)
+            if stroke.label_point is not None
+            else None
+        )
+        return Stroke(
+            uid=stroke.uid if uid is None else uid,
+            samples=new_samples,
+            color=stroke.color,
+            width=stroke.width,
+            bounds=(bx0 + dx, by0 + dy, bx1 + dx, by1 + dy),
+            pen_type=stroke.pen_type,
+            shape=stroke.shape,
+            angle=stroke.angle,
+            label=stroke.label,
+            label_point=new_lp,
+            is_graph=stroke.is_graph,
+        )
+
+    def clear_selection(self):
+        self.selected_uids.clear()
+        self.select_box = None
+        self._select_anchor = None
+        self._select_dragging = False
+        self._select_last_point = None
+        self._select_orig_strokes.clear()
+        self._select_moved = False
+
+    def selection_bounds(self) -> tuple[float, float, float, float] | None:
+        if not self.selected_uids:
+            return None
+        chosen = [s for s in self.strokes if s.uid in self.selected_uids]
+        if not chosen:
+            self.selected_uids.clear()
+            return None
+        return (
+            min(s.bounds[0] for s in chosen),
+            min(s.bounds[1] for s in chosen),
+            max(s.bounds[2] for s in chosen),
+            max(s.bounds[3] for s in chosen),
+        )
+
+    def _hit_stroke_point(self, stroke: Stroke, pt: Point, tolerance: float = 12.0) -> bool:
+        sx, sy, ex, ey = stroke.bounds
+        if pt[0] < sx - tolerance or pt[0] > ex + tolerance or pt[1] < sy - tolerance or pt[1] > ey + tolerance:
+            return False
+        radius = tolerance + effective_width(stroke.width, stroke.pen_type) / 2.0
+        if stroke.shape is not None:
+            for p1, p2 in shape_segments(
+                stroke.shape,
+                stroke.samples[0].point,
+                stroke.samples[-1].point,
+                stroke.samples,
+                stroke.angle,
+            ):
+                if segment_distance(p1, p2, pt, pt) <= radius:
+                    return True
+            return False
+        previous = stroke.samples[0].point
+        for sample in stroke.samples:
+            if segment_distance(previous, sample.point, pt, pt) <= radius:
+                return True
+            previous = sample.point
+        return False
+
+    def select_at(self, pt: Point, tolerance: float = 12.0) -> Stroke | None:
+        for stroke in reversed(self.strokes):
+            if self._hit_stroke_point(stroke, pt, tolerance):
+                return stroke
+        return None
+
+    def select_in_rect(self, rect: tuple[float, float, float, float]) -> set[int]:
+        left, right = sorted((rect[0], rect[2]))
+        top, bottom = sorted((rect[1], rect[3]))
+        uids: set[int] = set()
+        for stroke in self.strokes:
+            sx, sy, ex, ey = stroke.bounds
+            if ex >= left and sx <= right and ey >= top and sy <= bottom:
+                uids.add(stroke.uid)
+        return uids
+
+    def _handle_select(self, event: PenEvent):
+        assert event.point is not None
+        pt = event.point
+        if event.kind == "begin":
+            self.finish()
+            bounds = self.selection_bounds()
+            in_existing_box = (
+                bounds is not None
+                and bounds[0] - 10.0 <= pt[0] <= bounds[2] + 10.0
+                and bounds[1] - 10.0 <= pt[1] <= bounds[3] + 10.0
+            )
+            if not in_existing_box:
+                hit = self.select_at(pt)
+                if hit is not None:
+                    self.selected_uids = {hit.uid}
+                    in_existing_box = True
+                else:
+                    self.selected_uids.clear()
+            self._select_anchor = pt
+            if in_existing_box and self.selected_uids:
+                self._select_dragging = True
+                self._select_last_point = pt
+                self._select_orig_strokes = [s for s in self.strokes if s.uid in self.selected_uids]
+                self._select_moved = False
+                self.select_box = None
+            else:
+                self._select_dragging = False
+                self._select_last_point = None
+                self._select_orig_strokes.clear()
+                self._select_moved = False
+                self.select_box = (pt[0], pt[1], pt[0], pt[1])
+        elif event.kind == "point" and self._select_anchor is not None:
+            if self._select_dragging and self._select_last_point is not None:
+                dx = pt[0] - self._select_last_point[0]
+                dy = pt[1] - self._select_last_point[1]
+                if abs(dx) > 1e-4 or abs(dy) > 1e-4:
+                    self.strokes = [
+                        self._shift_stroke(s, dx, dy) if s.uid in self.selected_uids else s
+                        for s in self.strokes
+                    ]
+                    self._select_last_point = pt
+                    self._select_moved = True
+                    self.revision += 1
+            else:
+                self.select_box = (self._select_anchor[0], self._select_anchor[1], pt[0], pt[1])
+                self.selected_uids = self.select_in_rect(self.select_box)
+
+    def _commit_select_interaction(self):
+        if self._select_dragging:
+            if self._select_moved and self._select_orig_strokes:
+                new_strokes: list[Stroke] = []
+                added_many: list[Stroke] = []
+                new_selected: set[int] = set()
+                for s in self.strokes:
+                    if s.uid in self.selected_uids:
+                        self.next_uid += 1
+                        committed = self._shift_stroke(s, 0.0, 0.0, uid=self.next_uid)
+                        new_strokes.append(committed)
+                        added_many.append(committed)
+                        new_selected.add(committed.uid)
+                    else:
+                        new_strokes.append(s)
+                self.strokes = new_strokes
+                self.selected_uids = new_selected
+                self._remember(
+                    UndoAction(
+                        removed=tuple(self._select_orig_strokes),
+                        added_many=tuple(added_many),
+                    )
+                )
+                self.revision += 1
+            self._select_dragging = False
+            self._select_orig_strokes.clear()
+            self._select_last_point = None
+            self._select_moved = False
+        if self.select_box is not None:
+            self.selected_uids = self.select_in_rect(self.select_box)
+            self.select_box = None
+        self._select_anchor = None
+
+    def translate_selected(self, dx: float, dy: float) -> bool:
+        self.finish()
+        if not self.selected_uids or (abs(dx) <= 1e-4 and abs(dy) <= 1e-4):
+            return False
+        originals = [s for s in self.strokes if s.uid in self.selected_uids]
+        if not originals:
+            self.selected_uids.clear()
+            return False
+        new_strokes: list[Stroke] = []
+        moved: list[Stroke] = []
+        new_selected: set[int] = set()
+        for s in self.strokes:
+            if s.uid in self.selected_uids:
+                self.next_uid += 1
+                shifted = self._shift_stroke(s, dx, dy, uid=self.next_uid)
+                new_strokes.append(shifted)
+                moved.append(shifted)
+                new_selected.add(shifted.uid)
+            else:
+                new_strokes.append(s)
+        self.strokes = new_strokes
+        self.selected_uids = new_selected
+        self._remember(UndoAction(removed=tuple(originals), added_many=tuple(moved)))
+        self.revision += 1
+        return True
+
+    def delete_selected(self) -> int:
+        self.finish()
+        if not self.selected_uids:
+            return 0
+        removed = [s for s in self.strokes if s.uid in self.selected_uids]
+        if not removed:
+            self.selected_uids.clear()
+            return 0
+        self.strokes = [s for s in self.strokes if s.uid not in self.selected_uids]
+        self.selected_uids.clear()
+        self.point_count = sum(len(s.samples) for s in self.strokes)
+        self._remember(UndoAction(removed=tuple(removed)))
+        self.revision += 1
+        return len(removed)
+
+    def delete_strokes_by_uids(self, uids) -> int:
+        self.finish()
+        uid_set = set(uids or ())
+        if not uid_set:
+            return 0
+        removed = [s for s in self.strokes if s.uid in uid_set]
+        if not removed:
+            return 0
+        self.strokes = [s for s in self.strokes if s.uid not in uid_set]
+        self.selected_uids.difference_update(uid_set)
+        self.point_count = sum(len(s.samples) for s in self.strokes)
+        self._remember(UndoAction(removed=tuple(removed)))
+        self.revision += 1
+        return len(removed)
+
+    def recolor_strokes_by_uids(self, uids, new_color: str) -> int:
+        uid_set = set(uids or ())
+        if not uid_set or not new_color:
+            return 0
+        originals = []
+        updated = []
+        new_strokes = []
+        for s in self.strokes:
+            if s.uid in uid_set:
+                originals.append(s)
+                ns = replace(s, color=new_color)
+                updated.append(ns)
+                new_strokes.append(ns)
+            else:
+                new_strokes.append(s)
+        if not originals:
+            return 0
+        self.strokes = new_strokes
+        self._remember(UndoAction(removed=tuple(originals), added_many=tuple(updated)))
+        self.revision += 1
+        return len(originals)
+
+
+    def add_text_stroke(
+        self,
+        text: str,
+        position: Point,
+        color: str | None = None,
+        font_size: int = 24,
+        time_ns: int = 0,
+    ) -> Stroke | None:
+        clean = (text or "").strip()
+        if not clean:
+            return None
+        self.finish()
+        if self.point_count + 2 > MAX_DOCUMENT_POINTS:
+            return None
+        fsize = max(14, min(64, int(font_size)))
+        lines = clean.splitlines() or [clean]
+        max_chars = max(len(line) for line in lines)
+        est_w = max(84.0, min(720.0, max_chars * fsize * 0.60 + 22.0))
+        est_h = max(34.0, len(lines) * fsize * 1.40 + 16.0)
+        bw, bh = BOARD_SIZE
+        x0 = max(20.0, min(bw - est_w - 20.0, float(position[0])))
+        y0 = max(20.0, min(bh - est_h - 20.0, float(position[1])))
+        x1 = min(bw - 12.0, x0 + est_w)
+        y1 = min(bh - 12.0, y0 + est_h)
+        p0 = (x0, y0)
+        p1 = (x1, y1)
+        self.next_uid += 1
+        stroke = Stroke(
+            uid=self.next_uid,
+            samples=(Sample(p0, time_ns), Sample(p1, time_ns)),
+            color=self.color if color is None else color,
+            width=fsize,
+            bounds=(x0, y0, x1, y1),
+            shape="text",
+            pen_type="marker",
+            label=clean,
+            label_point=p0,
+        )
+        self.strokes.append(stroke)
+        self.point_count += 2
+        self._remember(UndoAction(added=stroke))
+        self.revision += 1
+        return stroke

@@ -111,6 +111,7 @@ class MathEngineCoreTests(unittest.TestCase):
             self.assertFalse(res.ok)
             self.assertIn("setup.bat --with-ocr", res.message)
 
+    @unittest.skipUnless(find_spec("PySide6") is not None, "PySide6-Essentials kurulu değil.")
     def test_multiple_parabola_labels_do_not_overlap(self):
         from geoair.raster import layout_label_rects
 

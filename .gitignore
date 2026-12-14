@@ -1,7 +1,10 @@
 .venv/
+dist/
+build/
 __pycache__/
 *.py[cod]
 assets/models/*.task
 assets/models/*.tmp
 assets/models/latex_ocr/
 geoair_settings.json
+autosave_recovery.geoair

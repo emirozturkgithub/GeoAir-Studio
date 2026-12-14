@@ -9,10 +9,12 @@ from .mailbox import LatestFrame
 @dataclass(frozen=True)
 class Camera:
     index: int
-    backend: str
+    backend: str = "AUTO"
 
     @property
     def label(self):
+        if self.backend == "AUTO":
+            return f"Kamera {self.index}"
         return f"Kamera {self.index} · {self.backend}"
 
 
@@ -23,7 +25,9 @@ class CameraFormat:
 
 
 def backends():
-    return ("DSHOW", "MSMF") if sys.platform == "win32" else ("AUTO",)
+    # Prefer Windows Media Foundation (MSMF) first for smooth MJPG/NV12 frame rates,
+    # while keeping DirectShow (DSHOW) available in the selector for legacy webcams.
+    return ("MSMF", "DSHOW") if sys.platform == "win32" else ("AUTO",)
 
 
 def backend_id(cv, backend: str):
@@ -31,10 +35,15 @@ def backend_id(cv, backend: str):
 
 
 def list_cameras(cancel: Event, max_indices: int = 5) -> list[Camera]:
+    """Discover cameras across supported backends, stopping early after empty indices."""
     import cv2 as cv
 
-    found = []
+    found: list[Camera] = []
+    consecutive_misses = 0
     for index in range(max_indices):
+        if cancel.is_set():
+            return found
+        opened_any = False
         for backend in backends():
             if cancel.is_set():
                 return found
@@ -42,8 +51,15 @@ def list_cameras(cancel: Event, max_indices: int = 5) -> list[Camera]:
             try:
                 if cap.isOpened():
                     found.append(Camera(index, backend))
+                    opened_any = True
             finally:
                 cap.release()
+        if opened_any:
+            consecutive_misses = 0
+        else:
+            consecutive_misses += 1
+            if consecutive_misses >= 2:
+                break
     return found
 
 
@@ -51,6 +67,24 @@ class CameraEngine:
     def __init__(self, device: Camera, requested: CameraFormat):
         self.device = device
         self.requested = requested
+
+    def _candidate_backends(self) -> tuple[str, ...]:
+        if self.device.backend == "AUTO":
+            return backends()
+        if sys.platform == "win32" and self.device.backend in ("DSHOW", "MSMF"):
+            other = "DSHOW" if self.device.backend == "MSMF" else "MSMF"
+            return (self.device.backend, other)
+        return (self.device.backend,)
+
+    def _open_capture(self, cv):
+        last_cap = None
+        for backend in self._candidate_backends():
+            cap = cv.VideoCapture(self.device.index, backend_id(cv, backend))
+            if cap.isOpened():
+                return cap
+            cap.release()
+            last_cap = cap
+        return last_cap
 
     def run(self, stop: Event, frames: LatestFrame, on_format, on_frame):
         from contextlib import closing
@@ -63,11 +97,11 @@ class CameraEngine:
     def capture(self, stop: Event, on_format):
         import cv2 as cv
 
-        cap = cv.VideoCapture(self.device.index, backend_id(cv, self.device.backend))
+        cap = self._open_capture(cv)
         try:
             if stop.is_set():
                 return
-            if not cap.isOpened():
+            if cap is None or not cap.isOpened():
                 raise OSError(f"{self.device.label} açılamadı. Başka bir kamera veya arka uç seç.")
             cap.set(cv.CAP_PROP_BUFFERSIZE, 1)
             if (
@@ -120,4 +154,5 @@ class CameraEngine:
                     on_format(CameraFormat(current_size, reported_fps))
                 yield time_ns, pixels
         finally:
-            cap.release()
+            if cap is not None:
+                cap.release()

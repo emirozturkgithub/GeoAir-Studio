@@ -1,41 +1,38 @@
-# GeoAir Studio V0.4
+# GeoAir Studio V0.6
 
 GeoAir Studio, başparmağınla işaret parmağını birleştirerek veya yalnızca işaret parmağını kaldırarak kamera görüntüsü, Lightboard veya sınıf tahtası üzerinde yazı yazabileceğin modern bir Windows masaüstü tahtasıdır. Tek el takibi bilgisayarın işlemcisinde çalışır ve kamera kareleri bellekte işlenir.
+
+## V0.6 Yenilikleri
+
+- **3 yeni arayüz teması ve ilk açılış tema seçicisi eklendi.** Apple, GoodNotes, Procreate ve Notion tasarım çizgisinden esinlenen **GoodNotes Açık** (varsayılan), **Procreate Koyu** ve **Notion Karanlık** temaları eklendi. İlk açılışta canlı önizlemeli tema seçici karşılar; istediğin zaman **Ayarlar** çekmecesinden temayı değiştirebilirsin.
+- **HiDPI / Retina görüntü kalitesi yenilendi.** Renk paleti daireleri, gökkuşağı çemberi, araç ikonları ve sayfa önizlemeleri 2x yüksek çözünürlüklü vektörel anti-aliasing ile yeniden çizildi; Windows ClearType metin kenar haleleri giderildi.
+- **Tek tıkla Windows `.exe` derleyici (`EXE_OLUSTUR.bat`) eklendi.** `EXE_OLUSTUR.bat` ve `geoair.spec` ile Python kurulu olmayan Windows bilgisayarlarda doğrudan çalışabilen tek dosya `dist\GeoAirStudio.exe` üretebilirsin. Ayarlar (`geoair_settings.json`) ve otomatik kurtarma dosyası `.exe` yanında kalıcı olarak saklanır.
+- **Resim aracı `Belge` olarak genişletildi (PDF + Görsel).** Artık hem çok sayfalı **PDF** belgelerini hem de **PNG, JPG ve JPEG** görsellerini tek menüden açabilir veya doğrudan tahtaya sürükleyip bırakabilirsin.
+- **Sayfalar çekmecesi ve alt sayfa çubuğu iyileştirildi.** Sayfa kartları gerçek çizim önizlemelerini gösterir, uzun sayfa adları sağdaki düzenleme/silme düğmelerini taşırmadan kısaltılır ve alt sayfa çubuğu sadeleştirildi (tüm defteri PDF kaydetme özelliği Sayfalar çekmecesinde ve `Ctrl+Shift+P` kısayolunda yer alır).
+- **Birim Çember kılavuzuna açılır-kapanır açı etiketleri eklendi.** Kılavuz menüsünden Birim Çember seçildiğinde derece ve radyan etiketlerini tek tıkla açıp kapatabilirsin.
+- **Serbest Mod düzenlendi.** Yatay araç çubuğundaki `Metin` ve `Şekil` hizalaması, 9 renkli palet yerleşimi, simetri davranışı ve sayfa çekmecesi geçişleri kararlı hale getirildi.
 
 ## Windows kurulumu
 
 1. Arşivi bir klasöre çıkar. [Python 3.12 x64](https://www.python.org/downloads/windows/) kurulu olmalı (`setup.bat` eksikse `winget` ile otomatik kurulum da önerir).
 2. Proje klasöründe `setup.bat` çalıştır (isteğe bağlı yerel denklem OCR ağırlıkları için `setup.bat --with-ocr` kullanabilirsin). Betik yerel bir `.venv` oluşturur, sabitlenmiş paketleri kurar ve yaklaşık 7,5 MiB boyutundaki Google modelini indirip SHA-256 ile doğrular.
 3. `run.bat` dosyasını aç. İlk açılışta seçicinin dolmasını bekle, ardından **Kamerayı aç** düğmesine bas.
-4. Elini kameraya göster ve parmaklarını ayır. İmleci görmek için işaret parmağını hareket ettir. Yazmak için parmak uçlarını birleştir (veya **Çizim Jesti** olarak **Tek Parmak** modunu seçip yalnızca işaret parmağını aç), durmak için bırak.
+4. *(İsteğe bağlı — Tek Dosya `.exe`)* Başka bir Windows bilgisayarda Python kurmadan çalıştırmak için `EXE_OLUSTUR.bat` dosyasını çalıştırıp `dist\GeoAirStudio.exe` üretebilirsin.
+5. Elini kameraya göster ve parmaklarını ayır. İmleci görmek için işaret parmağını hareket ettir. Yazmak için parmak uçlarını birleştir (veya **Çizim Jesti** olarak **Tek Parmak** modunu seçip yalnızca işaret parmağını aç), durmak için bırak.
    - İmleç **gezinirken** içi boş halka, **çizim aktifken** içi aktif kalem rengiyle dolu parlak nokta olarak görünür.
-5. **Geliştirici** panelinden pinch hassasiyetini ve filtreyi ayarlayabilirsin.
+6. **Geliştirici** panelinden pinch hassasiyetini ve filtreyi ayarlayabilirsin.
 
 Kurulumdan sonra internet bağlantısını keserek de kullanabilirsin. Python 3.12 farklı bir konumdaysa PowerShell’de `$env:GEOAIR_PYTHON = 'C:\yol\python.exe'` ayarlayıp `.\setup.bat` çalıştır. Eksik model için [yerel model yönergesine](assets/models/README.md) bak.
 
-## V0.4 Arayüz Görünümleri (`V`)
+## Arayüz Temaları ve Görünümleri (`V`)
 
-Üst başlıktan veya `V` kısayoluyla 3 modern görünüm arasında anında geçiş yapabilirsin:
-
-- **Studio (Varsayılan):** Koyu stüdyo arayüzü; solda ince dikey ikon rayı, sağda renk kareleri, kalınlık kaydırıcısı ve akıllı şekil denetçisi.
-- **Ders:** Açık ve ferah üst araç şeridi (*Kalem*, *Silgi*, *Şekiller*, *Geri al*, *Tam ekran*) + altta durum çubuğu.
-- **Odak:** Tam kanvas deneyimi; altta yüzen kapsül araç çubuğu (4 araç + 4 hızlı renk karesi) ve sağ üstte `Kamera açık` rozeti.
-- Kamera, profil, jest (`Çimdik` / `Tek Parmak`), ortam, kılavuz ve telemetri kontrolleri sağdaki **Ayarlar** çekmecesinde düzenli şekilde yer alır.
-
-## V0.3 Yenilikleri
-
-- **Özgün Stüdyo Araç Çubuğu (`T` ile tema değiştir):**
-  - 3 yerleşik tema: **Obsidian Studio** (varsayılan), **Emerald Chalkboard** ve **Nordic Frosted**.
-  - Kalem menüsünde 3 uç tipi (*İnce Uç*, *Kaligrafi*, *Fosforlu*), dairesel renk seçimi (Gökkuşağı + özel renk çemberi dahil) ve 6 kalınlık noktası.
-  - Silgi menüsünde orantılı kesikli çember boyutları (`12, 20, 32, 48 px`), Geri Al, İleri Al ve Tahtayı Temizle.
-  - Şekiller menüsünde Düz Çizgi, Kesikli Çizgi, Ok, Dikdörtgen, Elips, Üçgen ve **Akıllı Şekil Düzeltme** anahtarı.
-  - Hem **pinch dokunuşuyla** hem **0,6 sn bekleterek (dwell)** parmakla seçilebilir; fare tıklaması da desteklenir.
-- **Sınıf Tahtası ve Lightboard Ortamları (`B`) + Kılavuz Çizgileri (`K`):**
-  - **Canlı Kamera**, **Lightboard** (düşük CPU LUT ile koyu stüdyo derinliği), **Yeşil Tahta**, **Koyu Tahta**, **Yeşil Perde** ve **Mavi Perde** (Chroma Key, parmak uçlarını korur).
-  - Statik önbelleğe tek seferde işlenen kılavuzlar: *Yok*, *Kareli Defter*, *Çizgili Tahta*, *Koordinat Ekseni (X-Y)*.
-- **Akıllı Geometrik Şekil Tanıma (`S` ve `G`):**
-  - `S` ile açılan Akıllı Şekil modunda serbest çizilen doğru parçası (yatay/dikey `±5°` hizalı), üçgen, kare, dikdörtgen, çember ve elipsler otomatik vektörel şekle dönüşür; `S`, `M`, `2` gibi açık harfler bozulmaz.
-  - Serbest kalem modunda `G` tuşu en son çizgiyi akıllı şekle dönüştürür; `Ctrl+Z` tek adımda geri alır.
+- **Temalar:** **GoodNotes Açık** (sıcak kâğıt zemin ve sade beyaz kapsüller — varsayılan), **Procreate Koyu** (nötr grafit koyu) ve **Notion Karanlık** (sıcak mat kömür yüzeyler).
+- **Çalışma / Serbest Mod:** Ders anlatımı ve geometri için **Çalışma Modu**, dikkat dağıtmayan çizim ve simetri için **Serbest Mod** bağımsız tuvallerde çalışır.
+- **Görünümler (`V`):**
+  - **Studio:** Tam araç şeridi, kalem denetimleri, Akıllı Şekil, Kılavuz ve Ortam Ayarları.
+  - **Ders:** Sadeleştirilmiş üst şerit ve ferah çalışma alanı.
+  - **Odak:** Tam kanvas deneyimi ve yüzen alt kapsül araç çubuğu.
+- Kamera, profil, jest (`Çimdik` / `Tek Parmak`), tema ve telemetri kontrolleri **Ayarlar** çekmecesinde yer alır.
 
 ## Araçlar ve kısayollar
 
@@ -45,11 +42,12 @@ Kurulumdan sonra internet bağlantısını keserek de kullanabilirsin. Python 3.
 | `I` | Giriş kaynağını değiştir (Hibrit / Yalnızca Fare-Kalem / Yalnızca Kamera) |
 | `M` | `f(x)` Denklem → Grafik panelini aç veya kapat |
 | `R` | El yazısı denklem için OCR alan seçimini (ROI) başlat / iptal et |
-| `T` | Araç çubuğu temasını değiştir (Obsidian / Emerald / Nordic) |
+| `T` | Araç çubuğu temasını değiştir |
 | `B` | Tahta ortam modunu değiştir (Kamera / Lightboard / Tahta / Perde) |
-| `K` | Tahta kılavuzunu değiştir (Yok / Kareli / Çizgili / Eksen) |
+| `K` | Tahta kılavuzunu değiştir (Yok / Kareli / Çizgili / Eksen / Birim Çember) |
 | `S` | Akıllı Şekil Düzeltme modunu aç / kapat (ilk `Ctrl+Z` ham çizgiye döner) |
 | `G` | En son tamamlanan çizgiyi akıllı şekle dönüştür |
+| `Ctrl+Shift+P` | Tüm sayfaları PDF olarak kaydet |
 | `Ctrl+Z` | Son çizgiyi, şekli, grafiği, şekil dönüşümünü, silinenleri veya temizlemeyi geri al |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Geri alınan işlemi ileri al |
 | `E` | Kalem ve silgi arasında geçiş yap |

@@ -248,19 +248,20 @@ class StudioBoardAndThemeTests(unittest.TestCase):
             self.assertEqual(cache.static_rebuilds, idx)
 
         # Incremental stroke append must NOT rebuild static cache
+        active_guide = GUIDE_ORDER[-1]
         rebuilds_before = cache.static_rebuilds
         sq = _sample_polyline([(200, 200), (320, 200), (320, 320), (200, 320)], 5)
         drawing.handle(PenEvent("begin", 0, sq[0], 0.18), 0.28)
         for i, pt in enumerate(sq[1:], 1):
             drawing.handle(PenEvent("point", i * 16_000_000, pt, 0.18), 0.28)
         drawing.finish()
-        cache.update(drawing, guide="axes")
+        cache.update(drawing, guide=active_guide)
         self.assertEqual(cache.static_rebuilds, rebuilds_before)
 
         # Converting to shape and undoing in 1 step rebuilds static cache once per revision change
         self.assertIsNotNone(drawing.convert_last_stroke_to_shape())
-        cache.update(drawing, guide="axes")
+        cache.update(drawing, guide=active_guide)
         self.assertEqual(cache.static_rebuilds, rebuilds_before + 1)
         self.assertTrue(drawing.undo())
-        cache.update(drawing, guide="axes")
+        cache.update(drawing, guide=active_guide)
         self.assertEqual(cache.static_rebuilds, rebuilds_before + 2)

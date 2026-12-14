@@ -59,6 +59,7 @@ _SAFE_LOCALS: dict[str, object] = {
     "tanh": sp.tanh,
     "log": sp.log,
     "ln": sp.log,
+    "log10": lambda v: sp.log(v, 10),
     "exp": sp.exp,
     "abs": sp.Abs,
     "Abs": sp.Abs,
@@ -180,14 +181,23 @@ def _normalize_equation(raw: str) -> str:
         .replace("π", " pi ")
         .replace("²", "^2")
         .replace("³", "^3")
+        .replace("⁴", "^4")
+        .replace("⁵", "^5")
+        .replace("⁶", "^6")
+        .replace("⁷", "^7")
+        .replace("⁸", "^8")
+        .replace("⁹", "^9")
     )
+    # Support GeoGebra-style √(x) and √x
+    text = re.sub(r"√\s*\(", "sqrt(", text)
+    text = re.sub(r"√\s*([A-Za-z0-9_.]+)", r"sqrt(\1)", text)
 
     if "=" in text:
         parts = text.split("=")
         if len(parts) != 2:
             raise EquationParseError("Denklemde yalnızca bir '=' olabilir.")
         lhs = re.sub(r"\s+", "", parts[0]).lower()
-        if lhs not in ("y", "f(x)", "g(x)", "h(x)"):
+        if lhs != "y" and not re.fullmatch(r"[a-z]\(x\)", lhs):
             raise EquationParseError("Sol taraf 'y =' veya 'f(x) =' biçiminde olmalıdır.")
         text = parts[1].strip()
         if not text:
@@ -228,3 +238,87 @@ def parse_equation(raw: str) -> ParsedEquation:
         raise EquationParseError(f"Yalnızca 'x' değişkeni destekleniyor (bilinmeyen: {names}).")
 
     return ParsedEquation(raw=raw.strip(), normalized=normalized, expr=expr, variable=_X)
+
+
+_SUP_MAP = str.maketrans("0123456789-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻")
+
+
+def format_pretty_math(raw: str) -> str:
+    """Format a math expression string in clean GeoGebra-style Unicode notation."""
+    txt = raw.strip()
+    if not txt:
+        return ""
+    txt = txt.replace("**", "^")
+    txt = re.sub(r"\^(-?[0-9]+)", lambda m: m.group(1).translate(_SUP_MAP), txt)
+    txt = re.sub(r"\\?sqrt\s*\(", "√(", txt)
+    txt = re.sub(r"\\?\bpi\b", "π", txt)
+    txt = re.sub(r"\blog10\s*\(", "log₁₀(", txt)
+    txt = txt.replace("*", "·")
+    # Binary minus gets spaces; unary minus (start or after =, (, ^, +, -, ·, /) stays tight
+    txt = re.sub(r"(?<=[0-9A-Za-z⁾⁰¹²³⁴⁵⁶⁷⁸⁹\)\|π])\s*-\s*", " − ", txt)
+    txt = re.sub(r"-\s*", "−", txt)
+    txt = re.sub(r"\s*\+\s*", " + ", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt
+
+
+PARAM_NAMES: tuple[str, ...] = ("a", "b", "c", "k", "m")
+_PARAM_SYMBOLS: dict[str, sp.Symbol] = {name: sp.Symbol(name, real=True) for name in PARAM_NAMES}
+_PARAM_LOCALS: dict[str, object] = {**_SAFE_LOCALS, **_PARAM_SYMBOLS}
+
+
+def detect_parameters(raw: str) -> tuple[str, ...]:
+    """Return sorted parameter names (subset of a, b, c, k, m) used in raw expression."""
+    try:
+        normalized = _normalize_equation(raw)
+        expr = parse_expr(
+            normalized,
+            local_dict=_PARAM_LOCALS,
+            global_dict=_SAFE_GLOBALS,
+            transformations=_TRANSFORMATIONS,
+            evaluate=True,
+        )
+    except Exception:
+        return ()
+    if not isinstance(expr, sp.Basic):
+        return ()
+    used = {sym.name for sym in expr.free_symbols if sym.name in _PARAM_SYMBOLS}
+    return tuple(p for p in PARAM_NAMES if p in used)
+
+
+def parse_parametric_equation(
+    raw: str,
+    param_values: dict[str, float] | None = None,
+) -> tuple[ParsedEquation, tuple[str, ...]]:
+    """Parse an equation optionally containing live slider parameters (a, b, c, k, m)."""
+    normalized = _normalize_equation(raw)
+    try:
+        expr = parse_expr(
+            normalized,
+            local_dict=_PARAM_LOCALS,
+            global_dict=_SAFE_GLOBALS,
+            transformations=_TRANSFORMATIONS,
+            evaluate=True,
+        )
+    except Exception as error:
+        raise EquationParseError(f"Denklem ayrıştırılamadı: {error}") from error
+
+    if not isinstance(expr, sp.Basic):
+        raise EquationParseError("Geçersiz matematiksel ifade.")
+
+    allowed = {_X, *_PARAM_SYMBOLS.values()}
+    extra = expr.free_symbols - allowed
+    if extra:
+        names = ", ".join(sorted(sym.name for sym in extra))
+        raise EquationParseError(f"Yalnızca 'x' ve parametreler (a, b, c, k, m) destekleniyor (bilinmeyen: {names}).")
+
+    used_params = tuple(p for p in PARAM_NAMES if _PARAM_SYMBOLS[p] in expr.free_symbols)
+    if used_params:
+        vals = param_values or {}
+        subs_map = {
+            _PARAM_SYMBOLS[p]: sp.Float(vals.get(p, 1.0 if p in ("a", "k", "m") else 0.0))
+            for p in used_params
+        }
+        expr = expr.subs(subs_map)
+
+    return ParsedEquation(raw=raw.strip(), normalized=normalized, expr=expr, variable=_X), used_params

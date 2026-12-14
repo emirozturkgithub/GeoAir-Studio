@@ -1,22 +1,25 @@
-from math import degrees, hypot
+from math import cos, degrees, hypot, radians, sin
 from typing import Literal
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
-    QBrush, QColor, QConicalGradient, QFont, QImage, QLinearGradient,
+    QBrush, QColor, QConicalGradient, QFont, QFontMetricsF, QImage, QLinearGradient,
     QPainter, QPainterPath, QPen,
 )
 
 from .config import BOARD_SIZE, Point
 from .drawing import shape_segments
 
-GuideKind = Literal["none", "grid", "ruled", "axes"]
-GUIDE_ORDER: tuple[GuideKind, ...] = ("none", "grid", "ruled", "axes")
+GuideKind = Literal["none", "grid", "ruled", "axes", "dots", "isometric", "unit_circle"]
+GUIDE_ORDER: tuple[GuideKind, ...] = ("none", "grid", "ruled", "axes", "dots", "isometric", "unit_circle")
 GUIDE_LABELS: dict[GuideKind, str] = {
     "none": "Yok",
     "grid": "Kareli Defter",
     "ruled": "Çizgili Tahta",
     "axes": "Koordinat Ekseni (X-Y)",
+    "dots": "Noktalı Defter",
+    "isometric": "İzometrik 3B Izgara",
+    "unit_circle": "Birim Çember (Trigonometri)",
 }
 
 
@@ -65,96 +68,292 @@ def draw_guides(
     guide: GuideKind,
     light_background: bool = False,
     camera_backdrop: bool = False,
+    guide_scale: float = 1.0,
+    show_unit_circle_angles: bool = True,
 ):
     if guide == "none":
         return
     width, height = BOARD_SIZE
+    scale = max(0.5, min(2.5, float(guide_scale)))
+
     if camera_backdrop:
-        minor = QColor(255, 255, 255, 118)
-        major = QColor(255, 255, 255, 215)
-        shadow_minor: QPen | None = QPen(QColor(15, 23, 42, 105), 2.4)
-        shadow_major: QPen | None = QPen(QColor(15, 23, 42, 165), 3.4)
+        minor_col = QColor(255, 255, 255, 76)
+        major_col = QColor(255, 255, 255, 138)
+        axis_col = QColor("#38bdf8")
+        label_col = QColor(248, 250, 252, 235)
+        shadow_minor: QPen | None = QPen(QColor(15, 23, 42, 75), 2.0)
+        shadow_minor.setCosmetic(True)
+        shadow_major: QPen | None = QPen(QColor(15, 23, 42, 140), 3.0)
+        shadow_major.setCosmetic(True)
         shadow_major.setCapStyle(Qt.PenCapStyle.RoundCap)
+    elif light_background:
+        minor_col = QColor(15, 23, 42, 22)
+        major_col = QColor(15, 23, 42, 48)
+        axis_col = QColor("#2563eb")
+        label_col = QColor("#334155")
+        shadow_minor = None
+        shadow_major = None
     else:
-        minor = QColor(15, 23, 42, 28) if light_background else QColor(255, 255, 255, 28)
-        major = QColor(15, 23, 42, 110) if light_background else QColor(255, 255, 255, 112)
+        minor_col = QColor(148, 163, 184, 24)
+        major_col = QColor(148, 163, 184, 54)
+        axis_col = QColor("#60a5fa")
+        label_col = QColor(203, 213, 225, 215)
         shadow_minor = None
         shadow_major = None
 
     painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
     if guide == "grid":
-        step = 40
-        minor_pen = QPen(minor, 1.0)
-        for x in range(step, width, step):
-            _draw_guide_line(painter, QPointF(x, 0), QPointF(x, height), minor_pen, shadow_minor)
-        for y in range(step, height, step):
-            _draw_guide_line(painter, QPointF(0, y), QPointF(width, y), minor_pen, shadow_minor)
+        step = max(16.0, 40.0 * scale)
+        minor_pen = QPen(minor_col, 1.0)
+        minor_pen.setCosmetic(True)
+        major_pen = QPen(major_col, 1.15)
+        major_pen.setCosmetic(True)
+        idx = 1
+        x = step
+        while x < width:
+            pen = major_pen if (idx % 4 == 0) else minor_pen
+            _draw_guide_line(painter, QPointF(x, 0), QPointF(x, height), pen, shadow_minor)
+            x += step
+            idx += 1
+        idx = 1
+        y = step
+        while y < height:
+            pen = major_pen if (idx % 4 == 0) else minor_pen
+            _draw_guide_line(painter, QPointF(0, y), QPointF(width, y), pen, shadow_minor)
+            y += step
+            idx += 1
 
-    if guide == "ruled":
-        step = 48
-        minor_pen = QPen(minor, 1.1)
-        for y in range(step, height, step):
-            _draw_guide_line(painter, QPointF(0, y), QPointF(width, y), minor_pen, shadow_minor)
-        margin_pen = QPen(QColor(239, 68, 68, 128 if camera_backdrop else 76), 1.4)
-        _draw_guide_line(painter, QPointF(120, 0), QPointF(120, height), margin_pen, shadow_minor)
+    elif guide == "ruled":
+        step = max(20.0, 44.0 * scale)
+        rule_pen = QPen(major_col if not camera_backdrop else minor_col, 1.0)
+        rule_pen.setCosmetic(True)
+        y = step
+        while y < height:
+            _draw_guide_line(painter, QPointF(0, y), QPointF(width, y), rule_pen, shadow_minor)
+            y += step
+        margin_pen = QPen(QColor(248, 113, 113, 160 if camera_backdrop else 115), 1.35)
+        margin_pen.setCosmetic(True)
+        _draw_guide_line(painter, QPointF(118.0, 0), QPointF(118.0, height), margin_pen, shadow_minor)
 
-    if guide == "axes":
-        # Align 1:1 with MathCoordinateSystem(x_range=(-10, 10)): 64 px/unit, origin at (640, 360)
-        unit = 64
-        cx, cy = width / 2, height / 2
-        minor_pen = QPen(minor, 1.0)
-        for k in range(-9, 10):
+    elif guide == "axes":
+        # Align 1:1 with MathCoordinateSystem(x_range=(-10/scale, 10/scale)): 64*scale px/unit
+        unit = 64.0 * scale
+        cx, cy = width / 2.0, height / 2.0
+        max_kx = max(1, int((cx - 28.0) / unit))
+        max_ky = max(1, int((cy - 24.0) / unit))
+
+        # Fine sub-grid (0.5 unit) when zoomed enough
+        if unit >= 56.0:
+            sub_col = QColor(minor_col)
+            sub_col.setAlpha(max(10, minor_col.alpha() // 2))
+            sub_pen = QPen(sub_col, 1.0)
+            sub_pen.setCosmetic(True)
+            half = unit * 0.5
+            k = -max_kx * 2 - 1
+            while k <= max_kx * 2 + 1:
+                if k % 2 != 0:
+                    gx = cx + k * half
+                    if 0 < gx < width:
+                        painter.setPen(sub_pen)
+                        painter.drawLine(QPointF(gx, 0), QPointF(gx, height))
+                k += 1
+            k = -max_ky * 2 - 1
+            while k <= max_ky * 2 + 1:
+                if k % 2 != 0:
+                    gy = cy + k * half
+                    if 0 < gy < height:
+                        painter.setPen(sub_pen)
+                        painter.drawLine(QPointF(0, gy), QPointF(width, gy))
+                k += 1
+
+        # Unit grid lines
+        grid_pen = QPen(major_col if not camera_backdrop else minor_col, 1.0)
+        grid_pen.setCosmetic(True)
+        for k in range(-max_kx, max_kx + 1):
             if k == 0:
                 continue
             gx = cx + k * unit
-            _draw_guide_line(painter, QPointF(gx, 0), QPointF(gx, height), minor_pen, shadow_minor)
-        for k in range(-5, 6):
+            _draw_guide_line(painter, QPointF(gx, 0), QPointF(gx, height), grid_pen, shadow_minor)
+        for k in range(-max_ky, max_ky + 1):
             if k == 0:
                 continue
             gy = cy + k * unit
-            _draw_guide_line(painter, QPointF(0, gy), QPointF(width, gy), minor_pen, shadow_minor)
+            _draw_guide_line(painter, QPointF(0, gy), QPointF(width, gy), grid_pen, shadow_minor)
 
-        axis_pen = QPen(major, 1.9)
+        # Crisp X and Y axes
+        axis_pen = QPen(axis_col, 1.85)
+        axis_pen.setCosmetic(True)
         axis_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        _draw_guide_line(painter, QPointF(24, cy), QPointF(width - 24, cy), axis_pen, shadow_major)
-        _draw_guide_line(painter, QPointF(cx, 20), QPointF(cx, height - 20), axis_pen, shadow_major)
-        # Axis arrows
-        _draw_guide_line(painter, QPointF(width - 34, cy - 6), QPointF(width - 24, cy), axis_pen, shadow_major)
-        _draw_guide_line(painter, QPointF(width - 34, cy + 6), QPointF(width - 24, cy), axis_pen, shadow_major)
-        _draw_guide_line(painter, QPointF(cx - 6, 30), QPointF(cx, 20), axis_pen, shadow_major)
-        _draw_guide_line(painter, QPointF(cx + 6, 30), QPointF(cx, 20), axis_pen, shadow_major)
+        _draw_guide_line(painter, QPointF(26.0, cy), QPointF(width - 26.0, cy), axis_pen, shadow_major)
+        _draw_guide_line(painter, QPointF(cx, 22.0), QPointF(cx, height - 22.0), axis_pen, shadow_major)
 
-        tick_pen = QPen(major, 1.3)
-        for k in range(-9, 10):
+        # Filled sharp arrowheads at +X and +Y
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(axis_col)
+        ax_path = QPainterPath()
+        ax_path.moveTo(QPointF(width - 18.0, cy))
+        ax_path.lineTo(QPointF(width - 31.0, cy - 5.2))
+        ax_path.lineTo(QPointF(width - 28.5, cy))
+        ax_path.lineTo(QPointF(width - 31.0, cy + 5.2))
+        ax_path.closeSubpath()
+        painter.drawPath(ax_path)
+
+        ay_path = QPainterPath()
+        ay_path.moveTo(QPointF(cx, 14.0))
+        ay_path.lineTo(QPointF(cx - 5.2, 27.0))
+        ay_path.lineTo(QPointF(cx, 24.5))
+        ay_path.lineTo(QPointF(cx + 5.2, 27.0))
+        ay_path.closeSubpath()
+        painter.drawPath(ay_path)
+
+        # Clean ticks on axes
+        tick_pen = QPen(axis_col, 1.35)
+        tick_pen.setCosmetic(True)
+        for k in range(-max_kx, max_kx + 1):
             if k != 0:
                 tx = cx + k * unit
-                _draw_guide_line(painter, QPointF(tx, cy - 4), QPointF(tx, cy + 4), tick_pen, shadow_major)
-        for k in range(-5, 6):
+                _draw_guide_line(painter, QPointF(tx, cy - 4.0), QPointF(tx, cy + 4.0), tick_pen, shadow_major)
+        for k in range(-max_ky, max_ky + 1):
             if k != 0:
                 ty = cy + k * unit
-                _draw_guide_line(painter, QPointF(cx - 4, ty), QPointF(cx + 4, ty), tick_pen, shadow_major)
+                _draw_guide_line(painter, QPointF(cx - 4.0, ty), QPointF(cx + 4.0, ty), tick_pen, shadow_major)
 
-        def _label(px: float, py: float, text: str, bold: bool = False):
+        def _label(px: float, py: float, text: str, *, bold: bool = False, italic: bool = False, accent: bool = False):
             f = QFont("Segoe UI", 9 if not bold else 10)
             f.setBold(bold)
+            f.setItalic(italic)
             painter.setFont(f)
             if camera_backdrop:
-                painter.setPen(QColor(15, 23, 42, 200))
-                painter.drawText(QPointF(px + 1, py + 1), text)
-            painter.setPen(major)
+                painter.setPen(QColor(15, 23, 42, 210))
+                painter.drawText(QPointF(px + 1.0, py + 1.0), text)
+            painter.setPen(axis_col if accent else label_col)
             painter.drawText(QPointF(px, py), text)
 
-        _label(cx + 7, cy + 16, "0")
-        for ux in (-8, -6, -4, -2, 2, 4, 6, 8):
-            _label(cx + ux * unit - (9 if ux < 0 else 4), cy + 16, str(ux))
-        for uy in (-4, -2, 2, 4):
-            _label(cx + 8, cy - uy * unit + 4, str(uy))
-        _label(width - 40, cy - 12, "X", bold=True)
-        _label(cx + 12, 32, "Y", bold=True)
+        label_step = 1 if unit >= 56.0 else (2 if unit >= 36.0 else 4)
+        _label(cx + 7.0, cy + 16.0, "0")
+        for ux in range(-max_kx, max_kx + 1):
+            if ux != 0 and ux % label_step == 0:
+                _label(cx + ux * unit - (9.0 if ux < 0 else 4.0), cy + 16.0, str(ux))
+        for uy in range(-max_ky, max_ky + 1):
+            if uy != 0 and uy % label_step == 0:
+                _label(cx + 8.0, cy - uy * unit + 4.0, str(uy))
+        _label(width - 36.0, cy - 11.0, "x", bold=True, italic=True, accent=True)
+        _label(cx + 11.0, 28.0, "y", bold=True, italic=True, accent=True)
+
+    elif guide == "dots":
+        step = max(18.0, 32.0 * scale)
+        dot_col = QColor(major_col)
+        dot_col.setAlpha(min(220, max(75, dot_col.alpha() + 35)))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(dot_col)
+        r_dot = 1.65 if scale >= 0.85 else 1.25
+        y = step
+        while y < height:
+            x = step
+            while x < width:
+                painter.drawEllipse(QPointF(x, y), r_dot, r_dot)
+                x += step
+            y += step
+
+    elif guide == "isometric":
+        step = max(22.0, 44.0 * scale)
+        iso_pen = QPen(major_col if not camera_backdrop else minor_col, 1.0)
+        iso_pen.setCosmetic(True)
+        dx = step * cos(radians(30.0))
+        dy_slope = 0.57735026919  # tan(30 deg)
+        # Vertical lines
+        x = dx
+        while x < width:
+            _draw_guide_line(painter, QPointF(x, 0.0), QPointF(x, height), iso_pen, shadow_minor)
+            x += dx
+        # +30 deg and -30 deg diagonals
+        span = int(height / step) + int(width / step) + 4
+        for k in range(-span, span + 1):
+            y_left = k * step
+            y_right_up = y_left - width * dy_slope
+            y_right_dn = y_left + width * dy_slope
+            if (0 <= y_left <= height) or (0 <= y_right_up <= height) or (y_left > height and y_right_up < 0):
+                _draw_guide_line(painter, QPointF(0.0, y_left), QPointF(width, y_right_up), iso_pen, shadow_minor)
+            if (0 <= y_left <= height) or (0 <= y_right_dn <= height) or (y_left < 0 and y_right_dn > height):
+                _draw_guide_line(painter, QPointF(0.0, y_left), QPointF(width, y_right_dn), iso_pen, shadow_minor)
+
+    elif guide == "unit_circle":
+        cx, cy = width / 2.0, height / 2.0
+        radius = min(width, height) * 0.34 * max(0.6, min(1.35, scale))
+
+        # Subtle quadrant grid
+        grid_pen = QPen(minor_col, 1.0)
+        grid_pen.setCosmetic(True)
+        for frac in (-1.0, -0.5, 0.5, 1.0):
+            _draw_guide_line(painter, QPointF(cx + frac * radius, 24.0), QPointF(cx + frac * radius, height - 24.0), grid_pen, shadow_minor)
+            _draw_guide_line(painter, QPointF(32.0, cy - frac * radius), QPointF(width - 32.0, cy - frac * radius), grid_pen, shadow_minor)
+
+        # Axes
+        axis_pen = QPen(axis_col, 1.8)
+        axis_pen.setCosmetic(True)
+        _draw_guide_line(painter, QPointF(32.0, cy), QPointF(width - 32.0, cy), axis_pen, shadow_major)
+        _draw_guide_line(painter, QPointF(cx, 22.0), QPointF(cx, height - 22.0), axis_pen, shadow_major)
+
+        # Unit circle outline
+        circle_pen = QPen(axis_col, 2.2)
+        circle_pen.setCosmetic(True)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if shadow_major is not None:
+            painter.setPen(shadow_major)
+            painter.drawEllipse(QPointF(cx, cy), radius, radius)
+        painter.setPen(circle_pen)
+        painter.drawEllipse(QPointF(cx, cy), radius, radius)
+
+        # Special trigonometry angles (dashed rays + dots + labels — toggleable)
+        if show_unit_circle_angles:
+            ray_pen = QPen(major_col, 1.1, Qt.PenStyle.DashLine)
+            ray_pen.setCosmetic(True)
+            special_angles = (
+                (0, "0° · (1,0)"),
+                (30, "30° (π/6)"),
+                (45, "45° (π/4)"),
+                (60, "60° (π/3)"),
+                (90, "90° (π/2)"),
+                (120, "120° (2π/3)"),
+                (135, "135° (3π/4)"),
+                (150, "150° (5π/6)"),
+                (180, "180° (π)"),
+                (210, "210°"),
+                (225, "225°"),
+                (240, "240°"),
+                (270, "270° (3π/2)"),
+                (300, "300°"),
+                (315, "315°"),
+                (330, "330°"),
+            )
+            font = QFont("Segoe UI", 9)
+            font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(font)
+            for deg, txt in special_angles:
+                rad = radians(deg)
+                px = cx + radius * cos(rad)
+                py = cy - radius * sin(rad)
+                if deg % 90 != 0:
+                    _draw_guide_line(painter, QPointF(cx, cy), QPointF(px, py), ray_pen, shadow_minor)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(axis_col)
+                painter.drawEllipse(QPointF(px, py), 3.6, 3.6)
+
+                lx = cx + (radius + 26.0) * cos(rad)
+                ly = cy - (radius + 20.0) * sin(rad)
+                if cos(rad) < -0.2:
+                    lx -= 54.0
+                elif abs(cos(rad)) <= 0.2:
+                    lx -= 28.0
+                if sin(rad) < -0.2:
+                    ly += 10.0
+                painter.setPen(label_col)
+                painter.drawText(QPointF(lx, ly), txt)
 
     painter.restore()
-
 
 def draw_cursor(
     painter,
@@ -179,6 +378,28 @@ def draw_cursor(
         painter.drawEllipse(center, outer_r, outer_r)
         painter.setPen(QPen(accent_color, 1.8))
         painter.drawEllipse(center, outer_r, outer_r)
+    elif tool == "laser":
+        outer_r = 13.0 if active else 9.0
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(239, 68, 68, 120 if active else 75))
+        painter.drawEllipse(center, outer_r, outer_r)
+        painter.setBrush(QColor("#ef4444"))
+        painter.drawEllipse(center, 5.0 if active else 3.8, 5.0 if active else 3.8)
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(center, 2.2 if active else 1.5, 2.2 if active else 1.5)
+    elif tool == "select":
+        outer_r = 11.5
+        painter.setBrush(QColor(56, 189, 248, 35) if active else Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(halo_color, 3.2))
+        painter.drawEllipse(center, outer_r, outer_r)
+        pen = QPen(QColor("#38bdf8"), 1.8)
+        if not active:
+            pen.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.drawEllipse(center, outer_r, outer_r)
+        painter.setPen(QPen(QColor("#38bdf8"), 1.5))
+        painter.drawLine(QPointF(center.x() - 4.5, center.y()), QPointF(center.x() + 4.5, center.y()))
+        painter.drawLine(QPointF(center.x(), center.y() - 4.5), QPointF(center.x(), center.y() + 4.5))
     elif tool == "eraser":
         outer_r = float(drawing.eraser_radius)
         if active:
@@ -452,30 +673,167 @@ def layout_label_rects(
         )
 
     for stroke in strokes:
+        if getattr(stroke, "shape", None) in ("text", "keypoint"):
+            continue
         lbl = getattr(stroke, "label", None)
         lpt = getattr(stroke, "label_point", None)
         if not lbl or lpt is None:
             continue
-        tw = min(230.0, max(64.0, len(lbl) * 7.5 + 16.0))
-        th = 24.0
-        lx = max(12.0, min(bw - tw - 12.0, lpt[0] - 6.0))
-        ly = max(10.0, min(bh - th - 10.0, lpt[1] - 18.0))
+        tw = min(300.0, max(88.0, len(lbl) * 8.6 + 38.0))
+        th = 28.0
+        lx = max(24.0, min(bw - tw - 24.0, lpt[0] - 6.0))
+        ly = max(18.0, min(bh - th - 18.0, lpt[1] - 20.0))
         candidate = (lx, ly, tw, th)
         for _ in range(24):
             blocker = next((r for r in placed if _overlaps(candidate, r)), None)
             if blocker is None:
                 break
             ny = blocker[1] + blocker[3] + 6.0
-            if ny + th <= bh - 10.0:
+            if ny + th <= bh - 18.0:
                 candidate = (candidate[0], ny, tw, th)
             else:
                 nx = candidate[0] + tw + 10.0
-                if nx + tw > bw - 12.0:
-                    nx = 12.0
-                candidate = (nx, 14.0, tw, th)
+                if nx + tw > bw - 24.0:
+                    nx = 24.0
+                candidate = (nx, 18.0, tw, th)
         placed.append(candidate)
         rects[stroke.uid] = candidate
     return rects
+
+
+
+
+def draw_text_stroke(
+    painter,
+    text: str,
+    start: Point,
+    end: Point,
+    color: str,
+    font_size: int = 24,
+):
+    """Draw a crisp multi-line text note on the canvas or PDF."""
+    if not text:
+        return
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    fsize = max(14, min(64, int(font_size)))
+    font = QFont("Segoe UI", fsize)
+    font.setWeight(QFont.Weight.Medium)
+    painter.setFont(font)
+    qcol = QColor("#2563eb") if color == "rainbow" else QColor(color)
+    painter.setPen(qcol)
+    x0, y0 = min(start[0], end[0]), min(start[1], end[1])
+    w = max(abs(end[0] - start[0]) + 40.0, 220.0)
+    h = max(abs(end[1] - start[1]) + 30.0, fsize * 2.0)
+    painter.drawText(
+        QRectF(x0, y0, w, h),
+        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
+        text,
+    )
+    painter.restore()
+
+
+
+
+def draw_keypoint_stroke(
+    painter,
+    point: Point,
+    label: str,
+    color: str,
+    *,
+    light_background: bool = False,
+):
+    """Draw a GeoGebra-style root/vertex/intercept dot and compact coordinate tag."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+    px, py = float(point[0]), float(point[1])
+    accent = QColor(color if color != "rainbow" else "#38bdf8")
+
+    # Crisp white-ringed dot on curve
+    painter.setPen(QPen(QColor("#FFFFFF") if not light_background else QColor("#0F172A"), 2.0))
+    painter.setBrush(accent)
+    painter.drawEllipse(QPointF(px, py), 5.0, 5.0)
+
+    if label:
+        font = QFont("Segoe UI", 8)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        fm = QFontMetricsF(font)
+        tw = fm.horizontalAdvance(label) + 12.0
+        th = fm.height() + 6.0
+        bw, bh = BOARD_SIZE
+        rx = max(12.0, min(bw - tw - 12.0, px + 9.0))
+        ry = max(12.0, min(bh - th - 12.0, py - th - 4.0))
+        tag = QRectF(rx, ry, tw, th)
+        bg = QColor(255, 255, 255, 228) if light_background else QColor(15, 23, 42, 222)
+        fg = QColor("#0F172A") if light_background else QColor("#F8FAFC")
+        border = QColor(accent)
+        border.setAlpha(185)
+        painter.setPen(QPen(border, 1.1))
+        painter.setBrush(bg)
+        painter.drawRoundedRect(tag, 5.0, 5.0)
+        painter.setPen(fg)
+        painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, label)
+    painter.restore()
+
+
+def draw_graph_label(
+    painter,
+    rect_tuple: tuple[float, float, float, float],
+    label: str,
+    color: str,
+    *,
+    light_background: bool = False,
+):
+    """Draw a crisp, high-contrast GeoGebra-style equation badge without clipping."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+    font = QFont("Segoe UI", 10)
+    font.setWeight(QFont.Weight.DemiBold)
+    painter.setFont(font)
+
+    fm = QFontMetricsF(font)
+    text_w = fm.horizontalAdvance(label)
+    rx, ry, rw, rh = rect_tuple
+    pill_w = max(rw, text_w + 34.0)
+    pill_h = max(rh, fm.height() + 10.0)
+    bw, bh = BOARD_SIZE
+    rx = max(20.0, min(bw - pill_w - 20.0, rx))
+    ry = max(16.0, min(bh - pill_h - 16.0, ry))
+    pill = QRectF(rx, ry, pill_w, pill_h)
+
+    accent = QColor(color if color != "rainbow" else "#38bdf8")
+    if light_background:
+        bg_col = QColor(255, 255, 255, 238)
+        text_col = QColor("#0F172A")
+    else:
+        bg_col = QColor(15, 23, 42, 232)
+        text_col = QColor("#F8FAFC")
+
+    border_col = QColor(accent)
+    border_col.setAlpha(210)
+    painter.setPen(QPen(border_col, 1.35))
+    painter.setBrush(bg_col)
+    painter.drawRoundedRect(pill, 8.0, 8.0)
+
+    # Colored function dot on the left
+    dot_r = 4.2
+    dot_cx = pill.left() + 11.5
+    dot_cy = pill.center().y()
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(accent)
+    painter.drawEllipse(QPointF(dot_cx, dot_cy), dot_r, dot_r)
+
+    # High-contrast equation text
+    painter.setPen(text_col)
+    text_rect = QRectF(pill.left() + 21.0, pill.top(), pill.width() - 29.0, pill.height())
+    painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+    painter.restore()
 
 
 class RasterCache:
@@ -487,6 +845,8 @@ class RasterCache:
         self.guide: GuideKind = "none"
         self.guide_light = False
         self.camera_backdrop = False
+        self.guide_scale = 1.0
+        self.show_unit_circle_angles = True
         self.static_count = 0
         self.static_rebuilds = 0
         self.active_uid = None
@@ -507,6 +867,7 @@ class RasterCache:
         painter = QPainter(layer)
         painter.scale(self.size[0] / BOARD_SIZE[0], self.size[1] / BOARD_SIZE[1])
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         return painter
 
     def update(
@@ -515,19 +876,30 @@ class RasterCache:
         guide: GuideKind = "none",
         guide_light: bool = False,
         camera_backdrop: bool = False,
+        guide_scale: float = 1.0,
+        show_unit_circle_angles: bool = True,
     ):
         if (
             drawing.revision != self.revision
             or guide != self.guide
             or guide_light != self.guide_light
             or camera_backdrop != self.camera_backdrop
+            or abs(guide_scale - self.guide_scale) > 1e-4
+            or bool(show_unit_circle_angles) != self.show_unit_circle_angles
         ):
             self.static.fill(Qt.GlobalColor.transparent)
             self.static_rebuilds += 1
             if guide != "none":
                 painter = self._painter(self.static)
                 try:
-                    draw_guides(painter, guide, guide_light, camera_backdrop)
+                    draw_guides(
+                        painter,
+                        guide,
+                        guide_light,
+                        camera_backdrop,
+                        guide_scale=guide_scale,
+                        show_unit_circle_angles=show_unit_circle_angles,
+                    )
                 finally:
                     painter.end()
             self.static_count = 0
@@ -535,12 +907,31 @@ class RasterCache:
             self.guide = guide
             self.guide_light = guide_light
             self.camera_backdrop = camera_backdrop
+            self.guide_scale = guide_scale
+            self.show_unit_circle_angles = bool(show_unit_circle_angles)
         if self.static_count < len(drawing.strokes):
             label_rects = layout_label_rects(drawing.strokes)
             painter = self._painter(self.static)
             try:
                 for stroke in drawing.strokes[self.static_count:]:
-                    if stroke.shape is not None:
+                    if stroke.shape == "text":
+                        draw_text_stroke(
+                            painter,
+                            getattr(stroke, "label", "") or "",
+                            stroke.samples[0].point,
+                            stroke.samples[-1].point,
+                            stroke.color,
+                            stroke.width,
+                        )
+                    elif stroke.shape == "keypoint":
+                        draw_keypoint_stroke(
+                            painter,
+                            stroke.samples[0].point,
+                            getattr(stroke, "label", "") or "",
+                            stroke.color,
+                            light_background=guide_light and not camera_backdrop,
+                        )
+                    elif stroke.shape is not None:
                         draw_shape(
                             painter,
                             stroke.shape,
@@ -564,17 +955,13 @@ class RasterCache:
                     lbl = getattr(stroke, "label", None)
                     rect_tuple = label_rects.get(stroke.uid)
                     if lbl and rect_tuple is not None:
-                        painter.save()
-                        font = QFont("Segoe UI", 10)
-                        font.setBold(True)
-                        painter.setFont(font)
-                        pill = QRectF(*rect_tuple)
-                        painter.setPen(QPen(QColor(stroke.color if stroke.color != "rainbow" else "#38bdf8"), 1.2))
-                        painter.setBrush(QColor(12, 12, 14, 210))
-                        painter.drawRoundedRect(pill, 6, 6)
-                        painter.setPen(QColor(stroke.color if stroke.color != "rainbow" else "#fafafa"))
-                        painter.drawText(pill.adjusted(8, 0, -6, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, lbl)
-                        painter.restore()
+                        draw_graph_label(
+                            painter,
+                            rect_tuple,
+                            lbl,
+                            stroke.color,
+                            light_background=guide_light and not camera_backdrop,
+                        )
             finally:
                 painter.end()
             self.static_count = len(drawing.strokes)

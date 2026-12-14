@@ -88,8 +88,14 @@ class QtTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             model = Path(directory) / "hand_landmarker.task"
             model.touch()
-            window = MainWindow(pipeline_factory=FakePipeline, model_path=model, auto_scan=False)
+            window = MainWindow(
+                pipeline_factory=FakePipeline,
+                model_path=model,
+                auto_scan=False,
+                settings_path=None,
+            )
             window.camera_select.addItem("Test", Camera(0, "DSHOW"))
+            window.profile_select.setCurrentIndex(window.profile_select.findData("Lite"))
             point(window.drawing, "begin", 99.0, 0)
             window.drawing.finish()
             try:
@@ -97,7 +103,7 @@ class QtTests(unittest.TestCase):
                 self.app.processEvents()
                 window._start_camera()
                 old = window.session
-                window.profile_select.setCurrentText("Balanced")
+                window.profile_select.setCurrentIndex(window.profile_select.findData("Balanced"))
                 self.assertFalse(old.alive)
                 window._tick()
                 self.assertEqual(window.session.camera.requested.size, (1280, 720))

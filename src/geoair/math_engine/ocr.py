@@ -5,7 +5,6 @@ from pathlib import Path
 import numpy as np
 
 from ..config import BOARD_SIZE, ROOT
-from ..raster import draw_samples, draw_shape, pen_for
 
 OCR_MODEL_DIR = ROOT / "assets" / "models" / "latex_ocr"
 OCR_MODEL_FILES = (
@@ -92,6 +91,7 @@ def render_handwriting_roi_bw(
     board_size: tuple[int, int] = BOARD_SIZE,
 ) -> np.ndarray:
     """Render only freehand/user strokes inside roi_rect onto a clean black-on-white uint8 array."""
+    from ..raster import draw_samples, draw_shape, pen_for
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QImage, QPainter
 

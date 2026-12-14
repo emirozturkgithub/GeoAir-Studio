@@ -2,9 +2,9 @@ import json
 from math import isfinite
 from pathlib import Path
 
-from .config import ROOT
+from .config import APP_ROOT
 
-DEFAULT_SETTINGS_PATH = ROOT / "geoair_settings.json"
+DEFAULT_SETTINGS_PATH = APP_ROOT / "geoair_settings.json"
 
 
 def load_settings(path: Path = DEFAULT_SETTINGS_PATH) -> dict:

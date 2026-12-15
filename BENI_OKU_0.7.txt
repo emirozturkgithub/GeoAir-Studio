@@ -1,0 +1,54 @@
+============================================================
+GeoAir Studio v0.7 - Kullanım Kılavuzu (BENİ OKU)
+============================================================
+
+GeoAir Studio, kameranızdan elinizi takip ederek havada yazı
+yazmanızı, şekil ve grafik çizmenizi sağlayan Windows masaüstü
+uygulamasıdır. Kamera görüntüleriniz bilgisayarda işlenir,
+dışarıya gönderilmez.
+
+1. KURULUM VE ÇALIŞTIRMA
+------------------------------------------------------------
+- Tek dosya (.exe) indirdiyseniz:
+  Doğrudan "GeoAirStudio.exe" dosyasına çift tıklayıp açın.
+
+- ZIP paketi indirdiyseniz:
+  1) ZIP'i masaüstüne veya bir klasöre tamamen çıkarın.
+  2) İlk seferde "setup.bat" dosyasına çift tıklayın.
+     (Python 3.12 64-bit gerekir; yoksa setup.bat otomatik
+     kurulum önerir. İsteğe bağlı el yazısı denklem tanıma
+     için "setup.bat --with-ocr" çalıştırabilirsiniz.)
+  3) Kurulum bitince uygulamayı "run.bat" ile başlatın.
+
+2. NASIL KULLANILIR?
+------------------------------------------------------------
+- Açılış kartından kameranızı başlatın (veya kamerasız
+  kullanım için Fare/Kalem modunu seçin).
+- Başparmak ve işaret parmağınızı birleştirince çizim başlar,
+  ayırdığınızda çizgi kesilir.
+- İçi boş halka: gezinme | İçi dolu nokta: çizim aktif.
+- Ayarlar panelinden el yazınıza göre profil seçebilir veya
+  kendi özel ayarınızı kaydedebilirsiniz.
+
+3. ÖNEMLİ KISAYOLLAR
+------------------------------------------------------------
+  V                 : Görünüm (Studio / Ders / Odak)
+  I                 : Giriş modu (Hibrit / Fare-Kalem / Kamera)
+  B                 : Tahta ortamı (Temiz, Kamera, Lightboard...)
+  K                 : Kılavuz çizgileri (Kareli, Çizgili, X-Y)
+  S / G             : Akıllı Şekil aç-kapat / son çizgiyi düzelt
+  M / R             : Denklem grafiği / el yazısı denklem tara
+  E                 : Kalem / Silgi geçişi
+  Ctrl+Z / Ctrl+Y   : Geri al / İleri al
+  F11 / Esc         : Tam ekran
+
+4. SORUN GİDERME
+------------------------------------------------------------
+- Kamera açılmıyorsa: Zoom/Discord gibi başka bir programın
+  kamerayı kullanmadığından ve Windows kamera izninin açık
+  olduğundan emin olun.
+- Kasma olursa: Ayarlardan profili "Lite" seçin.
+- El takibi titriyorsa: Arkanızda parlak pencere olmasın;
+  elinizi kameradan yaklaşık 50-80 cm uzakta tutun.
+- Kaldırmak için: Klasörü silmeniz yeterlidir.
+============================================================

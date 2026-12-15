@@ -382,6 +382,140 @@ class ModernLayoutQtTests(unittest.TestCase):
             finally:
                 w2.close()
 
+    def test_clean_first_launch_loads_balanced_preset_and_synced_sliders(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from geoair.ui import MainWindow
+
+        with TemporaryDirectory() as directory:
+            missing_cfg = Path(directory) / "geoair_settings.json"
+            self.assertFalse(missing_cfg.exists())
+            win = MainWindow(auto_scan=False, settings_path=missing_cfg)
+            try:
+                self.assertEqual(win.smooth_preset_select.currentData(), "balanced")
+                self.assertAlmostEqual(win.pinch_start_spin.value(), 0.25, places=2)
+                self.assertAlmostEqual(win.pinch_end_spin.value(), 0.31, places=2)
+                self.assertAlmostEqual(win.sensitivity.value(), 1.00, places=2)
+                self.assertAlmostEqual(win.cutoff.value(), 0.85, places=2)
+                self.assertAlmostEqual(win.beta.value(), 0.030, places=3)
+                self.assertAlmostEqual(win.active_margin_spin.value(), 0.00, places=2)
+                self.assertAlmostEqual(win.z_weight_spin.value(), 0.00, places=2)
+
+                self.assertAlmostEqual(win.gesture.pinch_start, 0.25, places=2)
+                self.assertAlmostEqual(win.gesture.pinch_end, 0.31, places=2)
+                self.assertAlmostEqual(win.gesture.sensitivity, 1.00, places=2)
+                self.assertAlmostEqual(win.gesture.filter.min_cutoff, 0.85, places=2)
+                self.assertAlmostEqual(win.gesture.filter.beta, 0.030, places=3)
+                self.assertAlmostEqual(win.gesture.active_margin, 0.00, places=2)
+                self.assertAlmostEqual(win.gesture.z_weight, 0.00, places=2)
+
+                self.assertEqual(win.smooth_slider.value(), 3)
+                self.assertEqual(win.smooth_slider_label.text(), "Dengeli")
+                self.assertEqual(win.pinch_slider.value(), 25)
+            finally:
+                win.close()
+
+            # Existing custom_preset in settings JSON must NOT be clobbered on startup
+            existing_cfg = Path(directory) / "existing_settings.json"
+            existing_cfg.write_text(
+                json.dumps(
+                    {
+                        "pinch_start": 0.25,
+                        "pinch_end": 0.31,
+                        "sensitivity": 1.0,
+                        "min_cutoff": 0.85,
+                        "beta": 0.030,
+                        "active_margin": 0.0,
+                        "z_weight": 0.0,
+                        "custom_preset": {
+                            "pinch_start": 0.19,
+                            "pinch_end": 0.27,
+                            "sensitivity": 1.0,
+                            "min_cutoff": 1.15,
+                            "beta": 0.038,
+                            "active_margin": 0.02,
+                            "z_weight": 0.05,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            win2 = MainWindow(auto_scan=False, settings_path=existing_cfg)
+            try:
+                self.assertEqual(win2.smooth_preset_select.currentData(), "balanced")
+                self.assertAlmostEqual(win2._custom_preset["pinch_start"], 0.19, places=3)
+                self.assertAlmostEqual(win2._custom_preset["min_cutoff"], 1.15, places=3)
+                self.assertAlmostEqual(win2._custom_preset["beta"], 0.038, places=4)
+            finally:
+                win2.close()
+
+    def test_builtin_preset_updates_all_seven_fields_and_preserves_custom_preset(self):
+        from geoair.ui import MainWindow
+
+        win = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            # 1) Configure custom values (including non-default pinch, sensitivity, active_margin, z_weight)
+            win.pinch_start_spin.setValue(0.25)
+            win.pinch_end_spin.setValue(0.37)
+            win.sensitivity.setValue(1.15)
+            win.active_margin_spin.setValue(0.04)
+            win.z_weight_spin.setValue(0.10)
+            self.assertEqual(win.smooth_preset_select.currentData(), "custom")
+
+            # 2) Switch to Dengeli El Yazısı (Önerilen) -> ALL 7 fields reset to exact balanced values
+            bal_idx = win.smooth_preset_select.findData("balanced")
+            self.assertGreaterEqual(bal_idx, 0)
+            win.smooth_preset_select.setCurrentIndex(bal_idx)
+            self.assertEqual(win.smooth_preset_select.currentData(), "balanced")
+            self.assertAlmostEqual(win.pinch_start_spin.value(), 0.25, places=2)
+            self.assertAlmostEqual(win.pinch_end_spin.value(), 0.31, places=2)
+            self.assertAlmostEqual(win.sensitivity.value(), 1.00, places=2)
+            self.assertAlmostEqual(win.cutoff.value(), 0.85, places=2)
+            self.assertAlmostEqual(win.beta.value(), 0.030, places=3)
+            self.assertAlmostEqual(win.active_margin_spin.value(), 0.00, places=2)
+            self.assertAlmostEqual(win.z_weight_spin.value(), 0.00, places=2)
+            self.assertAlmostEqual(win.gesture.pinch_start, 0.25, places=2)
+            self.assertAlmostEqual(win.gesture.pinch_end, 0.31, places=2)
+            self.assertAlmostEqual(win.gesture.sensitivity, 1.00, places=2)
+            self.assertAlmostEqual(win.gesture.filter.min_cutoff, 0.85, places=2)
+            self.assertAlmostEqual(win.gesture.filter.beta, 0.030, places=3)
+            self.assertAlmostEqual(win.gesture.active_margin, 0.00, places=2)
+            self.assertAlmostEqual(win.gesture.z_weight, 0.00, places=2)
+
+            # 3) Switch back to Özel Ayar -> custom 0.25 / 0.37 (+ rest) is restored cleanly
+            custom_idx = win.smooth_preset_select.findData("custom")
+            win.smooth_preset_select.setCurrentIndex(custom_idx)
+            self.assertEqual(win.smooth_preset_select.currentData(), "custom")
+            self.assertAlmostEqual(win.pinch_start_spin.value(), 0.25, places=2)
+            self.assertAlmostEqual(win.pinch_end_spin.value(), 0.37, places=2)
+            self.assertAlmostEqual(win.sensitivity.value(), 1.15, places=2)
+            self.assertAlmostEqual(win.active_margin_spin.value(), 0.04, places=2)
+            self.assertAlmostEqual(win.z_weight_spin.value(), 0.10, places=2)
+            self.assertAlmostEqual(win.gesture.pinch_start, 0.25, places=2)
+            self.assertAlmostEqual(win.gesture.pinch_end, 0.37, places=2)
+        finally:
+            win.close()
+
+    def test_editing_only_pinch_threshold_switches_preset_combobox_to_custom(self):
+        from geoair.ui import MainWindow
+
+        win = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            for preset_key in ("balanced", "fast"):
+                idx = win.smooth_preset_select.findData(preset_key)
+                self.assertGreaterEqual(idx, 0)
+                win.smooth_preset_select.setCurrentIndex(idx)
+                self.assertEqual(win.smooth_preset_select.currentData(), preset_key)
+
+                # Changing only pinch_start_spin immediately switches combobox to Özel Ayar ("custom")
+                win.pinch_start_spin.setValue(0.33)
+                self.app.processEvents()
+                self.assertEqual(win.smooth_preset_select.currentData(), "custom")
+                self.assertAlmostEqual(win._custom_preset["pinch_start"], 0.33, places=3)
+        finally:
+            win.close()
+
     def test_pinch_calibration_guide_card_lifecycle_and_themes(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

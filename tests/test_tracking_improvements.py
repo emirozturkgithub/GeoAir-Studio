@@ -833,8 +833,8 @@ class FastWritingDropoutPredictionTests(unittest.TestCase):
         grip_engine.update(_pencil_grip_obs(0, 0.08, 0.12))  # open
         self.assertTrue(grip_engine.armed)
         # Thumb pressed to DIP pad: tip_dist/palm = 0.309 (> 0.30), hold_dist/palm = 0.228 (<= 0.26)
-        grip_engine.update(_pencil_grip_obs(20, 0.015, 0.060))
-        grip_ev = grip_engine.update(_pencil_grip_obs(55, 0.015, 0.060))
+        grip_engine.update(_pencil_grip_obs(20, 0.015, 0.054))
+        grip_ev = grip_engine.update(_pencil_grip_obs(55, 0.015, 0.054))
         self.assertEqual([e.kind for e in grip_ev], ["begin", "point"])
         self.assertTrue(grip_engine.active)
 

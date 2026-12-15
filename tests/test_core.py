@@ -72,9 +72,11 @@ class GestureTests(unittest.TestCase):
         for ms, ratio in ((0, 0.6), (5, 0.2), (6, 0.2), (7, 0.2), (18, 0.34), (40, 0.19)):
             self.assertFalse(engine.update(hand(ms, ratio)))
         self.assertEqual([e.kind for e in engine.update(hand(68, 0.19))], ["begin", "point"])
-        self.assertEqual(engine.update(hand(75, 0.35))[0].kind, "point")
+        # Brief 1-3 frame medium pinch inside hysteresis band (start < 0.31 < end) preserves stroke
+        for ms in (75, 82, 89):
+            self.assertEqual(engine.update(hand(ms, 0.31))[0].kind, "point")
         # Clearly open hand (>= end + release margin) cuts immediately
-        end_events = engine.update(hand(81, 0.52))
+        end_events = engine.update(hand(96, 0.52))
         self.assertEqual([e.kind for e in end_events], ["end"])
         self.assertTrue(end_events[0].opening)
         self.assertFalse(engine.active)

@@ -2166,8 +2166,8 @@ class MainWindow(QMainWindow):
         init_start = max(0.12, min(0.45, pinch_start))
         init_end = max(init_start + 0.04, min(0.60, pinch_end))
         init_sens = max(0.60, min(1.50, get_finite_number(saved, "sensitivity", 1.0)))
-        init_cutoff = max(0.30, min(8.00, get_finite_number(saved, "min_cutoff", 1.20)))
-        init_beta = max(0.00, min(0.25, get_finite_number(saved, "beta", 0.045)))
+        init_cutoff = max(0.30, min(8.00, get_finite_number(saved, "min_cutoff", 0.85)))
+        init_beta = max(0.00, min(0.25, get_finite_number(saved, "beta", 0.030)))
         init_margin = max(0.00, min(0.18, get_finite_number(saved, "active_margin", 0.0)))
         init_z_weight = max(0.00, min(0.60, get_finite_number(saved, "z_weight", 0.00)))
         fallback_custom = sanitize_custom_preset({
@@ -6258,7 +6258,7 @@ class MainWindow(QMainWindow):
         return QIcon(pm)
     @staticmethod
     def _friendly_pinch_label(value: float) -> str:
-        if value < 0.28:
+        if value < 0.24:
             return "Sıkı"
         if value <= 0.37:
             return "Normal"
@@ -6367,8 +6367,8 @@ class MainWindow(QMainWindow):
     _SMOOTH_SLIDER_PRESETS: dict[int, tuple[str, float, float]] = {
         1: ("Çok Hızlı", 2.50, 0.080),
         2: ("Hızlı", 1.80, 0.060),
-        3: ("Dengeli", 1.20, 0.040),
-        4: ("Yumuşak", 0.75, 0.025),
+        3: ("Dengeli", 0.85, 0.030),
+        4: ("Yumuşak", 0.68, 0.022),
         5: ("Çok Düzgün", 0.45, 0.015),
     }
 
@@ -6385,6 +6385,60 @@ class MainWindow(QMainWindow):
                 best_lbl = lbl
         return best_lvl, best_lbl
 
+    @staticmethod
+    def _builtin_preset_values(key: str) -> dict[str, float]:
+        _label, cutoff_val, beta_val = SMOOTHING_PRESETS[key]
+        return {
+            "pinch_start": DEFAULT_PINCH_START,
+            "pinch_end": DEFAULT_PINCH_END,
+            "sensitivity": 1.00,
+            "min_cutoff": cutoff_val,
+            "beta": beta_val,
+            "active_margin": 0.00,
+            "z_weight": 0.00,
+        }
+
+    def _set_gesture_spinboxes(self, values: dict[str, float]):
+        spinners = (
+            (self.pinch_start_spin, values["pinch_start"]),
+            (self.pinch_end_spin, values["pinch_end"]),
+            (self.sensitivity, values["sensitivity"]),
+            (self.cutoff, values["min_cutoff"]),
+            (self.beta, values["beta"]),
+            (self.active_margin_spin, values["active_margin"]),
+            (self.z_weight_spin, values["z_weight"]),
+        )
+        for widget, _val in spinners:
+            widget.blockSignals(True)
+        try:
+            for widget, val in spinners:
+                widget.setValue(val)
+        finally:
+            for widget, _val in spinners:
+                widget.blockSignals(False)
+
+    def _match_builtin_smoothing_preset(self) -> str:
+        start_val = self.pinch_start_spin.value()
+        end_val = self.pinch_end_spin.value()
+        sens_val = self.sensitivity.value()
+        cutoff_val = self.cutoff.value()
+        beta_val = self.beta.value()
+        margin_val = self.active_margin_spin.value()
+        z_val = self.z_weight_spin.value()
+        for key in SMOOTHING_PRESETS:
+            p = self._builtin_preset_values(key)
+            if (
+                abs(start_val - p["pinch_start"]) < 0.005
+                and abs(end_val - p["pinch_end"]) < 0.005
+                and abs(sens_val - p["sensitivity"]) < 0.005
+                and abs(cutoff_val - p["min_cutoff"]) < 0.015
+                and abs(beta_val - p["beta"]) < 0.002
+                and abs(margin_val - p["active_margin"]) < 0.005
+                and abs(z_val - p["z_weight"]) < 0.005
+            ):
+                return key
+        return "custom"
+
     def _sync_simple_gesture_controls(self):
         cutoff_val = self.cutoff.value()
         beta_val = self.beta.value()
@@ -6394,11 +6448,7 @@ class MainWindow(QMainWindow):
         self.smooth_slider.blockSignals(False)
         self.smooth_slider_label.setText(slider_lbl)
 
-        matched_preset = "custom"
-        for key, (_label, pc, pb) in SMOOTHING_PRESETS.items():
-            if abs(cutoff_val - pc) < 0.015 and abs(beta_val - pb) < 0.002:
-                matched_preset = key
-                break
+        matched_preset = self._match_builtin_smoothing_preset()
         preset_idx = self.smooth_preset_select.findData(matched_preset)
         if preset_idx >= 0 and self.smooth_preset_select.currentIndex() != preset_idx:
             self.smooth_preset_select.blockSignals(True)
@@ -7342,48 +7392,23 @@ class MainWindow(QMainWindow):
         if not key:
             return
         if key == "custom":
-            cp = sanitize_custom_preset(getattr(self, "_custom_preset", None))
-            self._custom_preset = cp
-            prev_applying = self._applying_preset
-            self._applying_preset = True
-            spinners = (
-                (self.pinch_start_spin, cp["pinch_start"]),
-                (self.pinch_end_spin, cp["pinch_end"]),
-                (self.sensitivity, cp["sensitivity"]),
-                (self.cutoff, cp["min_cutoff"]),
-                (self.beta, cp["beta"]),
-                (self.active_margin_spin, cp["active_margin"]),
-                (self.z_weight_spin, cp["z_weight"]),
-            )
-            try:
-                for widget, val in spinners:
-                    widget.blockSignals(True)
-                for widget, val in spinners:
-                    widget.setValue(val)
-                for widget, _val in spinners:
-                    widget.blockSignals(False)
-                self._gesture_settings()
+            vals = sanitize_custom_preset(getattr(self, "_custom_preset", None))
+            self._custom_preset = vals
+        elif key in SMOOTHING_PRESETS:
+            vals = self._builtin_preset_values(key)
+        else:
+            return
+        prev_applying = self._applying_preset
+        self._applying_preset = True
+        try:
+            self._set_gesture_spinboxes(vals)
+            self._gesture_settings()
+            if key == "custom":
                 custom_idx = self.smooth_preset_select.findData("custom")
                 if custom_idx >= 0 and self.smooth_preset_select.currentIndex() != custom_idx:
                     self.smooth_preset_select.blockSignals(True)
                     self.smooth_preset_select.setCurrentIndex(custom_idx)
                     self.smooth_preset_select.blockSignals(False)
-            finally:
-                self._applying_preset = prev_applying
-            return
-        if key not in SMOOTHING_PRESETS:
-            return
-        _label, cutoff_val, beta_val = SMOOTHING_PRESETS[key]
-        prev_applying = self._applying_preset
-        self._applying_preset = True
-        try:
-            self.cutoff.blockSignals(True)
-            self.beta.blockSignals(True)
-            self.cutoff.setValue(cutoff_val)
-            self.beta.setValue(beta_val)
-            self.cutoff.blockSignals(False)
-            self.beta.blockSignals(False)
-            self._gesture_settings()
         finally:
             self._applying_preset = prev_applying
 

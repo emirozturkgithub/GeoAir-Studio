@@ -94,7 +94,7 @@ class OneEuroFilter:
         return (self.raw[0] + dx, self.raw[1] + dy)
 
 SMOOTHING_PRESETS: dict[str, tuple[str, float, float]] = {
-    "balanced": ("Dengeli El Yazısı (Önerilen)", 1.20, 0.032),
+    "balanced": ("Dengeli El Yazısı (Önerilen)", 0.85, 0.030),
     "smooth": ("Ultra Pürüzsüz Kaligrafi", 0.75, 0.022),
     "fast": ("Hızlı Tepki", 2.20, 0.045),
     "classic": ("Klasik GeoAir", 1.85, 0.015),

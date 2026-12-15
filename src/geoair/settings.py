@@ -7,11 +7,11 @@ from .config import APP_ROOT
 DEFAULT_SETTINGS_PATH = APP_ROOT / "geoair_settings.json"
 
 CUSTOM_PRESET_BOUNDS: dict[str, tuple[float, float, float]] = {
-    "pinch_start": (0.12, 0.45, 0.28),
-    "pinch_end": (0.20, 0.60, 0.36),
+    "pinch_start": (0.12, 0.45, 0.25),
+    "pinch_end": (0.20, 0.60, 0.31),
     "sensitivity": (0.60, 1.50, 1.0),
-    "min_cutoff": (0.30, 8.00, 1.20),
-    "beta": (0.00, 0.25, 0.045),
+    "min_cutoff": (0.30, 8.00, 0.85),
+    "beta": (0.00, 0.25, 0.030),
     "active_margin": (0.00, 0.18, 0.0),
     "z_weight": (0.00, 0.60, 0.0),
 }

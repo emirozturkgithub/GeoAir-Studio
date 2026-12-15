@@ -33,8 +33,8 @@ JUMP_LIMIT = 0.12 * max(BOARD_SIZE)
 HARD_JUMP_LIMIT = 0.18 * max(BOARD_SIZE)
 REAPPEAR_RESET_LIMIT = 0.10 * max(BOARD_SIZE)
 REAPPEAR_MAX_RAW_LIMIT = 0.20 * max(BOARD_SIZE)
-DEFAULT_PINCH_START = 0.28
-DEFAULT_PINCH_END = 0.36
+DEFAULT_PINCH_START = 0.25
+DEFAULT_PINCH_END = 0.31
 # A ratio this far above the release threshold is an unambiguous open hand and cuts instantly.
 # Borderline readings (end <= ratio < end + margin) freeze the pen and must be confirmed by the
 # next frame, so a single noisy landmark frame no longer splits a stroke in two.
@@ -67,8 +67,8 @@ class GestureEngine:
         self,
         sensitivity: float = 1.0,
         mirror: bool = True,
-        min_cutoff: float = 1.20,
-        beta: float = 0.045,
+        min_cutoff: float = 0.85,
+        beta: float = 0.030,
         mode: GestureMode = "pinch",
         pinch_start: float = DEFAULT_PINCH_START,
         pinch_end: float = DEFAULT_PINCH_END,
@@ -88,6 +88,7 @@ class GestureEngine:
         self.mode: GestureMode = mode if mode in GESTURE_MODES else "pinch"
         self.active = False
         self.palm_erasing = False
+        self._sustained_open_frames: int = 0
         self.reset()
 
     @property
@@ -142,6 +143,7 @@ class GestureEngine:
         self._fist_streak = 0
         self._fist_since = None
         self._pending_release_frames = 0
+        self._sustained_open_frames = 0
         self._active_palm: float | None = None
         self.filter.reset()
         self._palm_filter.reset()
@@ -169,6 +171,7 @@ class GestureEngine:
         self._fist_streak = 0
         self._fist_since = None
         self._pending_release_frames = 0
+        self._sustained_open_frames = 0
         self.last_ratio = None
         self.last_fist = False
         self._palm_filter.reset()
@@ -359,6 +362,7 @@ class GestureEngine:
                         self._fist_streak = 0
                         self._fist_since = None
                         self._pending_release_frames = 0
+                        self._sustained_open_frames = 0
                         self._active_palm = None
                         events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
                     jumped = (
@@ -490,6 +494,12 @@ class GestureEngine:
         if self.active:
             clear_open = ratio >= end + RELEASE_CLEAR_MARGIN
             confirmed_open = ratio >= end and self._pending_release_frames >= 1
+            sustained_threshold = min(end, start + 0.01)
+            if not fist and ratio >= sustained_threshold:
+                self._sustained_open_frames += 1
+            else:
+                self._sustained_open_frames = 0
+            sustained_open = self._sustained_open_frames >= 4
             jump_release = (jump_dist > JUMP_LIMIT and opening_tendency) or (
                 jump_dist > HARD_JUMP_LIMIT
             )
@@ -499,7 +509,15 @@ class GestureEngine:
                 and self._fist_since is not None
                 and time_ns - self._fist_since >= FIST_END_NS
             )
-            if palm_open or clear_open or confirmed_open or fast_opening or jump_release or fist_confirmed:
+            if (
+                palm_open
+                or clear_open
+                or confirmed_open
+                or sustained_open
+                or fast_opening
+                or jump_release
+                or fist_confirmed
+            ):
                 self.active = False
                 if fist_confirmed:
                     self.armed = False
@@ -508,6 +526,7 @@ class GestureEngine:
                 self._fist_streak = 0
                 self._fist_since = None
                 self._pending_release_frames = 0
+                self._sustained_open_frames = 0
                 self._active_palm = None
                 events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
             elif ratio >= end:
@@ -594,6 +613,7 @@ class GestureEngine:
                     self.active = True
                     self._open_streak = 0
                     self._pending_release_frames = 0
+                    self._sustained_open_frames = 0
                     self._active_palm = metrics.palm
                     events += (
                         PenEvent("begin", self.close_since, self.close_point, start_ratio),
@@ -702,8 +722,8 @@ class PinchCalibrator:
             return None
         ratio = metrics.tip_distance / metrics.palm
         if self.stage == "open":
-            # Accept clearly open, stationary hand readings (>= 0.35) after stability confirmation
-            if ratio >= 0.35:
+            # Accept clearly open, stationary hand readings (>= 0.40) after stability confirmation
+            if ratio >= 0.40:
                 if self._update_stability(ratio):
                     self.open_samples.append(ratio)
                     if len(self.open_samples) >= self.samples_per_stage:
@@ -728,9 +748,13 @@ class PinchCalibrator:
                         sorted_pinch = sorted(self.pinch_samples)
                         keep_n = max(1, (len(sorted_pinch) * 6 + 9) // 10)
                         pinch_med = median(sorted_pinch[:keep_n])
-                        gap = max(open_med - pinch_med, 0.12)
-                        start = round(max(0.16, min(0.40, pinch_med + 0.22 * gap)), 2)
-                        end = round(max(start + 0.09, min(0.54, pinch_med + 0.42 * gap)), 2)
+                        capped_open = min(open_med, 0.52)
+                        gap = max(capped_open - pinch_med, 0.12)
+                        start = round(max(0.24, min(0.30, pinch_med + 0.42 * gap)), 2)
+                        end = round(
+                            max(0.32, start + 0.06, min(0.38, start + max(0.06, 0.18 * gap))),
+                            2,
+                        )
                         self.result = (start, end)
                         self.stage = "done"
                         return self.result

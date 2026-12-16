@@ -16,6 +16,8 @@ Kamera tabanlı sanal havada yazı, geometri, matematik grafiği ve ders tahtas�
 - **2× Açık El ile Tahta Temizleme:** Kısa aralıkla iki kez el açıp kapama hareketiyle 3 temayla uyumlu Aero cam **"Tahta temizlensin mi?"** onay kapsülü (`✓ Temizle` / `✕ İptal`, havadan bekleme/tıklama, `Esc` ve 6 sn otomatik kapanma).
 - **El Takibi İyileştirmeleri:** Hızlı hareketlerde çimdik takibinin kopmasını önleyen zıplama koruması, baskın el (sağ/sol) eşleme düzeltmesi ve daha rahat silgi boyutu.
 - **Yanlış Tıklama Koruması:** Üst araç çubuğu (`Ortam`, `Kılavuz`, `f(x)`, `Belge`, `Kaydet`) ve denklem paneli havadan tıklanabilirken; üst başlık, Ayarlar çekmecesi, tam ekran ve güncelleme bandı yanlışlıkla tetiklenmemesi için fare odaklı kilitlendi.
+- **Alt Kenar Çizim Koruması & Dikey Kadraj Kırpması:** Ekranın alt kısmında oluşan yanlış çizimleri ve aşağı doğru sarkmaları önlemek için kamera görüntüsünün alt yaklaşık %10'luk bölgesi etkin çizim alanından ayrıldı; bu özellik ayarlardan isteğe bağlı olarak kapatılıp açılabiliyor.
+
 
 ### f(x) Matematik Grafik Motoru
 - **Havadan Canlı Sürgü Kontrolü:** `f(x)` panelindeki canlı parametre sürgüleri havadan çimdikle tutulup sağa-sola sürüklenebilir.

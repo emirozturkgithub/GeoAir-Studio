@@ -4,7 +4,7 @@ Kamera tabanlı sanal havada yazı, geometri, matematik grafiği ve ders tahtas�
 
 **Teknoloji Yığını:** Python 3.12 · PySide6-Essentials · MediaPipe · OpenCV · SymPy · PyPDFium2 · Matplotlib
 
-## V0.8.0 Yenilikleri
+## V0.8 Yenilikleri
 
 ### İki Elle Etkileşim & Seçili Şekil Düzenleme
 - **Tek Elle Tutarken İki Elle Döndürme & Büyütme:** Seçili şekil, çizim veya arka plan görselini bir elinizle tutup ikinci elinizi sıktığınız anda kesintisiz döndürme ve ölçekleme (`±8°` ölü bölge ile titreşimsiz dönüş, tek adımda `Ctrl+Z` geri alma).

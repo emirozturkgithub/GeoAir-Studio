@@ -2,24 +2,31 @@
 GeoAir Studio v0.8.0 - Kullanım Kılavuzu (BENİ OKU)
 ============================================================
 
-GeoAir Studio, kameranızdan elinizi takip ederek havada yazı
-yazmanızı, şekil ve matematik grafiği çizmenizi ve ders kaydı
-almanızı sağlayan masaüstü sanal tahta uygulamasıdır. Kamera
-görüntüleriniz tamamen bilgisayarınızda işlenir, dışarıya
-gönderilmez.
+GeoAir Studio, ekstra bir grafik tablete ihtiyaç duymadan
+standart web kameranızdan elinizi takip ederek havada yazı
+yazmanızı, şekil ve canlı matematik grafiği f(x) çizmenizi
+ve sesli ders kaydı almanızı sağlayan masaüstü sanal tahta
+uygulamasıdır. Kamera görüntüleriniz ve sesiniz tamamen
+bilgisayarınızda işlenir, hiçbir bulut sunucusuna gönderilmez.
 
 1. KURULUM VE ÇALIŞTIRMA
 ------------------------------------------------------------
-- Tek dosya (.exe) indirdiyseniz:
-  Doğrudan "GeoAirStudio.exe" dosyasına çift tıklayıp açın.
+- Kurulumsuz Çalıştırma (Önerilen · Tek Dosya .exe):
+  Python veya ek kütüphane kurmanız gerekmez. "GeoAirStudio.exe"
+  dosyasına çift tıklayıp doğrudan açabilirsiniz (el takibi ve
+  arka plan ayırma modelleri .exe içine gömülüdür, çevrimdışı
+  çalışır).
 
-- ZIP paketi indirdiyseniz (Windows):
+- ZIP paketi ile Çalıştırma (Windows · GeoAir-Studio-v0.8.zip):
   1) ZIP'i masaüstüne veya bir klasöre tamamen çıkarın.
   2) İlk seferde "setup.bat" dosyasına çift tıklayın.
-     (Python 3.12 64-bit gerekir; yoksa setup.bat otomatik
-     kurulum önerir. İsteğe bağlı el yazısı denklem tanıma
-     için "setup.bat --with-ocr" çalıştırabilirsiniz.)
+     (Klasör içinde ".venv" sanal ortamını oluşturur. Python 3.12
+     64-bit gerekir; yoksa setup.bat otomatik kurulum önerir.
+     İsteğe bağlı el yazısı denklem tanıma için "setup.bat --with-ocr"
+     çalıştırabilirsiniz.)
   3) Kurulum bitince uygulamayı "run.bat" ile başlatın.
+  4) İsterseniz kendi bağımsız .exe dosyanızı üretmek için
+     "EXE_OLUSTUR.bat" dosyasını çalıştırabilirsiniz.
 
 - Linux (Fedora KDE vb.):
   Python 3.12 ile sanal ortam oluşturup bağımlılıkları kurun
@@ -64,20 +71,28 @@ gönderilmez.
   menüsünden temiz sesli MP4, isteğe bağlı ayrı MP3 ve
   "Araç çubuklarını kayda dahil et" seçeneğini ayarlayabilirsiniz.
 
-3. ÖNEMLİ KISAYOLLAR
+3. KLAVYE KISAYOLLARI
 ------------------------------------------------------------
-  V                      : Görünüm (Studio / Ders / Odak)
-  I                      : Giriş modu (Hibrit / Fare-Kalem / Kamera)
-  B                      : Tahta ortamı (Temiz, Kamera, Lightboard...)
-  K                      : Kılavuz çizgileri (Kareli, Çizgili, X-Y)
-  S / G                  : Akıllı Şekil aç-kapat / son çizgiyi düzelt
-  M / R                  : Denklem grafiği / el yazısı denklem tara
-  E                      : Kalem / Silgi geçişi
+  I                      : Giriş modu (El / Fare / Hibrit)
+  A / L / E              : Seç & Taşı / Lazer / Silgi
+  Ctrl + T               : Metin aracı (tahtaya yazı ekle)
+  M / R                  : f(x) Grafik paneli / Alan Seç (OCR)
+  S / G                  : Akıllı Şekil aç-kapat / son çizimi düzelt
+  V / Ctrl + Shift + F   : Ders–Serbest modu / Odak perdesi
+  B / K / T              : Ortam / Kılavuz / Tema değiştir
+  Ctrl + Z / Y           : Geri al / İleri al (Ctrl+Shift+Z)
+  Delete / Backspace     : Seçili şekil veya çizimi sil
+  Ctrl + Shift + Del     : Tahtayı temizle
+  Ctrl + V / Shift + C   : Resim yapıştır / Tahtayı kopyala
+  Ctrl + S               : Tahtayı PNG olarak kaydet
+  Ctrl+Shift+S / Ctrl+O  : .geoair proje kaydet / aç
+  Ctrl + Shift + P       : Tüm sayfaları PDF defter yap
+  PgUp / PgDown          : Önceki / Sonraki sayfa
+  Ctrl + Shift + N       : Yeni sayfa ekle
   Sağ Tık + Sürükle      : Seçili şekil veya görseli döndür
   Shift + Tekerlek       : Seçili şekil veya görseli 10° döndür
-  Delete / Backspace     : Seçili şekil veya görseli sil
-  Ctrl+Z / Ctrl+Y        : Geri al / İleri al
-  F11 / Esc              : Tam ekran / onay iptali
+  F11 / Esc              : Tam ekran / çıkış ve onay iptali
+  F1 / F8                : Hızlı Yardım Kartı / Geliştirici paneli
 
 4. v0.8.0 ÖNE ÇIKAN YENİLİKLER
 ------------------------------------------------------------
@@ -85,11 +100,17 @@ gönderilmez.
 - Seçili şekil/çizim üzerinde renk ve kalınlık düzenleme
 - Gidiş-geliş süpürmeli yanlış silme korumalı avuç içi silgi
 - 2× açık el ile onaylı tahta temizleme kapsülü
+- Alt kenar çizim koruması & dikey kadraj kırpması (alt ~%10,
+  ayarlardan isteğe bağlı kapatılabilir)
 - f(x) panelinde havadan canlı sürgü, animasyon ve yüksek DPI etiketler
 - Yerel kamera arka plan bulanıklaştırma/kaldırma ve kalite seçimi
 - 3 tema uyumlu Aero cam arayüz, PDF/Sayfa çekmecesi ve zamanlayıcı
+- Arayüz düzeltmeleri: 3 tema uyumlu F1 yardım kartı (eksiksiz
+  kısayol listesi) ve Temalar butonunun tekrar tıklamayla kapanması
 - Araç çubuklarını kayda dahil etme seçeneği ve yeni vektör kayıt ikonu
 - Otomatik güncelleme bildirimi (GitHub Releases)
+- Çevrimdışı modellerin (hand_landmarker.task + selfie_segmenter.tflite)
+  pakete doğrudan dahil edilmesi
 
 5. SORUN GİDERME
 ------------------------------------------------------------

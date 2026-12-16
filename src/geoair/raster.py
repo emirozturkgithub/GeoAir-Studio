@@ -780,6 +780,7 @@ def draw_keypoint_stroke(
     color: str,
     *,
     light_background: bool = False,
+    bounds_size: tuple[float, float] = BOARD_SIZE,
 ):
     """Draw a GeoGebra-style root/vertex/intercept dot and compact coordinate tag."""
     painter.save()
@@ -795,13 +796,14 @@ def draw_keypoint_stroke(
     painter.drawEllipse(QPointF(px, py), 5.0, 5.0)
 
     if label:
-        font = QFont("Segoe UI", 8)
+        font = QFont("Segoe UI Variable Text")
+        font.setPointSizeF(8.5)
         font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
         fm = QFontMetricsF(font)
         tw = fm.horizontalAdvance(label) + 12.0
         th = fm.height() + 6.0
-        bw, bh = BOARD_SIZE
+        bw, bh = float(bounds_size[0]), float(bounds_size[1])
         rx = max(12.0, min(bw - tw - 12.0, px + 9.0))
         ry = max(12.0, min(bh - th - 12.0, py - th - 4.0))
         tag = QRectF(rx, ry, tw, th)
@@ -824,42 +826,49 @@ def draw_graph_label(
     color: str,
     *,
     light_background: bool = False,
+    ui_theme: str | None = None,
+    bounds_size: tuple[float, float] = BOARD_SIZE,
 ):
     """Draw a crisp, high-contrast GeoGebra-style equation badge without clipping."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-    font = QFont("Segoe UI", 10)
+    font = QFont("Segoe UI Variable Text")
+    font.setFamilies(["Segoe UI Variable Text", "Segoe UI"])
+    font.setPointSizeF(10.0)
     font.setWeight(QFont.Weight.DemiBold)
     painter.setFont(font)
 
     fm = QFontMetricsF(font)
     text_w = fm.horizontalAdvance(label)
-    rx, ry, rw, rh = rect_tuple
-    pill_w = max(rw, text_w + 34.0)
-    pill_h = max(rh, fm.height() + 10.0)
-    bw, bh = BOARD_SIZE
-    rx = max(20.0, min(bw - pill_w - 20.0, rx))
-    ry = max(16.0, min(bh - pill_h - 16.0, ry))
+    rx, ry, _rw, rh = rect_tuple
+    pill_w = text_w + 32.0
+    pill_h = max(26.0, fm.height() + 10.0)
+    bw, bh = float(bounds_size[0]), float(bounds_size[1])
+    rx = max(14.0, min(bw - pill_w - 14.0, rx))
+    ry = max(12.0, min(bh - pill_h - 12.0, ry))
     pill = QRectF(rx, ry, pill_w, pill_h)
 
     accent = QColor(color if color != "rainbow" else "#38bdf8")
-    if light_background:
-        bg_col = QColor(255, 255, 255, 238)
-        text_col = QColor("#0F172A")
+    if light_background or ui_theme == "goodnotes_light":
+        bg_col = QColor(255, 255, 255, 236)
+        text_col = QColor("#1D1D1F")
+    elif ui_theme == "notion_dark":
+        bg_col = QColor(38, 38, 37, 232)
+        text_col = QColor("#EBEBEA")
     else:
-        bg_col = QColor(15, 23, 42, 232)
-        text_col = QColor("#F8FAFC")
+        bg_col = QColor(32, 36, 46, 228)
+        text_col = QColor("#F5F5F7")
 
     border_col = QColor(accent)
-    border_col.setAlpha(210)
-    painter.setPen(QPen(border_col, 1.35))
+    border_col.setAlpha(200)
+    painter.setPen(QPen(border_col, 1.25))
     painter.setBrush(bg_col)
-    painter.drawRoundedRect(pill, 8.0, 8.0)
+    painter.drawRoundedRect(pill, 9.0, 9.0)
 
     # Colored function dot on the left
-    dot_r = 4.2
+    dot_r = 4.0
     dot_cx = pill.left() + 11.5
     dot_cy = pill.center().y()
     painter.setPen(Qt.PenStyle.NoPen)
@@ -950,7 +959,6 @@ class RasterCache:
             self.guide_scale = guide_scale
             self.show_unit_circle_angles = bool(show_unit_circle_angles)
         if self.static_count < len(drawing.strokes):
-            label_rects = layout_label_rects(drawing.strokes)
             painter = self._painter(self.static)
             try:
                 for stroke in drawing.strokes[self.static_count:]:
@@ -964,13 +972,8 @@ class RasterCache:
                             stroke.width,
                         )
                     elif stroke.shape == "keypoint":
-                        draw_keypoint_stroke(
-                            painter,
-                            stroke.samples[0].point,
-                            getattr(stroke, "label", "") or "",
-                            stroke.color,
-                            light_background=guide_light and not camera_backdrop,
-                        )
+                        # Rendered crisply at native HiDPI resolution in Board.paintEvent()
+                        continue
                     elif stroke.shape is not None:
                         draw_shape(
                             painter,
@@ -991,16 +994,6 @@ class RasterCache:
                             color=stroke.color,
                             width=stroke.width,
                             pen_type=stroke.pen_type,
-                        )
-                    lbl = getattr(stroke, "label", None)
-                    rect_tuple = label_rects.get(stroke.uid)
-                    if lbl and rect_tuple is not None:
-                        draw_graph_label(
-                            painter,
-                            rect_tuple,
-                            lbl,
-                            stroke.color,
-                            light_background=guide_light and not camera_backdrop,
                         )
             finally:
                 painter.end()

@@ -21,6 +21,9 @@ datas = [
     (str(PROJECT_ROOT / "assets" / "geoair_icon.ico"), "assets"),
     (str(PROJECT_ROOT / "assets" / "geoair_icon.png"), "assets"),
 ]
+segmenter_model = PROJECT_ROOT / "assets" / "models" / "selfie_segmenter.tflite"
+if segmenter_model.is_file():
+    datas.append((str(segmenter_model), "assets/models"))
 
 # Include optional local LaTeX OCR weights if the user installed them via setup.bat --with-ocr
 ocr_dir = PROJECT_ROOT / "assets" / "models" / "latex_ocr"
@@ -51,6 +54,14 @@ if find_spec("imageio_ffmpeg") is not None:
     datas += ff_datas
     binaries += ff_bins
     hiddenimports += ff_hidden
+    try:
+        import imageio_ffmpeg as _imageio_ffmpeg
+
+        _ff_exe = Path(_imageio_ffmpeg.get_ffmpeg_exe())
+        if _ff_exe.is_file():
+            binaries.append((str(_ff_exe), "imageio_ffmpeg/binaries"))
+    except Exception:
+        pass
 
 if find_spec("rapid_latex_ocr") is not None:
     for ocr_pkg in ("rapid_latex_ocr", "onnxruntime"):

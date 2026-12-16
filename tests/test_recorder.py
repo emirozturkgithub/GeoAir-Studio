@@ -1,3 +1,4 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -214,8 +215,9 @@ class RecorderTests(unittest.TestCase):
         cmd = BoardVideoRecorder._build_mux_command("ff", "v.mp4", "a.wav", "o.mp4", True)
         self.assertIn("-af", cmd)
         af_val = cmd[cmd.index("-af") + 1]
-        self.assertEqual(af_val, "highpass=f=100,lowpass=f=10000,afftdn=nr=18:nf=-40:tn=1")
+        self.assertEqual(af_val, "highpass=f=80,afftdn=nr=10:nf=-50")
         self.assertNotIn("loudnorm", af_val)
+        self.assertNotIn("lowpass", af_val)
         self.assertIn("afftdn", af_val)
         self.assertNotIn("-af", BoardVideoRecorder._build_mux_command("ff", "v.mp4", "a.wav", "o.mp4", False))
 
@@ -236,6 +238,71 @@ class RecorderTests(unittest.TestCase):
         with patch.object(BoardVideoRecorder, "_run_ffmpeg", return_value=False) as run:
             self.assertFalse(BoardVideoRecorder._mux_video_and_audio("ff", "v", "a", "o", clean_audio=False))
             self.assertEqual(run.call_count, 1)
+
+    def test_sounddevice_uses_high_latency_and_falls_back_when_unsupported(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from geoair.recorder import _MicrophoneRecorder
+
+        seen_kwargs = []
+
+        class _OkStream:
+            samplerate = 48000
+
+            def __init__(self, **kw):
+                seen_kwargs.append(dict(kw))
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        fake_sd = SimpleNamespace(
+            query_devices=lambda *a, **k: [{"name": "Mic", "max_input_channels": 1, "default_samplerate": 48000.0}],
+            InputStream=_OkStream,
+        )
+        with tempfile.TemporaryDirectory() as td, patch.dict(sys.modules, {"sounddevice": fake_sd}):
+            mic = _MicrophoneRecorder()
+            wav_p = Path(td) / "hi.wav"
+            self.assertTrue(mic.start(str(wav_p), wav_p))
+            mic.stop()
+        self.assertEqual(len(seen_kwargs), 1)
+        self.assertEqual(seen_kwargs[0].get("latency"), "high")
+
+        # Fallback when InputStream rejects latency parameter
+        fallback_calls = []
+
+        class _NoLatencyStream:
+            samplerate = 48000
+
+            def __init__(self, **kw):
+                fallback_calls.append("latency" in kw)
+                if "latency" in kw:
+                    raise TypeError("unexpected keyword argument 'latency'")
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        fake_sd_fb = SimpleNamespace(
+            query_devices=lambda *a, **k: [{"name": "Mic", "max_input_channels": 1, "default_samplerate": 48000.0}],
+            InputStream=_NoLatencyStream,
+        )
+        with tempfile.TemporaryDirectory() as td, patch.dict(sys.modules, {"sounddevice": fake_sd_fb}):
+            mic = _MicrophoneRecorder()
+            wav_p = Path(td) / "fb.wav"
+            self.assertTrue(mic.start(str(wav_p), wav_p))
+            mic.stop()
+        self.assertEqual(fallback_calls, [True, False])
 
     @unittest.skipUnless(HAS_CV2, "OpenCV not installed in sandbox")
     def test_clean_audio_denoises_wav_even_without_ffmpeg(self):
@@ -418,6 +485,8 @@ class RecorderTests(unittest.TestCase):
                 ]
                 self.assertIn(win.record_btn, header_buttons)
                 self.assertNotIn(win.record_mic_btn, header_buttons)
+                self.assertEqual(win.record_btn.text().strip(), "Kayıt")
+                self.assertFalse(win.record_btn.icon().isNull())
                 self.assertIs(win.record_mic_btn.parent(), win._record_popover)
                 self.assertEqual(win._record_quality, "standard")
                 self.assertTrue(win._record_clean_audio)
@@ -493,6 +562,7 @@ class RecorderTests(unittest.TestCase):
                 clean_audio=True,
                 audio_device="",
                 keep_separate_mp3=False,
+                wall_clock_sync=False,
             ):
                 calls.append((size, fps, record_audio, clean_audio, audio_device, keep_separate_mp3))
                 win._recorder._writer = object()
@@ -951,6 +1021,190 @@ class RecorderTests(unittest.TestCase):
                 self.assertFalse(win.record_mic_btn.icon().isNull())
         finally:
             win.close()
+
+    @unittest.skipUnless(HAS_CV2, "OpenCV not installed in sandbox")
+    def test_wall_clock_sync_fills_missing_frames_and_matches_duration(self):
+        from unittest.mock import patch
+        import cv2
+
+        clock = {"now": 100.0}
+
+        def fake_monotonic() -> float:
+            return clock["now"]
+
+        rec = BoardVideoRecorder()
+        frame = np.full((180, 320, 3), 90, dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "sync.mp4"
+            with patch("geoair.recorder.monotonic", side_effect=fake_monotonic):
+                rec.start(dest, size=(320, 180), fps=10.0, wall_clock_sync=True)
+
+                # t = 0.0 s -> target_frames = 1
+                self.assertTrue(rec.write_bgr(frame))
+                self.assertEqual(rec.frame_count, 1)
+
+                # t = 0.02 s -> still within first 100 ms slot, skip extra frame
+                clock["now"] = 100.02
+                self.assertFalse(rec.write_bgr(frame))
+                self.assertEqual(rec.frame_count, 1)
+
+                # t = 0.3 s -> target_frames = int(0.3 * 10) + 1 = 4 (fills 3 frames)
+                clock["now"] = 100.3
+                self.assertTrue(rec.write_bgr(frame))
+                self.assertEqual(rec.frame_count, 4)
+
+                # t = 0.5 s -> target_frames = int(0.5 * 10) + 1 = 6 (fills 2 frames)
+                clock["now"] = 100.5
+                self.assertTrue(rec.write_bgr(frame))
+                self.assertEqual(rec.frame_count, 6)
+
+                out_path, frames, elapsed = rec.stop()
+
+            self.assertEqual(out_path, dest)
+            self.assertEqual(frames, 6)
+            self.assertAlmostEqual(elapsed, 0.5, places=3)
+            self.assertEqual(rec.dropped_frames, 0)
+            cap = cv2.VideoCapture(str(dest))
+            try:
+                self.assertTrue(cap.isOpened())
+                written = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                self.assertEqual(written, 6)
+            finally:
+                cap.release()
+
+    def test_record_frame_tick_composites_visible_page_drawer(self):
+        from importlib.util import find_spec
+        import os
+
+        if find_spec("PySide6") is None:
+            self.skipTest("PySide6-Essentials kurulu değil.")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QApplication
+        from geoair.ui import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            win.resize(1280, 760)
+            win.show()
+            win._dismiss_onboarding_card()
+            app.processEvents()
+
+            captured = []
+
+            class _StubRecorder:
+                active = True
+                elapsed_seconds = 1.0
+
+                def write_qimage(self, qimg):
+                    captured.append(qimg.copy())
+                    return True
+
+            win._recorder = _StubRecorder()
+
+            # 1) Drawer hidden -> frame matches bare board grab
+            win.page_drawer.hide()
+            app.processEvents()
+            win._record_frame_tick()
+            self.assertEqual(len(captured), 1)
+            without_drawer = captured[-1]
+
+            # 2) Drawer visible -> page_drawer is composited onto recorded frame
+            win._toggle_page_drawer()
+            app.processEvents()
+            self.assertTrue(win.page_drawer.isVisible())
+            win._record_frame_tick()
+            self.assertEqual(len(captured), 2)
+            with_drawer = captured[-1]
+
+            offset = win.page_drawer.mapTo(win.board, QPoint(0, 0))
+            sx = max(0, min(with_drawer.width() - 1, offset.x() + 20))
+            sy = max(0, min(with_drawer.height() - 1, offset.y() + 20))
+            self.assertNotEqual(without_drawer.pixelColor(sx, sy), with_drawer.pixelColor(sx, sy))
+        finally:
+            win._recorder = BoardVideoRecorder()
+            win.close()
+
+    def test_record_include_ui_setting_and_frame_capture_source(self):
+        from importlib.util import find_spec
+        import json
+        import os
+        from unittest.mock import patch
+        from geoair.settings import DEFAULT_RECORD_INCLUDE_UI, sanitize_record_include_ui
+
+        self.assertFalse(DEFAULT_RECORD_INCLUDE_UI)
+        self.assertFalse(sanitize_record_include_ui(None))
+        self.assertFalse(sanitize_record_include_ui("true"))
+        self.assertFalse(sanitize_record_include_ui(1))
+        self.assertFalse(sanitize_record_include_ui(False))
+        self.assertTrue(sanitize_record_include_ui(True))
+
+        if find_spec("PySide6") is None:
+            self.skipTest("PySide6-Essentials kurulu değil.")
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from geoair.ui import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "geoair_settings.json"
+            win = MainWindow(auto_scan=False, settings_path=cfg)
+            try:
+                win.resize(1280, 760)
+                win.show()
+                win._dismiss_onboarding_card()
+                app.processEvents()
+
+                self.assertFalse(win._record_include_ui)
+                self.assertFalse(win.record_include_ui_check.isChecked())
+
+                captured = []
+
+                class _StubRecorder:
+                    active = True
+                    elapsed_seconds = 1.0
+
+                    def write_qimage(self, qimg):
+                        captured.append(qimg.copy())
+                        return True
+
+                win._recorder = _StubRecorder()
+
+                # 1) include_ui=False -> uses board.grab(), NOT _root.grab()
+                with (
+                    patch.object(win.board, "grab", wraps=win.board.grab) as board_grab,
+                    patch.object(win._root, "grab", wraps=win._root.grab) as root_grab,
+                ):
+                    win._record_frame_tick()
+                    self.assertEqual(board_grab.call_count, 1)
+                    self.assertEqual(root_grab.call_count, 0)
+
+                # 2) Toggle include_ui=True -> persists & uses _root.grab(), NOT board.grab()
+                win.record_include_ui_check.setChecked(True)
+                app.processEvents()
+                self.assertTrue(win._record_include_ui)
+                with (
+                    patch.object(win.board, "grab", wraps=win.board.grab) as board_grab,
+                    patch.object(win._root, "grab", wraps=win._root.grab) as root_grab,
+                ):
+                    win._record_frame_tick()
+                    self.assertEqual(root_grab.call_count, 1)
+                    self.assertEqual(board_grab.call_count, 0)
+            finally:
+                win._recorder = BoardVideoRecorder()
+                win.close()
+
+            saved = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertTrue(saved.get("record_include_ui"))
+
+            win2 = MainWindow(auto_scan=False, settings_path=cfg)
+            try:
+                self.assertTrue(win2._record_include_ui)
+                self.assertTrue(win2.record_include_ui_check.isChecked())
+            finally:
+                win2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

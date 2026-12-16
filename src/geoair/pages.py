@@ -23,6 +23,7 @@ class BoardPage:
     bg_image_path: str | None = None
     bg_image_rect: Any = None
     bg_image_scale: float = 1.0
+    bg_image_angle: float = 0.0
     bg_image_opacity: float = 1.0
     guide: str = "grid"
     guide_scale: float = 1.0
@@ -62,6 +63,7 @@ class PageManager:
             page.bg_image_path = getattr(board, "bg_image_path", None)
             page.bg_image_rect = board.bg_image_rect
             page.bg_image_scale = board.bg_image_scale
+            page.bg_image_angle = float(getattr(board, "bg_image_angle", 0.0))
             page.bg_image_opacity = board.bg_image_opacity
             page.guide = board.guide
             page.guide_scale = board.guide_scale
@@ -91,6 +93,8 @@ class PageManager:
                 board.bg_image_path = page.bg_image_path
             board.bg_image_rect = page.bg_image_rect
             board.bg_image_scale = page.bg_image_scale
+            if hasattr(board, "bg_image_angle"):
+                board.bg_image_angle = float(getattr(page, "bg_image_angle", 0.0))
             board.bg_image_opacity = page.bg_image_opacity
             board.bg_image_selected = False
             if page.bg_image is not None and not page.bg_image.isNull():
@@ -303,6 +307,12 @@ def export_pages_to_pdf(
                     rect = QRectF((BOARD_SIZE[0] - sw) * 0.5, (BOARD_SIZE[1] - sh) * 0.5, sw, sh)
                 painter.save()
                 painter.setOpacity(page.bg_image_opacity)
+                angle = getattr(page, "bg_image_angle", 0.0)
+                if abs(angle) > 1e-3:
+                    center = rect.center()
+                    painter.translate(center)
+                    painter.rotate(angle)
+                    painter.translate(-center)
                 painter.drawImage(rect, page.bg_image)
                 painter.restore()
 

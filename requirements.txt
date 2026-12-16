@@ -9,6 +9,7 @@ psutil==7.0.0
 absl-py==2.3.1
 flatbuffers==25.9.23
 sounddevice==0.5.3
+imageio-ffmpeg==0.8.2
 cffi==1.17.1
 pycparser==2.22
 matplotlib==3.10.3

@@ -86,8 +86,8 @@ class _FakeSession:
 class HighPriorityCoreTests(unittest.TestCase):
     def test_palm_eraser_release_into_pinch_and_dynamic_disable(self):
         engine = GestureEngine(mirror=False, palm_eraser=True)
-        for i in range(5):
-            engine.update(_open_palm_obs(100 + i * 30, cx=0.5, cy=0.5))
+        for i, cx in enumerate((0.50, 0.56, 0.50, 0.50)):
+            engine.update(_open_palm_obs(100 + i * 30, cx=cx, cy=0.5))
         self.assertTrue(engine.palm_erasing)
 
         # Immediately close into tight pinch right from open palm:
@@ -103,8 +103,8 @@ class HighPriorityCoreTests(unittest.TestCase):
         )
 
         # Dynamic disable while palm_erasing is active must emit end(eraser=True) and clear state
-        for i in range(5):
-            engine.update(_open_palm_obs(600 + i * 30, cx=0.5, cy=0.5))
+        for i, cx in enumerate((0.50, 0.56, 0.50, 0.50)):
+            engine.update(_open_palm_obs(600 + i * 30, cx=cx, cy=0.5))
         self.assertTrue(engine.palm_erasing)
         engine.palm_eraser = False
         disable_events = engine.update(_open_palm_obs(800, cx=0.5, cy=0.5))

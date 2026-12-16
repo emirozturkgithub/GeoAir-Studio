@@ -1451,3 +1451,68 @@ class UiConfigAndQssTests(unittest.TestCase):
         self.assertIn("PreferAntialias", ui_text)
         self.assertIn("setDevicePixelRatio(dpr)", icons_text)
         self.assertIn("setDevicePixelRatio(dpr)", pages_text)
+
+    def test_settings_drawer_auto_closes_when_board_drawing_begins(self):
+        from PySide6.QtWidgets import QApplication
+        from geoair.gestures import PenEvent
+        from geoair.ui import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        window = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            window.resize(1280, 760)
+            window.show()
+            window._dismiss_onboarding_card()
+            app.processEvents()
+
+            # 1) Air drawing begin closes visible settings_drawer
+            window.settings_toggle.setChecked(True)
+            app.processEvents()
+            self.assertTrue(window.settings_drawer.isVisible())
+            window._handle_drawing_event(PenEvent("begin", 1_000_000, (420.0, 320.0), 0.20))
+            app.processEvents()
+            self.assertFalse(window.settings_drawer.isVisible())
+            self.assertFalse(window.settings_toggle.isChecked())
+            window._handle_drawing_event(PenEvent("end", 2_000_000))
+
+            # 2) Palm eraser begin also closes visible settings_drawer
+            window.settings_toggle.setChecked(True)
+            app.processEvents()
+            self.assertTrue(window.settings_drawer.isVisible())
+            window._handle_drawing_event(PenEvent("begin", 3_000_000, (420.0, 320.0), None, eraser=True))
+            app.processEvents()
+            self.assertFalse(window.settings_drawer.isVisible())
+            self.assertFalse(window.settings_toggle.isChecked())
+            window._handle_drawing_event(PenEvent("end", 4_000_000, eraser=True))
+
+            # 3) Mouse pointer begin on board closes visible settings_drawer
+            window.settings_toggle.setChecked(True)
+            app.processEvents()
+            self.assertTrue(window.settings_drawer.isVisible())
+            window._handle_pointer_event("begin", (420.0, 320.0), False, 5_000_000)
+            app.processEvents()
+            self.assertFalse(window.settings_drawer.isVisible())
+            self.assertFalse(window.settings_toggle.isChecked())
+        finally:
+            window.close()
+
+    def test_page_drawer_uses_aero_glass_frame_and_is_registered_in_glass_panels(self):
+        from PySide6.QtWidgets import QApplication
+        from geoair.ui import MainWindow, _AeroGlassFrame
+
+        app = QApplication.instance() or QApplication([])
+        window = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            self.assertIsInstance(window.page_drawer, _AeroGlassFrame)
+            self.assertIn(window.page_drawer, window._glass_panels)
+            self.assertEqual(window.page_drawer.objectName(), "PageDrawer")
+            for theme_name in ("goodnotes_light", "apple_dark", "notion_dark"):
+                window._set_ui_theme(theme_name)
+                window._set_aero_glass(True)
+                window.page_drawer.show()
+                app.processEvents()
+                window.page_drawer.repaint()
+                window._set_aero_glass(False)
+                window.page_drawer.repaint()
+        finally:
+            window.close()

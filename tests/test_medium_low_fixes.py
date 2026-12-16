@@ -426,9 +426,9 @@ class MediumLowQtTests(unittest.TestCase):
                 self.assertTrue(window._air_control_enabled)
                 window.accept_from = 0
 
-                # 1. Trigger palm eraser with open palm (5 frames)
-                for i in range(5):
-                    window.session.output.publish(_open_palm(100 + i * 30, cx=0.35, cy=0.50))
+                # 1. Trigger palm eraser with open palm back-and-forth wipe
+                for i, cx in enumerate((0.35, 0.42, 0.35, 0.35)):
+                    window.session.output.publish(_open_palm(100 + i * 30, cx=cx, cy=0.50))
                     window._tick()
                 self.assertTrue(window.gesture.palm_erasing)
 

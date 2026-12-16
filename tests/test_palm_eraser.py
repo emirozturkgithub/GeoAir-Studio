@@ -39,10 +39,10 @@ class PalmEraserSmoothingAndJumpTests(unittest.TestCase):
             strokes.handle(PenEvent("end", t0 + 20_000, (sx, 380.0), 0.18), 0.28)
         self.assertEqual(len(strokes.strokes), 3)
 
-        # Trigger palm eraser around cx=0.20 (x=256)
+        # Trigger palm eraser around cx=0.20 (x=256) with a back-and-forth wipe
         emitted = []
-        for i in range(4):
-            emitted.extend(engine.update(_open_palm_obs(100 + i * 30, cx=0.20, cy=0.50)))
+        for i, cx in enumerate((0.20, 0.14, 0.20)):
+            emitted.extend(engine.update(_open_palm_obs(100 + i * 30, cx=cx, cy=0.50)))
         self.assertTrue(engine.palm_erasing)
         self.assertEqual(emitted[-1].kind, "begin")
         self.assertTrue(emitted[-1].eraser)
@@ -95,8 +95,8 @@ class PalmEraserSmoothingAndJumpTests(unittest.TestCase):
                 self.assertEqual(len(strokes.strokes), 3)
 
                 emitted = []
-                for i in range(4):
-                    emitted.extend(engine.update(_open_palm_obs(100 + i * 30, cx=260.0 / BOARD_SIZE[0], cy=0.50)))
+                for i, px in enumerate((260.0, 190.0, 260.0)):
+                    emitted.extend(engine.update(_open_palm_obs(100 + i * 30, cx=px / BOARD_SIZE[0], cy=0.50)))
                 self.assertTrue(engine.palm_erasing)
 
                 # Fast sweep (+160 px, +120 px — both < PALM_ERASER_JUMP_LIMIT) must NOT split or skip

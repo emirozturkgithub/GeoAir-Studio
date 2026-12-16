@@ -1,0 +1,104 @@
+============================================================
+GeoAir Studio v0.8.0 - Kullanım Kılavuzu (BENİ OKU)
+============================================================
+
+GeoAir Studio, kameranızdan elinizi takip ederek havada yazı
+yazmanızı, şekil ve matematik grafiği çizmenizi ve ders kaydı
+almanızı sağlayan masaüstü sanal tahta uygulamasıdır. Kamera
+görüntüleriniz tamamen bilgisayarınızda işlenir, dışarıya
+gönderilmez.
+
+1. KURULUM VE ÇALIŞTIRMA
+------------------------------------------------------------
+- Tek dosya (.exe) indirdiyseniz:
+  Doğrudan "GeoAirStudio.exe" dosyasına çift tıklayıp açın.
+
+- ZIP paketi indirdiyseniz (Windows):
+  1) ZIP'i masaüstüne veya bir klasöre tamamen çıkarın.
+  2) İlk seferde "setup.bat" dosyasına çift tıklayın.
+     (Python 3.12 64-bit gerekir; yoksa setup.bat otomatik
+     kurulum önerir. İsteğe bağlı el yazısı denklem tanıma
+     için "setup.bat --with-ocr" çalıştırabilirsiniz.)
+  3) Kurulum bitince uygulamayı "run.bat" ile başlatın.
+
+- Linux (Fedora KDE vb.):
+  Python 3.12 ile sanal ortam oluşturup bağımlılıkları kurun
+  ve Wayland üzerinde "QT_QPA_PLATFORM=xcb PYTHONPATH=src
+  python -m geoair" komutuyla başlatın.
+
+2. NASIL KULLANILIR? (EL HAREKETLERİ)
+------------------------------------------------------------
+- Yazma / Çizme:
+  Başparmak ve işaret parmağınızı birleştirince çizim başlar,
+  ayırdığınızda çizgi kesilir.
+  (İçi boş halka: gezinme | İçi dolu nokta: çizim aktif.)
+
+- Akıllı Avuç İçi Silgi (Gidiş-Geliş Süpürme):
+  Yazarken boşluk bırakmak için elinizi açtığınızda yanlışlıkla
+  silmez. Silmek istediğinizde 5 parmağınızı açıp gerçek tahta
+  siler gibi kısa bir sağ-sol (veya yukarı-aşağı) süpürme
+  hareketi yapın; turuncu silgi anında devreye girer.
+
+- İki Kez Açık El ile Tahta Temizleme:
+  Elinizi kısa aralıkla iki kez açıp kapattığınızda ekranda
+  "Tahta temizlensin mi?" onay kapsülü açılır.
+
+- Tek Elle Tutarken İki Elle Döndürme ve Büyütme:
+  Seçim (Seç) modunda bir şekli, çizimi veya arka plan resmini
+  bir elinizle tutup diğer elinizi de sıktığınız anda iki elle
+  büyütüp döndürebilirsiniz (Ctrl+Z ile tek adımda geri alınır).
+
+- Seçili Şeklin Rengini ve Kalınlığını Değiştirme:
+  Seçili şeklin üstündeki "✓ Tamam · Stil · ✕ Sil" kapsülünden
+  veya alt araç çubuğundan rengini ve kalınlığını anında
+  değiştirebilirsiniz.
+
+- f(x) Grafik Motoru ve Havadan Canlı Sürgüler:
+  "ax^2 + b", "mx + c" gibi ifadeleri "*" olmadan yazabilir,
+  canlı parametre sürgülerini ▶/⏸ ile canlandırabilir veya
+  havadan çimdikle tutup sağa-sola kaydırabilirsiniz.
+
+- Kamera Arka Planı ve Ders Kaydı:
+  Ortam menüsünden arka plan bulanıklaştırma/kaldırma ve
+  480p / 720p / 1080p kamera kalitesi seçebilirsiniz. Kayıt
+  menüsünden temiz sesli MP4, isteğe bağlı ayrı MP3 ve
+  "Araç çubuklarını kayda dahil et" seçeneğini ayarlayabilirsiniz.
+
+3. ÖNEMLİ KISAYOLLAR
+------------------------------------------------------------
+  V                      : Görünüm (Studio / Ders / Odak)
+  I                      : Giriş modu (Hibrit / Fare-Kalem / Kamera)
+  B                      : Tahta ortamı (Temiz, Kamera, Lightboard...)
+  K                      : Kılavuz çizgileri (Kareli, Çizgili, X-Y)
+  S / G                  : Akıllı Şekil aç-kapat / son çizgiyi düzelt
+  M / R                  : Denklem grafiği / el yazısı denklem tara
+  E                      : Kalem / Silgi geçişi
+  Sağ Tık + Sürükle      : Seçili şekil veya görseli döndür
+  Shift + Tekerlek       : Seçili şekil veya görseli 10° döndür
+  Delete / Backspace     : Seçili şekil veya görseli sil
+  Ctrl+Z / Ctrl+Y        : Geri al / İleri al
+  F11 / Esc              : Tam ekran / onay iptali
+
+4. v0.8.0 ÖNE ÇIKAN YENİLİKLER
+------------------------------------------------------------
+- Tek elle tutarken ikinci elle kesintisiz döndürme & ölçekleme
+- Seçili şekil/çizim üzerinde renk ve kalınlık düzenleme
+- Gidiş-geliş süpürmeli yanlış silme korumalı avuç içi silgi
+- 2× açık el ile onaylı tahta temizleme kapsülü
+- f(x) panelinde havadan canlı sürgü, animasyon ve yüksek DPI etiketler
+- Yerel kamera arka plan bulanıklaştırma/kaldırma ve kalite seçimi
+- 3 tema uyumlu Aero cam arayüz, PDF/Sayfa çekmecesi ve zamanlayıcı
+- Araç çubuklarını kayda dahil etme seçeneği ve yeni vektör kayıt ikonu
+- Otomatik güncelleme bildirimi (GitHub Releases)
+
+5. SORUN GİDERME
+------------------------------------------------------------
+- Kamera açılmıyorsa: Zoom/Discord gibi başka bir programın
+  kamerayı kullanmadığından ve Windows kamera izninin açık
+  olduğundan emin olun.
+- Kasma olursa: Ortam menüsünden kamera kalitesini 480p/720p
+  veya Ayarlar'dan profili "Lite" seçin.
+- El takibi titriyorsa: Arkanızda parlak pencere olmasın;
+  elinizi kameradan yaklaşık 50-80 cm uzakta tutun.
+- Kaldırmak için: Klasörü silmeniz yeterlidir.
+============================================================

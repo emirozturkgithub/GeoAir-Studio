@@ -23,7 +23,7 @@ RECORDING_QUALITY_PRESETS: dict[str, tuple[str, tuple[int, int], float]] = {
     "high": ("Yüksek (1080p · 30 FPS)", (1920, 1080), 30.0),
 }
 DEFAULT_RECORDING_QUALITY = "standard"
-CLEAN_AUDIO_FILTER = "highpass=f=100,lowpass=f=10000,afftdn=nr=18:nf=-40:tn=1"
+CLEAN_AUDIO_FILTER = "highpass=f=80,afftdn=nr=10:nf=-50"
 WRITER_QUEUE_SIZE = 4
 _VIRTUAL_AUDIO_ROUTERS: tuple[str, ...] = (
     "microsoft sound mapper",
@@ -288,11 +288,22 @@ class _MicrophoneRecorder:
                             "samplerate": native_sr,
                             "channels": open_ch,
                             "dtype": "int16",
+                            "latency": "high",
                             "callback": _make_callback(open_ch),
                         }
                         if dev is not None:
                             stream_kwargs["device"] = dev
-                        cand_stream = sd.InputStream(**stream_kwargs)
+                        try:
+                            cand_stream = sd.InputStream(**stream_kwargs)
+                        except TypeError:
+                            stream_kwargs.pop("latency", None)
+                            cand_stream = sd.InputStream(**stream_kwargs)
+                        except Exception as lat_exc:
+                            if "latency" in str(lat_exc).lower():
+                                stream_kwargs.pop("latency", None)
+                                cand_stream = sd.InputStream(**stream_kwargs)
+                            else:
+                                raise
                         actual_sr = int(round(float(getattr(cand_stream, "samplerate", native_sr) or native_sr)))
                         if not (8000 <= actual_sr <= 192000):
                             actual_sr = native_sr
@@ -464,6 +475,8 @@ class BoardVideoRecorder:
         self.last_stop_note: str = ""
         self.clean_audio: bool = True
         self.dropped_frames: int = 0
+        self._wall_clock_sync: bool = False
+        self._last_fitted_frame: np.ndarray | None = None
         self._frame_queue: queue.Queue | None = None
         self._writer_thread: threading.Thread | None = None
 
@@ -555,6 +568,7 @@ class BoardVideoRecorder:
         clean_audio: bool = True,
         audio_device: str = "",
         keep_separate_mp3: bool = False,
+        wall_clock_sync: bool = False,
     ) -> Path:
         if self.active:
             self.stop()
@@ -612,6 +626,8 @@ class BoardVideoRecorder:
         self._temp_write_target = str(write_target)
         self._size = (w, h)
         self._fps = float(fps)
+        self._wall_clock_sync = bool(wall_clock_sync)
+        self._last_fitted_frame = None
         self._started_at = monotonic()
         self.frame_count = 0
         # Bounded queue + background thread keep the UI / hand-tracking loop unblocked at 30 FPS.
@@ -631,6 +647,7 @@ class BoardVideoRecorder:
                 if hasattr(mic, "audio_device"):
                     mic.audio_device = self.audio_device
                 if mic.start(wav_target, wav_path):
+                    self._started_at = monotonic()
                     self._mic = mic
                     self._audio_temp_path = wav_path
                     self._audio_temp_target = wav_target
@@ -658,10 +675,16 @@ class BoardVideoRecorder:
             except Exception:
                 pass
 
-    def _submit_frame(self, frame: np.ndarray) -> None:
+    def _submit_frame(self, frame: np.ndarray, *, block_briefly: bool = False) -> None:
         frames = self._frame_queue
         if frames is None:
             return
+        if block_briefly:
+            try:
+                frames.put(frame, timeout=0.2)
+                return
+            except queue.Full:
+                pass
         while True:
             try:
                 frames.put_nowait(frame)
@@ -705,9 +728,21 @@ class BoardVideoRecorder:
     def write_bgr(self, bgr: np.ndarray) -> bool:
         if not self.active or bgr is None or getattr(bgr, "size", 0) == 0:
             return False
+        if self._wall_clock_sync and self._fps > 0:
+            elapsed = max(0.0, monotonic() - self._started_at)
+            target_frames = int(elapsed * self._fps + 1e-6) + 1
+            if self.frame_count >= target_frames:
+                return False
+            max_fill = max(1, int(self._fps * 2.0))
+            needed = min(max_fill, target_frames - self.frame_count)
+        else:
+            needed = 1
         fitted = self._fit_frame_bgr(bgr)
-        self._submit_frame(fitted)
-        self.frame_count += 1
+        self._last_fitted_frame = fitted
+        block_sync = bool(self._wall_clock_sync and needed > 1)
+        for _ in range(needed):
+            self._submit_frame(fitted, block_briefly=block_sync)
+            self.frame_count += 1
         return True
 
     def write_qimage(self, qimg: Any) -> bool:
@@ -931,6 +966,13 @@ class BoardVideoRecorder:
         if not self.active:
             return None, 0, 0.0
         elapsed = self.elapsed_seconds
+        if self._wall_clock_sync and self._last_fitted_frame is not None and self._fps > 0:
+            target_frames = int(elapsed * self._fps + 1e-6) + 1
+            max_fill = max(1, int(self._fps * 2.0))
+            needed = min(max_fill, max(0, target_frames - self.frame_count))
+            for _ in range(needed):
+                self._submit_frame(self._last_fitted_frame, block_briefly=True)
+                self.frame_count += 1
         frames = self.frame_count
         out_path = self._path
         temp_path = self._temp_path
@@ -955,6 +997,8 @@ class BoardVideoRecorder:
             self._mic = None
             self._audio_temp_path = None
             self._audio_temp_target = None
+            self._last_fitted_frame = None
+            self._wall_clock_sync = False
             self.audio_active = False
             self.frame_count = 0
 

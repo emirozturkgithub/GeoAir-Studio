@@ -490,3 +490,45 @@ def is_open_palm(
         and d(4, 5) / palm >= 0.45
         and d(4, 8) / palm >= 0.45
     )
+
+
+def is_relaxed_closed_palm(
+    landmarks: tuple[Point, ...],
+    aspect: float,
+    depths: tuple[float, ...] = (),
+    z_weight: float = 0.38,
+) -> bool:
+    """Detect either a tight fist or a natural relaxed closed hand (at most 1 finger extended)."""
+    if is_fist(landmarks, aspect, depths, z_weight):
+        return True
+    if len(landmarks) != 21 or not isfinite(aspect) or aspect <= 0:
+        return False
+    indices = (0, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20)
+    if not all(isfinite(coord) for idx in indices for coord in landmarks[idx]):
+        return False
+    valid_depths = (
+        depths
+        if len(depths) == 21 and all(isfinite(depths[idx]) for idx in indices)
+        else ()
+    )
+    palm = _iso_distance(landmarks, valid_depths, 0, 9, aspect, z_weight)
+    palm_w = _iso_distance(landmarks, valid_depths, 5, 17, aspect, z_weight)
+    palm = max(palm, palm_w * 1.25)
+    if palm < 0.012:
+        return False
+
+    def d(i: int, j: int) -> float:
+        return _iso_distance(landmarks, valid_depths, i, j, aspect, z_weight)
+
+    if d(6, 8) < 0.05 * palm:
+        return False
+
+    exts = (
+        d(0, 8) / max(d(0, 6), 1e-6),
+        d(0, 12) / max(d(0, 10), 1e-6),
+        d(0, 16) / max(d(0, 14), 1e-6),
+        d(0, 20) / max(d(0, 18), 1e-6),
+    )
+    open_count = sum(1 for ext in exts if ext >= 1.14)
+    closed_count = sum(1 for ext in exts if ext < 1.06)
+    return open_count <= 1 and closed_count >= 3

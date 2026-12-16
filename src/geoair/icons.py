@@ -388,6 +388,16 @@ def tool_icon(
                 slash_pen = QPen(QColor(slash_col), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
                 painter.setPen(slash_pen)
                 painter.drawLine(QPointF(4.6, 19.4), QPointF(19.4, 4.6))
+        elif name == "record":
+            # Apple macOS/iPadOS style screen-recording icon: thin outer ring + solid red dot
+            ring_pen = QPen(QColor(color), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(ring_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QPointF(12.0, 13.2), 8.2, 8.2)
+            dot_col = accent_color or "#ef4444"
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(dot_col))
+            painter.drawEllipse(QPointF(12.0, 13.2), 4.4, 4.4)
     finally:
         painter.end()
     return QIcon(pixmap)

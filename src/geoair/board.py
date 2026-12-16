@@ -1,3 +1,4 @@
+from math import atan2, cos, degrees, hypot, radians, sin
 from time import perf_counter_ns
 from typing import Literal
 
@@ -9,7 +10,19 @@ from PySide6.QtWidgets import QWidget
 from .config import BOARD_SIZE, Point
 from .geometry import Fit
 from .measurements import compute_shape_measurements
-from .raster import GuideKind, RasterCache, draw_cursor, draw_debug_cursors, draw_guides, draw_samples, pen_for
+from .raster import (
+    GuideKind,
+    RasterCache,
+    draw_cursor,
+    draw_debug_cursors,
+    draw_graph_label,
+    draw_guides,
+    draw_keypoint_stroke,
+    draw_samples,
+    layout_label_rects,
+    pen_for,
+)
+from .segmentation import BackgroundSegmenter, CameraBgMode, DEFAULT_REMOVE_BG_BGR, normalize_camera_bg_mode
 from .toolbar import draw_toolbar
 
 BoardMode = Literal[
@@ -55,6 +68,7 @@ HAND_EDGES = (
 )
 
 _LIGHTBOARD_LUT = np.clip((np.arange(256, dtype=np.float32) - 128.0) * 1.18 + 72.0, 0, 255).astype(np.uint8)
+CAMERA_BG_DISPLAY_MAX_WIDTH = 640
 
 
 def _normalize_bgr(pixels: np.ndarray) -> np.ndarray | None:
@@ -175,6 +189,8 @@ class Board(QWidget):
         on_image_selection_changed=None,
         on_image_cleared=None,
         on_status_dismissed=None,
+        on_selection_deleted=None,
+        on_selection_styled=None,
     ):
         super().__init__()
         self.drawing = drawing
@@ -187,9 +203,13 @@ class Board(QWidget):
         self.on_image_selection_changed = on_image_selection_changed
         self.on_image_cleared = on_image_cleared
         self.on_status_dismissed = on_status_dismissed
+        self.on_selection_deleted = on_selection_deleted
+        self.on_selection_styled = on_selection_styled
+        self._selection_style_open: bool = False
         self.bg_image: QImage | None = None
         self.bg_image_path: str | None = None
         self.bg_image_scale: float = 1.0
+        self.bg_image_angle: float = 0.0
         self.bg_image_opacity: float = 1.0
         self.bg_image_rect: QRectF | None = None
         self._bg_base_size: tuple[float, float] | None = None
@@ -198,8 +218,15 @@ class Board(QWidget):
         self._bg_drag_mode: str | None = None
         self._bg_drag_start: tuple[float, float] | None = None
         self._bg_drag_orig_rect: QRectF | None = None
+        self._rot_drag_target: Literal["bg", "strokes"] | None = None
+        self._rot_drag_center: tuple[float, float] | None = None
+        self._rot_drag_prev_angle: float = 0.0
+        self._rot_drag_accum_delta: float = 0.0
+        self._rot_drag_base_angle: float = 0.0
+        self._rot_drag_needs_ref: bool = False
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.cache = RasterCache()
         self.frame = self.image = self.observation = self.cursor = None
         self.raw_cursor: Point | None = None
@@ -226,6 +253,8 @@ class Board(QWidget):
         self.ui_theme: str | None = None
         self.aero_glass: bool = False
         self.bottom_reach_crop: bool = False
+        self.camera_bg_mode: CameraBgMode = "off"
+        self.segmenter: BackgroundSegmenter | None = None
         self._frosted_pixmap: QPixmap | None = None
         self._frosted_key: tuple | None = None
         self.board_mode: BoardMode = "pip_board"
@@ -470,6 +499,27 @@ class Board(QWidget):
             self._rebuild_display_image()
             self.update()
 
+    def _ensure_segmenter(self) -> BackgroundSegmenter | None:
+        if self.segmenter is None:
+            self.segmenter = BackgroundSegmenter()
+        return self.segmenter
+
+    def _camera_remove_backdrop_bgr(self) -> tuple[int, int, int]:
+        if self.board_mode == "chalkboard_green":
+            return (34, 43, 22)
+        if self.board_mode == "chalkboard_dark":
+            return (22, 20, 20)
+        return DEFAULT_REMOVE_BG_BGR
+
+    def set_camera_bg_mode(self, mode: str):
+        norm = normalize_camera_bg_mode(mode)
+        if norm != self.camera_bg_mode:
+            self.camera_bg_mode = norm
+            if self.segmenter is not None and norm == "off":
+                self.segmenter.reset()
+            self._rebuild_display_image()
+            self.update()
+
     def set_guide(self, guide: GuideKind):
         if guide != self.guide:
             self.guide = guide
@@ -499,6 +549,7 @@ class Board(QWidget):
         base_fit = Fit.inside((img.width(), img.height()), BOARD_SIZE)
         self._bg_base_size = (base_fit.width, base_fit.height)
         self.bg_image_scale = 1.0
+        self.bg_image_angle = 0.0
         self.bg_image_rect = QRectF(base_fit.x, base_fit.y, base_fit.width, base_fit.height)
         self.bg_image_selected = True
         self.bg_image_edit_mode = False
@@ -519,6 +570,7 @@ class Board(QWidget):
         self.bg_image_path = None
         self.bg_image_rect = None
         self._bg_base_size = None
+        self.bg_image_angle = 0.0
         self.bg_image_selected = False
         self.bg_image_edit_mode = False
         self._bg_drag_mode = None
@@ -538,6 +590,8 @@ class Board(QWidget):
             self._bg_drag_start = None
             self._bg_drag_orig_rect = None
             self.unsetCursor()
+        if new_state and self.isVisible():
+            self.setFocus()
         if self.on_image_selection_changed is not None:
             self.on_image_selection_changed(new_state)
         self.update()
@@ -556,29 +610,103 @@ class Board(QWidget):
         self.bg_image_opacity = max(0.15, min(1.0, float(opacity)))
         self.update()
 
+    def set_background_image_angle(self, angle_deg: float):
+        norm = ((float(angle_deg) + 180.0) % 360.0) - 180.0
+        if abs(norm - self.bg_image_angle) > 1e-3:
+            self.bg_image_angle = norm
+            self.update()
+
+    def _bg_visual_bounds(self) -> QRectF | None:
+        rect = self.bg_image_rect
+        if rect is None:
+            return None
+        if abs(self.bg_image_angle) <= 1e-3:
+            return rect
+        cx, cy = rect.center().x(), rect.center().y()
+        rad = radians(self.bg_image_angle)
+        ca, sa = cos(rad), sin(rad)
+        xs: list[float] = []
+        ys: list[float] = []
+        for px, py in (
+            (rect.left(), rect.top()),
+            (rect.right(), rect.top()),
+            (rect.left(), rect.bottom()),
+            (rect.right(), rect.bottom()),
+        ):
+            dx, dy = px - cx, py - cy
+            xs.append(cx + dx * ca - dy * sa)
+            ys.append(cy + dx * sa + dy * ca)
+        return QRectF(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+
     def _bg_handle_points(self) -> dict[str, tuple[float, float]]:
         rect = self.bg_image_rect
         if rect is None:
             return {}
         x0, y0, x1, y1 = rect.left(), rect.top(), rect.right(), rect.bottom()
-        return {
+        corners = {
             "tl": (x0, y0),
             "tr": (x1, y0),
             "bl": (x0, y1),
             "br": (x1, y1),
         }
+        if abs(self.bg_image_angle) <= 1e-3:
+            return corners
+        cx, cy = rect.center().x(), rect.center().y()
+        rad = radians(self.bg_image_angle)
+        ca, sa = cos(rad), sin(rad)
+        return {
+            name: (cx + (px - cx) * ca - (py - cy) * sa, cy + (px - cx) * sa + (py - cy) * ca)
+            for name, (px, py) in corners.items()
+        }
 
-    def _hit_bg_handle(self, bp: tuple[float, float]) -> str | None:
+    def _hit_bg_handle(self, bp: tuple[float, float], hit_r: float = 15.0) -> str | None:
         if self.bg_image is None or self.bg_image_rect is None:
             return None
         px, py = bp
-        hit_r = 15.0
         for name, (hx, hy) in self._bg_handle_points().items():
             if abs(px - hx) <= hit_r and abs(py - hy) <= hit_r:
                 return name
-        if self.bg_image_rect.contains(QPointF(px, py)):
+        lx, ly = px, py
+        if abs(self.bg_image_angle) > 1e-3:
+            cx, cy = self.bg_image_rect.center().x(), self.bg_image_rect.center().y()
+            rad = radians(-self.bg_image_angle)
+            ca, sa = cos(rad), sin(rad)
+            dx, dy = px - cx, py - cy
+            lx = cx + dx * ca - dy * sa
+            ly = cy + dx * sa + dy * ca
+        if self.bg_image_rect.contains(QPointF(lx, ly)):
             return "move"
         return None
+
+    def begin_bg_drag(self, bp: tuple[float, float], *, hit_radius: float = 20.0) -> bool:
+        if self.bg_image is None or self.bg_image_rect is None:
+            return False
+        hit = self._hit_bg_handle(bp, hit_r=hit_radius)
+        if hit is None:
+            return False
+        if not self.bg_image_selected:
+            self.set_background_image_selected(True)
+        self._bg_drag_mode = hit
+        self._bg_drag_start = bp
+        self._bg_drag_orig_rect = QRectF(self.bg_image_rect)
+        return True
+
+    def update_bg_drag(self, bp: tuple[float, float]) -> bool:
+        if self._bg_drag_mode is None:
+            return False
+        self._update_bg_drag(bp)
+        return True
+
+    def end_bg_drag(self) -> bool:
+        if self._bg_drag_mode is None:
+            return False
+        self._bg_drag_mode = None
+        self._bg_drag_start = None
+        self._bg_drag_orig_rect = None
+        if self.on_image_rect_changed is not None:
+            self.on_image_rect_changed(self.bg_image_scale)
+        self.update()
+        return True
 
     def _can_click_select_bg_image(self) -> bool:
         if self.bg_image is None or self.bg_image_rect is None:
@@ -712,6 +840,8 @@ class Board(QWidget):
     def set_frame(self, frame):
         if frame is None:
             self.image = self.frame = self._raw_pixels = self._pixels = None
+            if self.segmenter is not None:
+                self.segmenter.reset()
             if self.toolbar is not None:
                 self.toolbar.set_bounds(Fit(0.0, 0.0, float(BOARD_SIZE[0]), float(BOARD_SIZE[1])))
             return
@@ -729,6 +859,29 @@ class Board(QWidget):
             self.image = self._pixels = None
             return
         pixels = self._raw_pixels
+        if (
+            self.camera_bg_mode in ("blur", "remove")
+            and self.board_mode not in ("chroma_green", "chroma_blue")
+        ):
+            seg = self._ensure_segmenter()
+            if seg is not None and seg.available:
+                h_raw, w_raw = pixels.shape[:2]
+                if w_raw > CAMERA_BG_DISPLAY_MAX_WIDTH:
+                    disp_w = CAMERA_BG_DISPLAY_MAX_WIDTH
+                    disp_h = max(16, int(round(h_raw * disp_w / w_raw)))
+                    try:
+                        import cv2
+
+                        pixels = cv2.resize(pixels, (disp_w, disp_h), interpolation=cv2.INTER_LINEAR)
+                    except ImportError:
+                        yi = np.linspace(0, h_raw - 1, disp_h).astype(np.int32)
+                        xi = np.linspace(0, w_raw - 1, disp_w).astype(np.int32)
+                        pixels = np.ascontiguousarray(pixels[np.ix_(yi, xi)], dtype=np.uint8)
+                pixels = seg.process(
+                    pixels,
+                    mode=self.camera_bg_mode,
+                    backdrop_bgr=self._camera_remove_backdrop_bgr(),
+                )
         if self.board_mode == "lightboard":
             pixels = apply_lightboard(pixels)
         elif self.board_mode in ("chroma_green", "chroma_blue"):
@@ -799,6 +952,11 @@ class Board(QWidget):
                 painter.save()
                 painter.setOpacity(self.bg_image_opacity)
                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                if abs(self.bg_image_angle) > 1e-3:
+                    center = self.bg_image_rect.center()
+                    painter.translate(center)
+                    painter.rotate(self.bg_image_angle)
+                    painter.translate(-center)
                 painter.drawImage(self.bg_image_rect, self.bg_image)
                 painter.restore()
 
@@ -814,6 +972,8 @@ class Board(QWidget):
             show_unit_circle_angles=self.show_unit_circle_angles,
                 )
             self.cache.draw(painter, self.drawing)
+            self._paint_keypoints(painter, window, light_bg=light_bg and not camera_backdrop)
+            self._paint_graph_labels(painter, window, light_bg=light_bg and not camera_backdrop)
             self._paint_measurements(painter)
             self._paint_symmetry_overlay(painter)
             if self.focus_overlay_mode != "none":
@@ -824,6 +984,66 @@ class Board(QWidget):
         finally:
             painter.end()
         self.telemetry.rendered(perf_counter_ns())
+
+    def _paint_keypoints(self, painter: QPainter, window: Fit, *, light_bg: bool):
+        keypoints = [s for s in self.drawing.strokes if getattr(s, "shape", None) == "keypoint" and s.samples]
+        if not keypoints:
+            return
+        sx_scale = window.width / float(BOARD_SIZE[0])
+        sy_scale = window.height / float(BOARD_SIZE[1])
+        painter.save()
+        painter.resetTransform()
+        painter.translate(window.x, window.y)
+        painter.setClipRect(QRectF(0.0, 0.0, window.width, window.height))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        bounds_sz = (window.width, window.height)
+        for stroke in keypoints:
+            bx, by = stroke.samples[0].point
+            wx = bx * sx_scale
+            wy = by * sy_scale
+            draw_keypoint_stroke(
+                painter,
+                (wx, wy),
+                getattr(stroke, "label", "") or "",
+                stroke.color,
+                light_background=light_bg,
+                bounds_size=bounds_sz,
+            )
+        painter.restore()
+
+    def _paint_graph_labels(self, painter: QPainter, window: Fit, *, light_bg: bool):
+        label_rects = layout_label_rects(self.drawing.strokes)
+        if not label_rects:
+            return
+        sx_scale = window.width / float(BOARD_SIZE[0])
+        sy_scale = window.height / float(BOARD_SIZE[1])
+        painter.save()
+        painter.resetTransform()
+        painter.translate(window.x, window.y)
+        painter.setClipRect(QRectF(0.0, 0.0, window.width, window.height))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        bounds_sz = (window.width, window.height)
+        theme_id = getattr(self, "ui_theme", None)
+        for stroke in self.drawing.strokes:
+            if getattr(stroke, "shape", None) in ("text", "keypoint"):
+                continue
+            lbl = getattr(stroke, "label", None)
+            rect_tuple = label_rects.get(stroke.uid)
+            if not lbl or rect_tuple is None:
+                continue
+            rx, ry, rw, rh = rect_tuple
+            draw_graph_label(
+                painter,
+                (rx * sx_scale, ry * sy_scale, rw * sx_scale, rh * sy_scale),
+                lbl,
+                stroke.color,
+                light_background=light_bg,
+                ui_theme=theme_id,
+                bounds_size=bounds_sz,
+            )
+        painter.restore()
 
     def set_focus_overlay_mode(self, mode: FocusOverlayMode):
         self.focus_overlay_mode = mode if mode in FOCUS_OVERLAY_ORDER else "none"
@@ -887,6 +1107,7 @@ class Board(QWidget):
     def _paint_camera(self, painter):
         fit = Fit.cover((self.image.width(), self.image.height()), BOARD_SIZE)
         painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         if self.mirror:
             painter.translate(BOARD_SIZE[0], 0)
             painter.scale(-1, 1)
@@ -990,7 +1211,7 @@ class Board(QWidget):
         painter.restore()
 
     def _bg_action_rects(self) -> dict[str, QRectF]:
-        rect = self.bg_image_rect
+        rect = self._bg_visual_bounds()
         if rect is None or not self.bg_image_selected:
             return {}
         done_w, clear_w, gap, btn_h = 186.0, 122.0, 10.0, 34.0
@@ -1005,10 +1226,11 @@ class Board(QWidget):
             "clear": QRectF(bx + done_w + gap, by, clear_w, btn_h),
         }
 
-    def _hit_bg_action(self, bp: tuple[float, float]) -> str | None:
+    def _hit_bg_action(self, bp: tuple[float, float], pad: float = 0.0) -> str | None:
         pt = QPointF(bp[0], bp[1])
         for name, rect in self._bg_action_rects().items():
-            if rect.contains(pt):
+            check = rect.adjusted(-pad, -pad, pad, pad) if pad > 0.0 else rect
+            if check.contains(pt):
                 return name
         return None
 
@@ -1021,16 +1243,37 @@ class Board(QWidget):
             accent = QColor("#007AFF")
             handle_fill = QColor("#FFFFFF")
             halo = QColor(0, 122, 255, 36)
+            capsule_bg = QColor(255, 255, 255, 235)
+            capsule_border = QColor(29, 29, 31, 28)
+            capsule_shadow = QColor(15, 23, 42, 22)
+            done_bg, done_fg = QColor("#007AFF"), QColor("#FFFFFF")
+            clear_bg, clear_fg = QColor(220, 38, 38, 18), QColor("#DC2626")
         elif theme_key in ("notion_dark", "notion"):
             accent = QColor("#D4D3CE")
             handle_fill = QColor("#202020")
             halo = QColor(212, 211, 206, 40)
+            capsule_bg = QColor(32, 32, 32, 235)
+            capsule_border = QColor(255, 255, 255, 30)
+            capsule_shadow = QColor(0, 0, 0, 72)
+            done_bg, done_fg = QColor("#D4D3CE"), QColor("#191919")
+            clear_bg, clear_fg = QColor(224, 108, 101, 28), QColor("#E06C65")
         else:
             accent = QColor("#0A84FF")
             handle_fill = QColor("#FFFFFF")
             halo = QColor(10, 132, 255, 44)
+            capsule_bg = QColor(34, 34, 38, 228)
+            capsule_border = QColor(255, 255, 255, 34)
+            capsule_shadow = QColor(0, 0, 0, 88)
+            done_bg, done_fg = QColor("#0A84FF"), QColor("#FFFFFF")
+            clear_bg, clear_fg = QColor(255, 69, 58, 28), QColor("#FF6961")
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.save()
+        if abs(self.bg_image_angle) > 1e-3:
+            center = rect.center()
+            painter.translate(center)
+            painter.rotate(self.bg_image_angle)
+            painter.translate(-center)
         pen = QPen(accent, 1.6)
         pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(pen)
@@ -1045,26 +1288,51 @@ class Board(QWidget):
             painter.setPen(QPen(accent, 1.8))
             painter.setBrush(handle_fill)
             painter.drawEllipse(QPointF(hx, hy), hs, hs)
+        painter.restore()
 
         actions = self._bg_action_rects()
-        font = QFont("Segoe UI", 9)
-        font.setBold(True)
+        done_rect = actions.get("done")
+        clear_rect = actions.get("clear")
+        if done_rect is not None and clear_rect is not None:
+            capsule_rect = done_rect.united(clear_rect).adjusted(-6.0, -5.0, 6.0, 5.0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(capsule_shadow)
+            painter.drawRoundedRect(capsule_rect.translated(0.0, 2.5), 16.0, 16.0)
+            if self.aero_glass:
+                frosted = self.get_frosted_backdrop()
+                if frosted is not None and not frosted.isNull():
+                    clip_path = QPainterPath()
+                    clip_path.addRoundedRect(capsule_rect, 16.0, 16.0)
+                    painter.save()
+                    painter.setClipPath(clip_path)
+                    sx = max(0.0, capsule_rect.x() * frosted.width() / max(1.0, float(BOARD_SIZE[0])))
+                    sy = max(0.0, capsule_rect.y() * frosted.height() / max(1.0, float(BOARD_SIZE[1])))
+                    sw = max(1.0, capsule_rect.width() * frosted.width() / max(1.0, float(BOARD_SIZE[0])))
+                    sh = max(1.0, capsule_rect.height() * frosted.height() / max(1.0, float(BOARD_SIZE[1])))
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                    painter.drawPixmap(capsule_rect, frosted, QRectF(sx, sy, sw, sh))
+                    painter.restore()
+            painter.setPen(QPen(capsule_border, 1.0))
+            painter.setBrush(capsule_bg)
+            painter.drawRoundedRect(capsule_rect, 16.0, 16.0)
+
+        font = QFont("Segoe UI Variable Text")
+        font.setPointSizeF(9.5)
+        font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(font)
 
-        done_rect = actions.get("done")
         if done_rect is not None:
-            painter.setPen(QPen(QColor("#4ade80"), 1.2))
-            painter.setBrush(QColor(22, 163, 74, 235))
-            painter.drawRoundedRect(done_rect, 14, 14)
-            painter.setPen(QColor("#ffffff"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(done_bg)
+            painter.drawRoundedRect(done_rect, 12.0, 12.0)
+            painter.setPen(done_fg)
             painter.drawText(done_rect, Qt.AlignmentFlag.AlignCenter, "✓ Tamam, Üzerine Yaz")
 
-        clear_rect = actions.get("clear")
         if clear_rect is not None:
-            painter.setPen(QPen(QColor("#f87171"), 1.2))
-            painter.setBrush(QColor(185, 28, 28, 235))
-            painter.drawRoundedRect(clear_rect, 14, 14)
-            painter.setPen(QColor("#ffffff"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(clear_bg)
+            painter.drawRoundedRect(clear_rect, 12.0, 12.0)
+            painter.setPen(clear_fg)
             painter.drawText(clear_rect, Qt.AlignmentFlag.AlignCenter, "✕ Resmi Kaldır")
         painter.restore()
 
@@ -1138,6 +1406,119 @@ class Board(QWidget):
             self._laser_timer_armed = True
             QTimer.singleShot(20, self, self._laser_fade_tick)
 
+    def _selection_style_colors(self) -> tuple[str, ...]:
+        ink = "#1E293B" if self._is_light_theme() else "#FFFFFF"
+        return (ink, "#EF4444", "#3B82F6", "#22C55E", "#F59E0B", "#A855F7")
+
+    def _selected_stroke_width(self) -> int:
+        selected = getattr(self.drawing, "selected_uids", None)
+        if selected:
+            for s in self.drawing.strokes:
+                if s.uid in selected:
+                    return max(2, min(24, int(s.width)))
+        return max(2, min(24, int(getattr(self.drawing, "width", 4))))
+
+    def _selected_stroke_color(self) -> str:
+        selected = getattr(self.drawing, "selected_uids", None)
+        if selected:
+            for s in self.drawing.strokes:
+                if s.uid in selected:
+                    return str(s.color or "").lower()
+        return ""
+
+    def _apply_selection_style_action(self, action: str) -> bool:
+        if action == "style":
+            self._selection_style_open = not self._selection_style_open
+            self.update()
+            return True
+        if action.startswith("color:"):
+            hex_c = action[6:]
+            if hasattr(self.drawing, "restyle_selected") and self.drawing.restyle_selected(color=hex_c):
+                if self.on_selection_styled is not None:
+                    self.on_selection_styled()
+            self.update()
+            return True
+        if action == "width_down":
+            new_w = max(2, self._selected_stroke_width() - 2)
+            if hasattr(self.drawing, "restyle_selected") and self.drawing.restyle_selected(width=new_w):
+                if self.on_selection_styled is not None:
+                    self.on_selection_styled()
+            self.update()
+            return True
+        if action == "width_up":
+            new_w = min(24, self._selected_stroke_width() + 2)
+            if hasattr(self.drawing, "restyle_selected") and self.drawing.restyle_selected(width=new_w):
+                if self.on_selection_styled is not None:
+                    self.on_selection_styled()
+            self.update()
+            return True
+        return False
+
+    def _selection_action_rects(self) -> dict[str, QRectF]:
+        if getattr(self.drawing, "select_box", None) is not None:
+            return {}
+        if not getattr(self.drawing, "selected_uids", None):
+            self._selection_style_open = False
+            return {}
+        sel_bounds = self.drawing.selection_bounds() if hasattr(self.drawing, "selection_bounds") else None
+        if sel_bounds is None:
+            self._selection_style_open = False
+            return {}
+        pad = 8.0
+        rect = QRectF(
+            sel_bounds[0] - pad,
+            sel_bounds[1] - pad,
+            (sel_bounds[2] - sel_bounds[0]) + pad * 2.0,
+            (sel_bounds[3] - sel_bounds[1]) + pad * 2.0,
+        )
+        done_w, style_w, del_w, gap, btn_h = 74.0, 56.0, 58.0, 5.0, 24.0
+        total_w = done_w + gap + style_w + gap + del_w
+        bx = max(12.0, min(BOARD_SIZE[0] - total_w - 12.0, rect.center().x() - total_w * 0.5))
+        if rect.top() >= btn_h + 14.0:
+            by = rect.top() - btn_h - 8.0
+        else:
+            by = min(BOARD_SIZE[1] - btn_h - 12.0, rect.bottom() + 8.0)
+        rects: dict[str, QRectF] = {
+            "done": QRectF(bx, by, done_w, btn_h),
+            "style": QRectF(bx + done_w + gap, by, style_w, btn_h),
+            "delete": QRectF(bx + done_w + gap + style_w + gap, by, del_w, btn_h),
+        }
+        if self._selection_style_open:
+            colors = self._selection_style_colors()
+            dot_sz, dot_gap = 18.0, 6.0
+            colors_w = len(colors) * dot_sz + max(0, len(colors) - 1) * dot_gap
+            sep_w = 10.0
+            step_w, lbl_w, step_gap = 22.0, 32.0, 4.0
+            strip_w = colors_w + sep_w + step_w + step_gap + lbl_w + step_gap + step_w
+            strip_h = 26.0
+            sx = max(12.0, min(BOARD_SIZE[0] - strip_w - 12.0, bx + total_w * 0.5 - strip_w * 0.5))
+            sy = by + btn_h + 8.0
+            if sy + strip_h + 8.0 > BOARD_SIZE[1]:
+                sy = max(8.0, by - strip_h - 8.0)
+            cx = sx
+            dot_y = sy + (strip_h - dot_sz) * 0.5
+            for hex_c in colors:
+                rects[f"color:{hex_c}"] = QRectF(cx, dot_y, dot_sz, dot_sz)
+                cx += dot_sz + dot_gap
+            wx = sx + colors_w + sep_w
+            rects["width_down"] = QRectF(wx, sy + 2.0, step_w, 22.0)
+            rects["width_up"] = QRectF(wx + step_w + step_gap + lbl_w + step_gap, sy + 2.0, step_w, 22.0)
+        return rects
+
+    def _hit_selection_action(self, bp: tuple[float, float], pad: float = 8.0) -> str | None:
+        pt = QPointF(bp[0], bp[1])
+        best_name: str | None = None
+        best_dist2 = float("inf")
+        for name, rect in self._selection_action_rects().items():
+            check = rect.adjusted(-pad, -pad, pad, pad) if pad > 0.0 else rect
+            if check.contains(pt):
+                c = rect.center()
+                d2 = (pt.x() - c.x()) ** 2 + (pt.y() - c.y()) ** 2
+                if d2 < best_dist2:
+                    best_dist2 = d2
+                    best_name = name
+        return best_name
+
     def _paint_selection_overlay(self, painter):
         select_box = getattr(self.drawing, "select_box", None)
         if select_box is not None:
@@ -1160,7 +1541,42 @@ class Board(QWidget):
             (sel_bounds[2] - sel_bounds[0]) + pad * 2.0,
             (sel_bounds[3] - sel_bounds[1]) + pad * 2.0,
         )
+        theme_key = str(self.ui_theme or "").strip().lower()
+        if theme_key in ("goodnotes_light", "light", "goodnotes"):
+            capsule_bg = QColor(255, 255, 255, 235)
+            capsule_border = QColor(29, 29, 31, 28)
+            capsule_shadow = QColor(15, 23, 42, 22)
+            done_bg, done_fg = QColor("#007AFF"), QColor("#FFFFFF")
+            style_bg = QColor(0, 122, 255, 34) if self._selection_style_open else QColor(29, 29, 31, 14)
+            style_fg = QColor("#007AFF") if self._selection_style_open else QColor("#1D1D1F")
+            del_bg, del_fg = QColor(220, 38, 38, 18), QColor("#DC2626")
+            step_bg, step_fg = QColor(29, 29, 31, 16), QColor("#1D1D1F")
+            sep_col = QColor(29, 29, 31, 28)
+            ring_accent = QColor("#007AFF")
+        elif theme_key in ("notion_dark", "notion"):
+            capsule_bg = QColor(32, 32, 32, 235)
+            capsule_border = QColor(255, 255, 255, 30)
+            capsule_shadow = QColor(0, 0, 0, 72)
+            done_bg, done_fg = QColor("#D4D3CE"), QColor("#191919")
+            style_bg = QColor(212, 211, 206, 42) if self._selection_style_open else QColor(255, 255, 255, 18)
+            style_fg = QColor("#FFFFFF") if self._selection_style_open else QColor("#EBEBEA")
+            del_bg, del_fg = QColor(224, 108, 101, 28), QColor("#E06C65")
+            step_bg, step_fg = QColor(255, 255, 255, 20), QColor("#EBEBEA")
+            sep_col = QColor(255, 255, 255, 30)
+            ring_accent = QColor("#D4D3CE")
+        else:
+            capsule_bg = QColor(34, 34, 38, 228)
+            capsule_border = QColor(255, 255, 255, 34)
+            capsule_shadow = QColor(0, 0, 0, 88)
+            done_bg, done_fg = QColor("#0A84FF"), QColor("#FFFFFF")
+            style_bg = QColor(10, 132, 255, 48) if self._selection_style_open else QColor(255, 255, 255, 20)
+            style_fg = QColor("#64D2FF") if self._selection_style_open else QColor("#F5F5F7")
+            del_bg, del_fg = QColor(255, 69, 58, 28), QColor("#FF6961")
+            step_bg, step_fg = QColor(255, 255, 255, 22), QColor("#F5F5F7")
+            sep_col = QColor(255, 255, 255, 34)
+            ring_accent = QColor("#0A84FF")
         painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         pen = QPen(QColor("#38bdf8"), 1.8)
         pen.setStyle(Qt.PenStyle.DashLine)
         painter.setPen(pen)
@@ -1177,21 +1593,95 @@ class Board(QWidget):
             (rect.right(), rect.bottom()),
         ):
             painter.drawRoundedRect(QRectF(cx - hs, cy - hs, hs * 2.0, hs * 2.0), 2.0, 2.0)
-        # Compact pill badge
-        count = len(self.drawing.selected_uids)
-        badge_txt = f"Seçili ({count}) • Sürükle veya Sil (Del)"
-        font = QFont("Segoe UI", 8)
-        font.setWeight(QFont.Weight.Medium)
-        painter.setFont(font)
-        fm = painter.fontMetrics()
-        bw = fm.horizontalAdvance(badge_txt) + 22.0
-        bh = 22.0
-        bx = max(8.0, min(BOARD_SIZE[0] - bw - 8.0, rect.center().x() - bw * 0.5))
-        by = rect.top() - bh - 6.0 if rect.top() >= bh + 12.0 else min(BOARD_SIZE[1] - bh - 8.0, rect.bottom() + 6.0)
-        brect = QRectF(bx, by, bw, bh)
-        self._draw_hud_pill(painter, brect, 11.0)
-        painter.setPen(self._hud_palette()["text"])
-        painter.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge_txt)
+
+        # Floating Aero Glass Action Capsule ("✓ Tamam" · "🎨 Stil" · "✕ Sil")
+        def _draw_aero_pill(pill_rect: QRectF, rad: float):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(capsule_shadow)
+            painter.drawRoundedRect(pill_rect.translated(0.0, 2.0), rad, rad)
+            if self.aero_glass:
+                frosted = self.get_frosted_backdrop()
+                if frosted is not None and not frosted.isNull():
+                    clip_path = QPainterPath()
+                    clip_path.addRoundedRect(pill_rect, rad, rad)
+                    painter.save()
+                    painter.setClipPath(clip_path)
+                    sx = max(0.0, pill_rect.x() * frosted.width() / max(1.0, float(BOARD_SIZE[0])))
+                    sy = max(0.0, pill_rect.y() * frosted.height() / max(1.0, float(BOARD_SIZE[1])))
+                    sw = max(1.0, pill_rect.width() * frosted.width() / max(1.0, float(BOARD_SIZE[0])))
+                    sh = max(1.0, pill_rect.height() * frosted.height() / max(1.0, float(BOARD_SIZE[1])))
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                    painter.drawPixmap(pill_rect, frosted, QRectF(sx, sy, sw, sh))
+                    painter.restore()
+            painter.setPen(QPen(capsule_border, 1.0))
+            painter.setBrush(capsule_bg)
+            painter.drawRoundedRect(pill_rect, rad, rad)
+
+        actions = self._selection_action_rects()
+        done_rect = actions.get("done")
+        style_rect = actions.get("style")
+        del_rect = actions.get("delete")
+        if done_rect is not None and style_rect is not None and del_rect is not None:
+            capsule_rect = done_rect.united(del_rect).adjusted(-4.5, -3.5, 4.5, 3.5)
+            _draw_aero_pill(capsule_rect, 12.0)
+
+            font = QFont("Segoe UI Variable Text")
+            font.setPointSizeF(8.0)
+            font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(font)
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(done_bg)
+            painter.drawRoundedRect(done_rect, 8.5, 8.5)
+            painter.setPen(done_fg)
+            painter.drawText(done_rect, Qt.AlignmentFlag.AlignCenter, "✓ Tamam")
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(style_bg)
+            painter.drawRoundedRect(style_rect, 8.5, 8.5)
+            painter.setPen(style_fg)
+            painter.drawText(style_rect, Qt.AlignmentFlag.AlignCenter, "🎨 Stil")
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(del_bg)
+            painter.drawRoundedRect(del_rect, 8.5, 8.5)
+            painter.setPen(del_fg)
+            painter.drawText(del_rect, Qt.AlignmentFlag.AlignCenter, "✕ Sil")
+
+            # Optional Mini Style Strip (6 quick color dots + separator + − 4px +)
+            w_down = actions.get("width_down")
+            w_up = actions.get("width_up")
+            color_rects = [(k[6:], r) for k, r in actions.items() if k.startswith("color:")]
+            if self._selection_style_open and w_down is not None and w_up is not None and color_rects:
+                strip_union = color_rects[0][1].united(w_up)
+                strip_rect = strip_union.adjusted(-6.0, -4.0, 6.0, 4.0)
+                _draw_aero_pill(strip_rect, 12.0)
+
+                cur_col = self._selected_stroke_color()
+                for hex_c, crect in color_rects:
+                    is_sel = cur_col == hex_c.lower()
+                    if is_sel:
+                        painter.setPen(QPen(ring_accent, 1.8))
+                        painter.setBrush(Qt.BrushStyle.NoBrush)
+                        painter.drawEllipse(crect.adjusted(-1.8, -1.8, 1.8, 1.8))
+                    painter.setPen(QPen(capsule_border, 1.0))
+                    painter.setBrush(QColor(hex_c))
+                    painter.drawEllipse(crect)
+
+                sep_x = color_rects[-1][1].right() + 5.0
+                painter.setPen(QPen(sep_col, 1.0))
+                painter.drawLine(QPointF(sep_x, strip_rect.top() + 6.0), QPointF(sep_x, strip_rect.bottom() - 6.0))
+
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(step_bg)
+                painter.drawRoundedRect(w_down, 7.0, 7.0)
+                painter.drawRoundedRect(w_up, 7.0, 7.0)
+                painter.setPen(step_fg)
+                painter.drawText(w_down, Qt.AlignmentFlag.AlignCenter, "−")
+                painter.drawText(w_up, Qt.AlignmentFlag.AlignCenter, "+")
+
+                lbl_rect = QRectF(w_down.right() + 2.0, w_down.top(), max(16.0, w_up.left() - w_down.right() - 4.0), w_down.height())
+                painter.drawText(lbl_rect, Qt.AlignmentFlag.AlignCenter, f"{self._selected_stroke_width()}px")
         painter.restore()
 
     def _paint_environment_badges(self, painter):
@@ -1611,6 +2101,40 @@ class Board(QWidget):
         return False
 
     def mousePressEvent(self, event):
+        self.setFocus()
+        if event.button() == Qt.MouseButton.RightButton:
+            bp = self._board_point(event.position())
+            if bp is not None and not self.roi_mode:
+                if self.bg_image is not None and self.bg_image_rect is not None and self.bg_image_selected:
+                    cx, cy = self.bg_image_rect.center().x(), self.bg_image_rect.center().y()
+                    self._rot_drag_target = "bg"
+                    self._rot_drag_center = (cx, cy)
+                    self._rot_drag_base_angle = float(self.bg_image_angle)
+                    self._rot_drag_accum_delta = 0.0
+                    if hypot(bp[0] - cx, bp[1] - cy) >= 2.0:
+                        self._rot_drag_prev_angle = degrees(atan2(bp[1] - cy, bp[0] - cx))
+                        self._rot_drag_needs_ref = False
+                    else:
+                        self._rot_drag_needs_ref = True
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    event.accept()
+                    return
+                if getattr(self.drawing, "selected_uids", None):
+                    center = self.drawing.begin_selection_transform()
+                    if center is not None:
+                        cx, cy = center
+                        self._rot_drag_target = "strokes"
+                        self._rot_drag_center = (cx, cy)
+                        self._rot_drag_base_angle = 0.0
+                        self._rot_drag_accum_delta = 0.0
+                        if hypot(bp[0] - cx, bp[1] - cy) >= 2.0:
+                            self._rot_drag_prev_angle = degrees(atan2(bp[1] - cy, bp[0] - cx))
+                            self._rot_drag_needs_ref = False
+                        else:
+                            self._rot_drag_needs_ref = True
+                        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                        event.accept()
+                        return
         if event.button() == Qt.MouseButton.LeftButton:
             bp = self._board_point(event.position())
             if bp is not None:
@@ -1629,6 +2153,26 @@ class Board(QWidget):
                     self.update()
                     event.accept()
                     return
+                if not self.roi_mode and getattr(self.drawing, "selected_uids", None):
+                    sel_action = self._hit_selection_action(bp, pad=4.0)
+                    if sel_action == "done":
+                        self._selection_style_open = False
+                        self.drawing.clear_selection()
+                        self.update()
+                        event.accept()
+                        return
+                    if sel_action == "delete":
+                        self._selection_style_open = False
+                        if self.on_selection_deleted is not None:
+                            self.on_selection_deleted()
+                        else:
+                            self.drawing.delete_selected()
+                            self.update()
+                        event.accept()
+                        return
+                    if sel_action is not None and self._apply_selection_style_action(sel_action):
+                        event.accept()
+                        return
                 if not self.roi_mode and self.bg_image is not None and self.bg_image_rect is not None:
                     if self.bg_image_selected:
                         action = self._hit_bg_action(bp)
@@ -1677,6 +2221,29 @@ class Board(QWidget):
     def mouseMoveEvent(self, event):
         bp = self._board_point(event.position())
         if bp is not None:
+            if (
+                self._rot_drag_target is not None
+                and self._rot_drag_center is not None
+                and (event.buttons() & Qt.MouseButton.RightButton)
+            ):
+                cx, cy = self._rot_drag_center
+                if hypot(bp[0] - cx, bp[1] - cy) >= 2.0:
+                    cur_angle = degrees(atan2(bp[1] - cy, bp[0] - cx))
+                    if self._rot_drag_needs_ref:
+                        self._rot_drag_prev_angle = cur_angle
+                        self._rot_drag_needs_ref = False
+                    else:
+                        step_delta = ((cur_angle - self._rot_drag_prev_angle + 180.0) % 360.0) - 180.0
+                        self._rot_drag_prev_angle = cur_angle
+                        self._rot_drag_accum_delta += step_delta
+                    if self._rot_drag_target == "bg":
+                        self.set_background_image_angle(self._rot_drag_base_angle + self._rot_drag_accum_delta)
+                    else:
+                        self.drawing.transform_selection(1.0, self._rot_drag_accum_delta)
+                        self.update()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                event.accept()
+                return
             if self._curtain_dragging and (event.buttons() & Qt.MouseButton.LeftButton):
                 self.curtain_y = max(60.0, min(BOARD_SIZE[1] - 28.0, bp[1]))
                 self.setCursor(Qt.CursorShape.SizeVerCursor)
@@ -1706,18 +2273,21 @@ class Board(QWidget):
                 else:
                     self._cursor_for_bg_hit(self._hit_bg_handle(bp))
             elif self.drawing.tool == "select" and not self._pointer_down:
-                sb = self.drawing.selection_bounds() if hasattr(self.drawing, "selection_bounds") else None
-                if sb is not None and sb[0] - 10.0 <= bp[0] <= sb[2] + 10.0 and sb[1] - 10.0 <= bp[1] <= sb[3] + 10.0:
-                    self.setCursor(Qt.CursorShape.SizeAllCursor)
-                elif (
-                    self.bg_image is not None
-                    and self.bg_image_rect is not None
-                    and self.bg_image_rect.contains(QPointF(bp[0], bp[1]))
-                    and (not hasattr(self.drawing, "select_at") or self.drawing.select_at(bp) is None)
-                ):
-                    self.setCursor(Qt.CursorShape.SizeAllCursor)
+                if getattr(self.drawing, "selected_uids", None) and self._hit_selection_action(bp, pad=4.0) is not None:
+                    self.setCursor(Qt.CursorShape.PointingHandCursor)
                 else:
-                    self.setCursor(Qt.CursorShape.CrossCursor)
+                    sb = self.drawing.selection_bounds() if hasattr(self.drawing, "selection_bounds") else None
+                    if sb is not None and sb[0] - 10.0 <= bp[0] <= sb[2] + 10.0 and sb[1] - 10.0 <= bp[1] <= sb[3] + 10.0:
+                        self.setCursor(Qt.CursorShape.SizeAllCursor)
+                    elif (
+                        self.bg_image is not None
+                        and self.bg_image_rect is not None
+                        and self.bg_image_rect.contains(QPointF(bp[0], bp[1]))
+                        and (not hasattr(self.drawing, "select_at") or self.drawing.select_at(bp) is None)
+                    ):
+                        self.setCursor(Qt.CursorShape.SizeAllCursor)
+                    else:
+                        self.setCursor(Qt.CursorShape.CrossCursor)
             elif self.focus_overlay_mode == "curtain" and not self._pointer_down and abs(bp[1] - self.curtain_y) <= 22.0:
                 self.setCursor(Qt.CursorShape.SizeVerCursor)
             else:
@@ -1725,6 +2295,19 @@ class Board(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton and self._rot_drag_target is not None:
+            target = self._rot_drag_target
+            self._rot_drag_target = None
+            self._rot_drag_center = None
+            self._rot_drag_needs_ref = False
+            self.unsetCursor()
+            if target == "strokes":
+                self.drawing.commit_selection_transform()
+            elif target == "bg" and self.on_image_rect_changed is not None:
+                self.on_image_rect_changed(self.bg_image_scale)
+            self.update()
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             if self._curtain_dragging:
                 self._curtain_dragging = False
@@ -1757,6 +2340,23 @@ class Board(QWidget):
             self._end_pointer(bp, is_eraser, event)
 
     def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            delta = event.angleDelta().y() or event.angleDelta().x()
+            if delta != 0:
+                step_deg = 10.0 if delta > 0 else -10.0
+                if self.bg_image is not None and self.bg_image_rect is not None and self.bg_image_selected:
+                    self.set_background_image_angle(self.bg_image_angle + step_deg)
+                    if self.on_image_rect_changed is not None:
+                        self.on_image_rect_changed(self.bg_image_scale)
+                    event.accept()
+                    return
+                if getattr(self.drawing, "selected_uids", None):
+                    if self.drawing.begin_selection_transform() is not None:
+                        self.drawing.transform_selection(1.0, step_deg)
+                        self.drawing.commit_selection_transform()
+                        self.update()
+                        event.accept()
+                        return
         if self.focus_overlay_mode == "spotlight":
             delta = event.angleDelta().y()
             if delta != 0:

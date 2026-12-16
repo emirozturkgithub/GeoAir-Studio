@@ -7,17 +7,17 @@ from threading import Event, Thread
 from time import perf_counter_ns
 from typing import Literal
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QConicalGradient, QCursor, QFont, QFontMetrics, QIcon, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QBrush, QColor, QConicalGradient, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractButton, QApplication, QBoxLayout, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
-    QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton,
-    QMenu, QProxyStyle, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStyle, QToolButton, QToolTip, QVBoxLayout, QWidget,
+    QAbstractButton, QAbstractSpinBox, QApplication, QBoxLayout, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
+    QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QMenu, QProxyStyle, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStyle, QTextEdit, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 from .board import BOARD_MODES, BOARD_MODE_LABELS, FOCUS_OVERLAY_LABELS, FOCUS_OVERLAY_ORDER, Board
 from .camera import CameraEngine, CameraFormat, list_cameras
-from .config import APP_ICON_ICO, APP_ICON_PNG, BOARD_SIZE, MODEL_PATH, TRACKING_GAP_NS
+from .config import APP_ICON_ICO, APP_ICON_PNG, APP_VERSION, BOARD_SIZE, MODEL_PATH, TRACKING_GAP_NS
 from .drawing import StrokeEngine
 from .geometry import Fit, is_open_palm
 from .filtering import SMOOTHING_PRESETS
@@ -47,19 +47,27 @@ from .recorder import (
 from .pipeline import CameraPipeline
 from .profiles import CAMERA_SIZES, DEFAULT_PROFILE, PROFILE_LABELS, PROFILE_ORDER, PROFILES
 from .raster import GUIDE_LABELS, GUIDE_ORDER
+from .segmentation import CAMERA_BG_MODE_LABELS, CAMERA_BG_MODES
 from .settings import (
     DEFAULT_AERO_GLASS,
     DEFAULT_BOTTOM_REACH_CROP,
     DEFAULT_BOTTOM_REACH_PROMPT_SEEN,
+    DEFAULT_CAMERA_BG_MODE,
+    DEFAULT_DISMISSED_UPDATE_VERSION,
+    DEFAULT_DOUBLE_OPEN_CLEAR,
     DEFAULT_SETTINGS_PATH,
     get_finite_number,
     load_settings,
     sanitize_aero_glass,
     sanitize_bottom_reach_crop,
     sanitize_bottom_reach_prompt_seen,
+    sanitize_camera_bg_mode,
     sanitize_custom_preset,
+    sanitize_dismissed_update_version,
     sanitize_dock_show_labels,
+    sanitize_double_open_clear,
     sanitize_record_clean_audio,
+    sanitize_record_include_ui,
     sanitize_record_keep_mp3,
     sanitize_record_mic_device,
     sanitize_record_quality,
@@ -75,6 +83,7 @@ from .tracking import (
     normalize_dominant_hand,
     require_model,
 )
+from .updater import UpdateCheckWorker, UpdateInfo
 
 LayoutMode = Literal["studio", "ders", "odak"]
 LAYOUT_ORDER: tuple[LayoutMode, ...] = ("studio", "ders", "odak")
@@ -553,6 +562,52 @@ def _normalize_ui_theme(value: object) -> str:
     return DEFAULT_UI_THEME
 
 
+class _SwitchToggleButton(QPushButton):
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(text, parent)
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            checked = self.isChecked()
+            fg_col = self.palette().color(self.foregroundRole())
+            is_dark = fg_col.lightness() > 140
+            h = float(self.height())
+            w = float(self.width())
+            tw, th = 34.0, 18.0
+            tx = w - tw - 10.0
+            ty = (h - th) * 0.5
+            track_rect = QRectF(tx, ty, tw, th)
+            if checked:
+                track_col = QColor("#34C759")
+                status_txt = "A\u00e7\u0131k"
+                status_col = QColor("#30D158") if is_dark else QColor("#15803D")
+            else:
+                track_col = QColor(120, 120, 128, 125 if is_dark else 85)
+                status_txt = "Kapal\u0131"
+                status_col = QColor(170, 175, 185, 200) if is_dark else QColor(100, 116, 139, 210)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(track_col)
+            painter.drawRoundedRect(track_rect, th * 0.5, th * 0.5)
+            knob_d = th - 4.0
+            kx = (tx + tw - knob_d - 2.0) if checked else (tx + 2.0)
+            ky = ty + 2.0
+            painter.setBrush(QColor("#FFFFFF"))
+            painter.drawEllipse(QRectF(kx, ky, knob_d, knob_d))
+            painter.setPen(status_col)
+            f = QFont(self.font())
+            f.setPointSizeF(9.5)
+            f.setWeight(QFont.Weight.DemiBold if checked else QFont.Weight.Medium)
+            painter.setFont(f)
+            painter.drawText(QRectF(tx - 48.0, 0.0, 42.0, h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, status_txt)
+        finally:
+            painter.end()
+
+
 def _is_light_ui_theme(value: object) -> bool:
     return _normalize_ui_theme(value) == "goodnotes_light"
 
@@ -632,6 +687,14 @@ def _build_qss(light: bool | str = "apple_dark", aero_glass: bool = False) -> st
     glass_onb_bg = "transparent" if aero_glass else onb_bg
     glass_onb_border = "none" if aero_glass else f"1px solid {onb_border}"
     glass_drawer_inner_bg = "transparent" if aero_glass else panel
+    fab_bg = (
+        ("rgba(255, 255, 255, 205)" if theme_key == "goodnotes_light" else "rgba(38, 38, 42, 185)")
+        if aero_glass else panel
+    )
+    fab_hover_bg = (
+        ("rgba(244, 243, 239, 232)" if theme_key == "goodnotes_light" else "rgba(56, 56, 62, 215)")
+        if aero_glass else hover
+    )
     if theme_key == "goodnotes_light":
         muted_readable = "#1e293b" if aero_glass else "#475569"
     else:
@@ -772,9 +835,9 @@ def _build_qss(light: bool | str = "apple_dark", aero_glass: bool = False) -> st
         border: 1px solid {border_strong};
     }}
     QFrame#PageDrawer {{
-        background-color: {panel};
-        border: 1px solid {border};
-        border-radius: 16px;
+        background-color: {glass_panel_bg};
+        border: {glass_panel_border};
+        border-radius: 18px;
     }}
     QFrame#PageThumbCard {{
         background-color: {card};
@@ -1064,18 +1127,41 @@ def _build_qss(light: bool | str = "apple_dark", aero_glass: bool = False) -> st
         border: 1px solid {border_strong};
         font-weight: 600;
     }}
-    QPushButton#FullscreenFab {{
-        background-color: {panel};
+    QPushButton#PopToggleBtn {{
+        background-color: {card};
         color: {text};
         border: 1px solid {border};
-        border-radius: 18px;
-        padding: 7px 14px;
-        font-size: 12px;
+        border-radius: 12px;
+        padding: 7px 96px 7px 12px;
+        font-size: 11.5px;
         font-weight: 500;
+        text-align: left;
+        outline: none;
+    }}
+    QPushButton#PopToggleBtn:hover {{
+        background-color: {hover};
+        border: 1px solid {border_strong};
+    }}
+    QPushButton#PopToggleBtn:checked {{
+        background-color: {elevated};
+        color: {text};
+        border: 1.5px solid {accent};
+        font-weight: 600;
+    }}
+    QPushButton#FullscreenFab {{
+        background-color: {fab_bg};
+        color: {text};
+        border: 1px solid {border_strong};
+        border-radius: 16px;
+        padding: 6px 14px;
+        font-size: 12px;
+        font-weight: 600;
         outline: none;
     }}
     QPushButton#FullscreenFab:hover {{
-        background-color: {hover};
+        background-color: {fab_hover_bg};
+        border: 1px solid {accent};
+        color: {text};
     }}
     QPushButton#DockRestoreBtn {{
         background-color: {panel};
@@ -1134,6 +1220,104 @@ def _build_qss(light: bool | str = "apple_dark", aero_glass: bool = False) -> st
         padding: 8px 18px;
         font-size: 12.5px;
         font-weight: 500;
+    }}
+    QFrame#ClearConfirmCard {{
+        background-color: {glass_panel_bg};
+        border: {glass_panel_border};
+        border-radius: 18px;
+    }}
+    QPushButton#ClearConfirmDangerBtn {{
+        background-color: #dc2626;
+        color: #ffffff;
+        border: 1px solid rgba(255, 255, 255, 42);
+        border-radius: 12px;
+        padding: 4px 14px;
+        font-size: 12.5px;
+        font-weight: 600;
+        outline: none;
+    }}
+    QPushButton#ClearConfirmDangerBtn:hover, QPushButton#ClearConfirmDangerBtn[airHover="true"] {{
+        background-color: #ef4444;
+        border: 1.5px solid #fca5a5;
+    }}
+    QPushButton#ClearConfirmCancelBtn {{
+        background-color: {card};
+        color: {text};
+        border: 1px solid {border};
+        border-radius: 12px;
+        padding: 4px 14px;
+        font-size: 12.5px;
+        font-weight: 600;
+        outline: none;
+    }}
+    QPushButton#ClearConfirmCancelBtn:hover, QPushButton#ClearConfirmCancelBtn[airHover="true"] {{
+        background-color: {hover};
+        border: 1.5px solid {accent_border};
+    }}
+    QFrame#UpdateBanner {{
+        background-color: {glass_panel_bg};
+        border: {glass_panel_border};
+        border-radius: 16px;
+    }}
+    QLabel#UpdateBannerText {{
+        color: {text};
+        font-size: 12.5px;
+        font-weight: 600;
+        background: transparent;
+    }}
+    QPushButton#UpdateDownloadBtn {{
+        background-color: {accent};
+        color: {accent_btn_fg};
+        border: none;
+        border-radius: 11px;
+        padding: 4px 13px;
+        font-size: 12px;
+        font-weight: 600;
+        outline: none;
+    }}
+    QPushButton#UpdateDownloadBtn:hover {{
+        background-color: {elevated};
+        color: {text};
+    }}
+    QPushButton#UpdateCloseBtn {{
+        background-color: transparent;
+        color: {muted};
+        border: none;
+        border-radius: 10px;
+        padding: 0px;
+        font-size: 13px;
+        font-weight: 600;
+        outline: none;
+    }}
+    QPushButton#UpdateCloseBtn:hover {{
+        background-color: {hover};
+        color: {text};
+    }}
+    QSpinBox#TimerCustomSpin {{
+        background-color: {card};
+        color: {text};
+        border: 1px solid {border};
+        border-radius: 10px;
+        padding: 4px 6px;
+        font-size: 12.5px;
+        font-weight: 600;
+    }}
+    QSpinBox#TimerCustomSpin:focus {{
+        border: 1.5px solid {accent_border};
+    }}
+    QPushButton#TimerApplyBtn {{
+        background-color: {accent};
+        color: {accent_btn_fg};
+        border: none;
+        border-radius: 10px;
+        padding: 4px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        outline: none;
+    }}
+    QPushButton#TimerApplyBtn:hover {{
+        background-color: {elevated};
+        color: {text};
     }}
     QFrame#SettingsDrawer {{
         background-color: {glass_panel_bg};
@@ -2550,6 +2734,11 @@ class _RecordPopover(QFrame):
         self.keep_mp3_check.setChecked(False)
         root.addWidget(self.keep_mp3_check)
 
+        self.include_ui_check = QCheckBox("Araç çubuklarını kayda dahil et", self)
+        self.include_ui_check.setObjectName("RecCheck")
+        self.include_ui_check.setChecked(False)
+        root.addWidget(self.include_ui_check)
+
         self.quality_label = QLabel("Kayıt Kalitesi", self)
         self.quality_label.setObjectName("RecSection")
         root.addWidget(self.quality_label)
@@ -2975,6 +3164,9 @@ class MainWindow(QMainWindow):
         init_aero_glass = sanitize_aero_glass(saved.get("aero_glass"))
         init_bottom_reach_crop = sanitize_bottom_reach_crop(saved.get("bottom_reach_crop"))
         init_bottom_reach_prompt_seen = sanitize_bottom_reach_prompt_seen(saved.get("bottom_reach_prompt_seen"))
+        init_camera_bg_mode = sanitize_camera_bg_mode(saved.get("camera_bg_mode"))
+        init_double_open_clear = sanitize_double_open_clear(saved.get("double_open_clear"))
+        init_dismissed_update = sanitize_dismissed_update_version(saved.get("dismissed_update_version"))
         init_status_dismissed = bool(saved.get("live_status_dismissed", False))
         init_record_mic = saved.get("record_mic")
         if not isinstance(init_record_mic, bool):
@@ -2983,6 +3175,7 @@ class MainWindow(QMainWindow):
         init_record_clean_audio = sanitize_record_clean_audio(saved.get("record_clean_audio"))
         init_record_mic_device = sanitize_record_mic_device(saved.get("record_mic_device"))
         init_record_keep_mp3 = sanitize_record_keep_mp3(saved.get("record_keep_mp3"))
+        init_record_include_ui = sanitize_record_include_ui(saved.get("record_include_ui"))
         init_profile = saved.get("profile")
         if not isinstance(init_profile, str) or init_profile not in PROFILES:
             init_profile = DEFAULT_PROFILE
@@ -3002,6 +3195,7 @@ class MainWindow(QMainWindow):
             z_weight=init_z_weight,
             palm_eraser=init_palm_eraser,
             bottom_reach_crop=init_bottom_reach_crop,
+            double_open_clear=init_double_open_clear,
         )
         self._calibrator: PinchCalibrator | None = None
         self.drawing = StrokeEngine()
@@ -3010,7 +3204,11 @@ class MainWindow(QMainWindow):
         self.page_manager = self.work_page_manager
         self._workspace_mode = "work"
         self._free_mode_initialized = False
-        self._two_hand_zoom = TwoHandZoomController(confirm_frames=5, min_start_distance=0.14)
+        self._two_hand_zoom = TwoHandZoomController(confirm_frames=3, min_start_distance=0.14)
+        self._shape_zoom_active: bool = False
+        self._shape_zoom_scale: float = 1.0
+        self._shape_zoom_angle: float = 0.0
+        self._prev_guide_before_axes: str = "none"
         self._env_check_counter = 0
         self.drawing.color = "#ffffff" if not _is_light_ui_theme(self.ui_theme) else "#1d1d1f"
         self.toolbar = AirToolbar()
@@ -3023,6 +3221,8 @@ class MainWindow(QMainWindow):
         self.closing = False
         self._close_deadline_ns: int | None = None
         self._toolbar_captured = False
+        self._air_bg_dragging = False
+        self._air_drag_slider: QSlider | None = None
         self._pointer_active = False
         self._air_control_enabled = True
         self._pointer_saved_tool = None
@@ -3056,6 +3256,7 @@ class MainWindow(QMainWindow):
         self._record_clean_audio: bool = init_record_clean_audio
         self._record_mic_device: str = init_record_mic_device
         self._record_keep_mp3: bool = init_record_keep_mp3
+        self._record_include_ui: bool = init_record_include_ui
         self._air_hover_btn: QAbstractButton | None = None
         self._air_dwell_start_ns: int | None = None
         self._air_dwell_fired: bool = False
@@ -3063,6 +3264,14 @@ class MainWindow(QMainWindow):
         self._dock_show_labels: bool = init_dock_show_labels
         self.aero_glass: bool = init_aero_glass
         self._bottom_reach_prompt_seen: bool = init_bottom_reach_prompt_seen
+        self._camera_bg_mode: str = init_camera_bg_mode
+        self._dismissed_update_version: str = init_dismissed_update
+        self._update_info: UpdateInfo | None = None
+        self._update_worker: UpdateCheckWorker | None = None
+        self._update_check_timer = QTimer(self)
+        self._update_check_timer.setSingleShot(True)
+        self._update_check_timer.setInterval(2500)
+        self._update_check_timer.timeout.connect(self._start_auto_update_check)
         self._glass_panels: list[QWidget] = []
         self._last_glass_refresh_ns: int = 0
         _app = QApplication.instance()
@@ -3157,10 +3366,12 @@ class MainWindow(QMainWindow):
         lt_lay = QHBoxLayout(self.lesson_timer_pill)
         lt_lay.setContentsMargins(5, 4, 5, 4)
         lt_lay.setSpacing(4)
-        self._lesson_presets = (0, 300, 600, 900)  # ∞ stopwatch, 5m, 10m, 15m
+        self._lesson_presets = (0, 60, 180, 300, 600, 900, 1800)  # ∞ stopwatch + quick countdown presets
         self._lesson_preset_idx = 0
+        self._lesson_target_sec = 0
         self._lesson_sec = 0
         self._lesson_running = False
+        self._lesson_expired = False
         self._lesson_qtimer = QTimer(self)
         self._lesson_qtimer.setInterval(1000)
         self._lesson_qtimer.timeout.connect(self._lesson_timer_tick)
@@ -3176,8 +3387,8 @@ class MainWindow(QMainWindow):
         self.lesson_timer_mode_btn.setObjectName("TimerMiniBtn")
         self.lesson_timer_mode_btn.setFixedHeight(30)
         self.lesson_timer_mode_btn.setMinimumWidth(56)
-        self.lesson_timer_mode_btn.setToolTip("Kronometre (∞) / 5 dk / 10 dk / 15 dk geri sayım")
-        self.lesson_timer_mode_btn.clicked.connect(self._cycle_lesson_timer_preset)
+        self.lesson_timer_mode_btn.setToolTip("Kronometre veya geri sayım süresini seç")
+        self.lesson_timer_mode_btn.clicked.connect(self._toggle_lesson_timer_popover)
 
         self.lesson_timer_reset_btn = QPushButton("↻")
         self.lesson_timer_reset_btn.setObjectName("TimerIconBtn")
@@ -3240,9 +3451,16 @@ class MainWindow(QMainWindow):
         self._record_timer = QTimer(self)
         self._record_timer.setInterval(66)  # ~15 FPS
         self._record_timer.timeout.connect(self._record_frame_tick)
-        self.record_btn = QPushButton("⏺ Kayıt")
+        self.record_btn = QPushButton(" Kayıt")
         self.record_btn.setObjectName("HeaderPill")
         self.record_btn.setFixedHeight(40)
+        self.record_btn.setIconSize(QSize(16, 16))
+        _rec_init_col = (
+            "#48484A"
+            if _init_norm == "goodnotes_light"
+            else ("#B4B4B0" if _init_norm == "notion_dark" else "#B0B0B5")
+        )
+        self.record_btn.setIcon(tool_icon("record", _rec_init_col, 16, accent_color="#ef4444"))
         self.record_btn.setToolTip("Kayıt seçeneklerini aç (Mikrofon · Kalite · Temiz ses)")
         self.record_btn.clicked.connect(self._toggle_recording)
         # Mic / noise / quality controls live in a popover under the single header record button.
@@ -3263,6 +3481,9 @@ class MainWindow(QMainWindow):
         self.record_keep_mp3_check = self._record_popover.keep_mp3_check
         self.record_keep_mp3_check.setChecked(self._record_keep_mp3)
         self.record_keep_mp3_check.toggled.connect(self._record_keep_mp3_toggled)
+        self.record_include_ui_check = self._record_popover.include_ui_check
+        self.record_include_ui_check.setChecked(self._record_include_ui)
+        self.record_include_ui_check.toggled.connect(self._record_include_ui_toggled)
         self._record_popover.set_mic_state(self._record_mic_enabled)
         self._record_popover.set_quality(self._record_quality)
         self._record_popover.quality_group.buttonToggled.connect(self._record_quality_toggled)
@@ -3547,7 +3768,8 @@ class MainWindow(QMainWindow):
         # Dedicated bottom-right Fullscreen FAB + Fullscreen ESC toast
         self.fullscreen_fab = QPushButton("⛶ Tam Ekran", self._root)
         self.fullscreen_fab.setObjectName("FullscreenFab")
-        self.fullscreen_fab.setFixedHeight(40)
+        self.fullscreen_fab.setFixedHeight(38)
+        self.fullscreen_fab.setCursor(Qt.CursorShape.PointingHandCursor)
         self.fullscreen_fab.setToolTip("Tam ekranı aç / kapat (F11)")
         self.fullscreen_fab.clicked.connect(self._fullscreen)
 
@@ -3604,8 +3826,9 @@ class MainWindow(QMainWindow):
         self.page_bar.show()
 
         # Slide-out Page Drawer (thumbnails, select, rename, PDF import, delete)
-        self.page_drawer = QFrame(self._root)
+        self.page_drawer = _AeroGlassFrame(self._root, radius=18.0, glass_provider=self._glass_state)
         self.page_drawer.setObjectName("PageDrawer")
+        self._glass_panels.append(self.page_drawer)
         pd_lay = QVBoxLayout(self.page_drawer)
         pd_lay.setContentsMargins(12, 12, 12, 12)
         pd_lay.setSpacing(8)
@@ -3646,6 +3869,7 @@ class MainWindow(QMainWindow):
         self._page_drawer_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._page_drawer_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._page_drawer_scroll.setStyleSheet("background: transparent;")
+        self._page_drawer_scroll.viewport().setStyleSheet("background: transparent;")
         self._page_drawer_content = QWidget()
         self._page_drawer_content.setStyleSheet("background: transparent;")
         self._page_drawer_list_lay = QVBoxLayout(self._page_drawer_content)
@@ -3668,7 +3892,75 @@ class MainWindow(QMainWindow):
         self.fullscreen_esc_toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.fullscreen_esc_toast.hide()
 
-        # --- 4 Hover/Finger Floating Popovers inside _root ---
+        # Floating Glass Confirmation Capsule for 2x Open-Close Clear Gesture
+        self.clear_confirm_card = _AeroGlassFrame(self._root, radius=18.0, glass_provider=self._glass_state)
+        self.clear_confirm_card.setObjectName("ClearConfirmCard")
+        self._glass_panels.append(self.clear_confirm_card)
+        cc_lay = QHBoxLayout(self.clear_confirm_card)
+        cc_lay.setContentsMargins(16, 10, 14, 10)
+        cc_lay.setSpacing(10)
+        self.clear_confirm_label = QLabel("Tahta temizlensin mi?", self.clear_confirm_card)
+        self.clear_confirm_label.setStyleSheet("font-size: 13px; font-weight: 600; background: transparent;")
+        self.clear_confirm_ok_btn = QPushButton("✓ Temizle", self.clear_confirm_card)
+        self.clear_confirm_ok_btn.setObjectName("ClearConfirmDangerBtn")
+        self.clear_confirm_ok_btn.setFixedHeight(34)
+        self.clear_confirm_ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_confirm_ok_btn.clicked.connect(self._confirm_double_open_clear)
+        self.clear_confirm_cancel_btn = QPushButton("✕ İptal", self.clear_confirm_card)
+        self.clear_confirm_cancel_btn.setObjectName("ClearConfirmCancelBtn")
+        self.clear_confirm_cancel_btn.setFixedHeight(34)
+        self.clear_confirm_cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_confirm_cancel_btn.clicked.connect(self._cancel_double_open_clear)
+        cc_lay.addWidget(self.clear_confirm_label)
+        cc_lay.addWidget(self.clear_confirm_ok_btn)
+        cc_lay.addWidget(self.clear_confirm_cancel_btn)
+        self.clear_confirm_card.hide()
+        self._clear_confirm_timer = QTimer(self)
+        self._clear_confirm_timer.setSingleShot(True)
+        self._clear_confirm_timer.setInterval(6000)
+        self._clear_confirm_timer.timeout.connect(self._cancel_double_open_clear)
+
+        # Floating Glass Update Notification Capsule (mouse-only, 3 themes + Aero compatible)
+        self.update_banner = _AeroGlassFrame(self._root, radius=16.0, glass_provider=self._glass_state)
+        self.update_banner.setObjectName("UpdateBanner")
+        self._glass_panels.append(self.update_banner)
+        ub_lay = QHBoxLayout(self.update_banner)
+        ub_lay.setContentsMargins(14, 8, 10, 8)
+        ub_lay.setSpacing(10)
+        self.update_banner_label = QLabel("", self.update_banner)
+        self.update_banner_label.setObjectName("UpdateBannerText")
+        self.update_download_btn = QPushButton("İndir", self.update_banner)
+        self.update_download_btn.setObjectName("UpdateDownloadBtn")
+        self.update_download_btn.setFixedHeight(28)
+        self.update_download_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_download_btn.clicked.connect(self._open_update_download)
+        self.update_close_btn = QPushButton("✕", self.update_banner)
+        self.update_close_btn.setObjectName("UpdateCloseBtn")
+        self.update_close_btn.setFixedSize(26, 26)
+        self.update_close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_close_btn.setToolTip("Bu sürüm bildirimini kapat")
+        self.update_close_btn.clicked.connect(self._dismiss_update_banner)
+        ub_lay.addWidget(self.update_banner_label)
+        ub_lay.addWidget(self.update_download_btn)
+        ub_lay.addWidget(self.update_close_btn)
+        self.update_banner.hide()
+
+        # Hidden proxy buttons for air-dwell triggering on board-painted bg_image action capsule
+        self._air_bg_done_btn = QPushButton("✓ Tamam, Üzerine Yaz", self)
+        self._air_bg_done_btn.hide()
+        self._air_bg_done_btn.clicked.connect(lambda: self.board.set_background_image_selected(False))
+        self._air_bg_clear_btn = QPushButton("✕ Resmi Kaldır", self)
+        self._air_bg_clear_btn.hide()
+        self._air_bg_clear_btn.clicked.connect(self._clear_bg_image)
+        self._air_sel_done_btn = QPushButton("✓ Tamam", self)
+        self._air_sel_done_btn.hide()
+        self._air_sel_done_btn.clicked.connect(self._finish_stroke_selection)
+        self._air_sel_delete_btn = QPushButton("✕ Sil", self)
+        self._air_sel_delete_btn.hide()
+        self._air_sel_delete_btn.clicked.connect(self._delete_selected_strokes)
+        self._air_sel_action_btns: dict[str, QPushButton] = {}
+
+        # --- Floating Popovers inside _root ---
         self._popovers: dict[str, QFrame] = {}
         self._popover_triggers: dict[str, QAbstractButton] = {
             "pen": self.ders_tool_buttons["pen"],
@@ -3678,6 +3970,7 @@ class MainWindow(QMainWindow):
             "color": self.dock_color_picker_btn,
             "env": self.ders_env_btn,
             "guide": self.ders_guide_btn,
+            "lesson_timer": self.lesson_timer_mode_btn,
         }
         self._build_dock_popovers()
         for pname, trig in self._popover_triggers.items():
@@ -3740,13 +4033,17 @@ class MainWindow(QMainWindow):
             self._on_board_image_selection_changed,
             self._on_board_image_cleared,
             self._on_status_badge_dismissed,
+            self._delete_selected_strokes,
+            self._on_board_selection_styled,
         )
         self.board.bottom_reach_crop = init_bottom_reach_crop
+        self.board.set_camera_bg_mode(init_camera_bg_mode)
         self.air_cursor_overlay = AirCursorOverlay(self._root)
         self.equation_panel = EquationPanel(self.board)
         self.equation_panel.plot_requested.connect(self._plot_equation)
         self.equation_panel.roi_requested.connect(self._toggle_roi_mode)
-        self.equation_panel.axes_requested.connect(self._ensure_axes_guide)
+        self.equation_panel.axes_requested.connect(self._toggle_axes_guide)
+        self.equation_panel.keypoints_toggled.connect(self._on_keypoints_toggled)
         self.equation_panel.delete_graph_requested.connect(self._delete_graph_strokes)
         self.equation_panel.recolor_graph_requested.connect(self._recolor_graph_strokes)
         self.equation_panel.parametric_changed.connect(self._update_parametric_equation)
@@ -4173,8 +4470,9 @@ class MainWindow(QMainWindow):
         shape_label = QLabel("AKILLI ARAÇLAR")
         shape_label.setObjectName("MutedLabel")
         insp.addWidget(shape_label)
-        self.smart_shape_toggle = QPushButton("Akıllı Şekil (S)")
-        self.smart_shape_toggle.setCheckable(True)
+        self.smart_shape_toggle = _SwitchToggleButton("Akıllı Şekil (S)")
+        self.smart_shape_toggle.setObjectName("PopToggleBtn")
+        self.smart_shape_toggle.setMinimumHeight(36)
         self.smart_shape_toggle.toggled.connect(self._smart_shape_toggled)
         insp.addWidget(self.smart_shape_toggle)
 
@@ -4599,6 +4897,12 @@ class MainWindow(QMainWindow):
         self.palm_eraser_check = QCheckBox("Avuç İçi Silgi (5 parmak açık)")
         self.palm_eraser_check.setChecked(self.gesture.palm_eraser)
         self.palm_eraser_check.toggled.connect(self._gesture_settings)
+        self.double_open_clear_check = QCheckBox("Avcu 2× aç-kapa ile tahtayı temizle")
+        self.double_open_clear_check.setChecked(self.gesture.double_open_clear)
+        self.double_open_clear_check.setToolTip(
+            "Aktif çizim yokken avcunu 3,2 sn içinde 2 kez kapatıp açarak tahtayı temizleme onayı açar."
+        )
+        self.double_open_clear_check.toggled.connect(self._gesture_settings)
         self.mirror = QCheckBox("Ayna Görüntüsü")
         self.mirror.setChecked(self.gesture.mirror)
         self.landmarks = QCheckBox("El Çizgilerini Göster")
@@ -4607,6 +4911,7 @@ class MainWindow(QMainWindow):
         self.show_status_badge_check.setChecked(True)
         self.show_status_badge_check.toggled.connect(self._status_badge_toggled)
         toggles_lay.addWidget(self.palm_eraser_check)
+        toggles_lay.addWidget(self.double_open_clear_check)
         toggles_lay.addWidget(self.mirror)
         toggles_lay.addWidget(self.landmarks)
         toggles_lay.addWidget(self.show_status_badge_check)
@@ -4716,6 +5021,13 @@ class MainWindow(QMainWindow):
             self.board_mode_select.addItem(BOARD_MODE_LABELS[mode], mode)
         self.board_mode_select.currentIndexChanged.connect(self._board_mode_changed)
 
+        self.camera_bg_select = QComboBox()
+        for bg_mode in CAMERA_BG_MODES:
+            self.camera_bg_select.addItem(CAMERA_BG_MODE_LABELS[bg_mode], bg_mode)
+        self.camera_bg_select.setCurrentIndex(CAMERA_BG_MODES.index(init_camera_bg_mode))
+        self.camera_bg_select.setToolTip("Kamera arka planını bulanıklaştırır veya stüdyo zeminine harmanlar")
+        self.camera_bg_select.currentIndexChanged.connect(self._camera_bg_combo_changed)
+
         self.guide_select = QComboBox()
         for guide in GUIDE_ORDER:
             self.guide_select.addItem(GUIDE_LABELS[guide], guide)
@@ -4748,6 +5060,7 @@ class MainWindow(QMainWindow):
             ("Kılavuz (K)", self.guide_select),
             ("Tema (T)", self.theme_select),
             ("Kamera", camera_row_widget),
+            ("Kamera Arka Planı", self.camera_bg_select),
             ("Profil", self.profile_select),
             ("Çözünürlük", self.size_select),
             ("Giriş (I)", self.input_mode_select),
@@ -4803,6 +5116,23 @@ class MainWindow(QMainWindow):
         dev.addWidget(self.readout, 9, 0, 1, 2)
         drawer_layout.addWidget(self.developer)
         self.developer.hide()
+
+        # Compact Version & Manual Update Check Footer
+        ver_footer = QWidget()
+        ver_lay = QHBoxLayout(ver_footer)
+        ver_lay.setContentsMargins(2, 10, 2, 2)
+        ver_lay.setSpacing(8)
+        self.settings_version_label = QLabel(f"GeoAir Studio v{APP_VERSION}")
+        self.settings_version_label.setObjectName("MutedLabel")
+        self.check_updates_btn = QPushButton("Güncellemeleri Kontrol Et")
+        self.check_updates_btn.setFixedHeight(28)
+        self.check_updates_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_updates_btn.clicked.connect(self._check_for_updates_manual)
+        ver_lay.addWidget(self.settings_version_label)
+        ver_lay.addStretch(1)
+        ver_lay.addWidget(self.check_updates_btn)
+        drawer_layout.addWidget(ver_footer)
+
         drawer_layout.addStretch(1)
         scroll.setWidget(drawer_content)
         drawer_outer.addWidget(scroll)
@@ -4920,6 +5250,8 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(450, self, self._check_autosave_recovery)
         if auto_scan:
             QTimer.singleShot(0, self, self._scan_cameras)
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            self._update_check_timer.start()
 
     @property
     def _dialog_open(self) -> bool:
@@ -5278,6 +5610,9 @@ class MainWindow(QMainWindow):
         else:
             icon_color, accent, danger, dot_color = "#B0B0B5", "#0A84FF", "#FF453A", "#F5F5F7"
         self.settings_toggle.setIcon(tool_icon("settings", icon_color, 15))
+        if hasattr(self, "record_btn") and not (hasattr(self, "_recorder") and self._recorder.active):
+            self.record_btn.setIcon(tool_icon("record", icon_color, 16, accent_color="#ef4444"))
+            self.record_btn.setIconSize(QSize(16, 16))
         self._refresh_mic_icon()
         self.wave_label.setPixmap(tool_icon("wave", "#94a3b8" if light else "#71717a", 20).pixmap(20, 20))
         for bid, btn in self.rail_buttons.items():
@@ -5631,17 +5966,15 @@ class MainWindow(QMainWindow):
             self._pop_shape_buttons[sk] = sb
             sh_grid.addWidget(sb, idx // 3, idx % 3)
         sh_lay.addLayout(sh_grid)
-        self._pop_smart_shape_btn = QPushButton("Akıllı Şekil Düzeltme")
-        self._pop_smart_shape_btn.setObjectName("PopBtn")
-        self._pop_smart_shape_btn.setCheckable(True)
-        self._pop_smart_shape_btn.setMinimumHeight(34)
+        self._pop_smart_shape_btn = _SwitchToggleButton("Akıllı Şekil Düzeltme")
+        self._pop_smart_shape_btn.setObjectName("PopToggleBtn")
+        self._pop_smart_shape_btn.setMinimumHeight(38)
         self._pop_smart_shape_btn.clicked.connect(self._toggle_smart_shapes)
         sh_lay.addWidget(self._pop_smart_shape_btn)
-        self._pop_measurements_btn = QPushButton("Geometri Ölçümleri (br / °)")
-        self._pop_measurements_btn.setObjectName("PopBtn")
-        self._pop_measurements_btn.setCheckable(True)
+        self._pop_measurements_btn = _SwitchToggleButton("Geometri Ölçümleri (br / °)")
+        self._pop_measurements_btn.setObjectName("PopToggleBtn")
         self._pop_measurements_btn.setChecked(True)
-        self._pop_measurements_btn.setMinimumHeight(34)
+        self._pop_measurements_btn.setMinimumHeight(38)
         self._pop_measurements_btn.clicked.connect(self._toggle_measurements)
         sh_lay.addWidget(self._pop_measurements_btn)
         shape_pop.hide()
@@ -5695,6 +6028,51 @@ class MainWindow(QMainWindow):
             self._pop_env_buttons[bm_key] = sb
             studio_row.addWidget(sb)
         env_lay.addLayout(studio_row)
+
+        cam_bg_lbl = QLabel("KAMERA ARKA PLANI")
+        cam_bg_lbl.setObjectName("MutedLabel")
+        env_lay.addWidget(cam_bg_lbl)
+
+        cam_bg_row = QHBoxLayout()
+        cam_bg_row.setSpacing(6)
+        self._pop_camera_bg_buttons: dict[str, QPushButton] = {}
+        cam_bg_tips = {
+            "off": "Orijinal kamera arka planı",
+            "blur": "Arka planı yumuşakça bulanıklaştır",
+            "remove": "Arka planı stüdyo zeminine kaldır",
+        }
+        for bg_key in CAMERA_BG_MODES:
+            cb = QPushButton(CAMERA_BG_MODE_LABELS[bg_key])
+            cb.setCheckable(True)
+            cb.setFixedHeight(30)
+            cb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            cb.setToolTip(cam_bg_tips.get(bg_key, ""))
+            cb.clicked.connect(lambda _=False, m=bg_key: self._set_camera_bg_mode(m))
+            self._pop_camera_bg_buttons[bg_key] = cb
+            cam_bg_row.addWidget(cb)
+        env_lay.addLayout(cam_bg_row)
+
+        cam_qual_lbl = QLabel("KAMERA KALİTESİ")
+        cam_qual_lbl.setObjectName("MutedLabel")
+        env_lay.addWidget(cam_qual_lbl)
+
+        cam_qual_row = QHBoxLayout()
+        cam_qual_row.setSpacing(6)
+        self._pop_camera_quality_buttons: dict[str, QPushButton] = {}
+        for q_key, q_label, q_tip in (
+            ("Lite", "480p", "Hızlı · 480p (Düşük CPU)"),
+            ("Balanced", "720p", "Dengeli · 720p (Önerilen)"),
+            ("Studio", "1080p", "Yüksek · 1080p (Net)"),
+        ):
+            qb = QPushButton(q_label)
+            qb.setCheckable(True)
+            qb.setFixedHeight(30)
+            qb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            qb.setToolTip(q_tip)
+            qb.clicked.connect(lambda _=False, k=q_key: self._select_camera_quality_profile(k))
+            self._pop_camera_quality_buttons[q_key] = qb
+            cam_qual_row.addWidget(qb)
+        env_lay.addLayout(cam_qual_row)
 
         _init_bm = getattr(getattr(self, "board", None), "board_mode", "pip_board")
         self._pop_env_hint = QLabel(f"ℹ {BOARD_MODE_HINTS.get(_init_bm, '')}")
@@ -5773,12 +6151,100 @@ class MainWindow(QMainWindow):
         guide_pop.installEventFilter(self)
         self._popovers["guide"] = guide_pop
 
+        # 5. Lesson Timer Popover (Quick Presets + Custom mm:ss Countdown)
+        lesson_timer_pop = _new_dock_pop()
+        ltp_lay = QVBoxLayout(lesson_timer_pop)
+        ltp_lay.setContentsMargins(14, 12, 14, 12)
+        ltp_lay.setSpacing(8)
+
+        ltp_quick_lbl = QLabel("HIZLI SÜRE", lesson_timer_pop)
+        ltp_quick_lbl.setObjectName("MutedLabel")
+        ltp_lay.addWidget(ltp_quick_lbl)
+
+        ltp_grid = QGridLayout()
+        ltp_grid.setSpacing(6)
+        self._lesson_timer_preset_buttons: dict[int, QPushButton] = {}
+        quick_specs = (
+            (0, "∞ Kronometre"),
+            (60, "1 dk"),
+            (180, "3 dk"),
+            (300, "5 dk"),
+            (600, "10 dk"),
+            (900, "15 dk"),
+            (1800, "30 dk"),
+        )
+        sw_btn = QPushButton(quick_specs[0][1], lesson_timer_pop)
+        sw_btn.setCheckable(True)
+        sw_btn.setChecked(True)
+        sw_btn.setFixedHeight(30)
+        sw_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        sw_btn.clicked.connect(lambda _=False: self._apply_lesson_timer_target(0))
+        self._lesson_timer_preset_buttons[0] = sw_btn
+        ltp_grid.addWidget(sw_btn, 0, 0, 1, 3)
+
+        for idx, (sec_val, sec_lbl) in enumerate(quick_specs[1:]):
+            pb = QPushButton(sec_lbl, lesson_timer_pop)
+            pb.setCheckable(True)
+            pb.setFixedHeight(30)
+            pb.setMinimumWidth(68)
+            pb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            pb.clicked.connect(lambda _=False, s=sec_val: self._apply_lesson_timer_target(s))
+            self._lesson_timer_preset_buttons[sec_val] = pb
+            ltp_grid.addWidget(pb, 1 + idx // 3, idx % 3)
+        ltp_lay.addLayout(ltp_grid)
+
+        ltp_sep = QFrame(lesson_timer_pop)
+        ltp_sep.setObjectName("DockSep")
+        ltp_sep.setFixedHeight(1)
+        ltp_lay.addWidget(ltp_sep)
+
+        ltp_custom_lbl = QLabel("ÖZEL SÜRE", lesson_timer_pop)
+        ltp_custom_lbl.setObjectName("MutedLabel")
+        ltp_lay.addWidget(ltp_custom_lbl)
+
+        ltp_custom_row = QHBoxLayout()
+        ltp_custom_row.setSpacing(6)
+        self.lesson_custom_min_spin = QSpinBox(lesson_timer_pop)
+        self.lesson_custom_min_spin.setObjectName("TimerCustomSpin")
+        self.lesson_custom_min_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.lesson_custom_min_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lesson_custom_min_spin.setRange(0, 180)
+        self.lesson_custom_min_spin.setValue(0)
+        self.lesson_custom_min_spin.setSuffix(" dk")
+        self.lesson_custom_min_spin.setFixedSize(64, 30)
+        self.lesson_custom_min_spin.setToolTip("Dakika (0–180)")
+        colon_lbl = QLabel(":", lesson_timer_pop)
+        colon_lbl.setStyleSheet("font-weight: 700; font-size: 13px; background: transparent;")
+        self.lesson_custom_sec_spin = QSpinBox(lesson_timer_pop)
+        self.lesson_custom_sec_spin.setObjectName("TimerCustomSpin")
+        self.lesson_custom_sec_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.lesson_custom_sec_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lesson_custom_sec_spin.setRange(0, 59)
+        self.lesson_custom_sec_spin.setValue(0)
+        self.lesson_custom_sec_spin.setSuffix(" sn")
+        self.lesson_custom_sec_spin.setFixedSize(62, 30)
+        self.lesson_custom_sec_spin.setToolTip("Saniye (0–59)")
+        self.lesson_custom_apply_btn = QPushButton("Uygula", lesson_timer_pop)
+        self.lesson_custom_apply_btn.setObjectName("TimerApplyBtn")
+        self.lesson_custom_apply_btn.setFixedHeight(30)
+        self.lesson_custom_apply_btn.clicked.connect(self._apply_custom_lesson_timer)
+        ltp_custom_row.addWidget(self.lesson_custom_min_spin)
+        ltp_custom_row.addWidget(colon_lbl)
+        ltp_custom_row.addWidget(self.lesson_custom_sec_spin)
+        ltp_custom_row.addWidget(self.lesson_custom_apply_btn, 1)
+        ltp_lay.addLayout(ltp_custom_row)
+
+        lesson_timer_pop.hide()
+        self.lesson_timer_pop = lesson_timer_pop
+        self._popovers["lesson_timer"] = lesson_timer_pop
+
     def _select_shape_kind(self, kind: str):
         self._reset_gesture()
         if getattr(self.board, "bg_image_selected", False):
             self.board.set_background_image_selected(False)
         self.drawing.tool = "shape"
         self.drawing.shape = kind
+        self.gesture.palm_eraser = self._effective_palm_eraser_enabled()
         self._sync_controls_from_drawing()
         self.statusBar().showMessage(f"Şekil seçildi: {dict(SHAPE_PRESETS).get(kind, kind)}")
         self._close_all_popovers()
@@ -6095,7 +6561,7 @@ class MainWindow(QMainWindow):
         self._set_guide_scale(self.board.guide_scale + delta)
 
     def _open_dock_popover(self, name: str):
-        if self._dock_collapsed or name not in self._popovers:
+        if name not in self._popovers or (self._dock_collapsed and name != "lesson_timer"):
             return
         self._popover_close_timer.stop()
         for k, pop in self._popovers.items():
@@ -6105,16 +6571,20 @@ class MainWindow(QMainWindow):
         pop = self._popovers[name]
         if name == "thickness":
             self._sync_dock_thickness_controls()
+        elif name == "lesson_timer":
+            self._sync_lesson_timer_popover_controls()
         pop.adjustSize()
         self._position_active_popover()
         pop.show()
         pop.raise_()
         if name == "thickness":
             self._sync_dock_thickness_controls()
-        if name in ("thickness", "color"):
+        if name in ("thickness", "color", "lesson_timer"):
             self._sync_outside_click_filter()
         if hasattr(self, "air_cursor_overlay") and self.air_cursor_overlay.isVisible():
             self.air_cursor_overlay.raise_()
+        if hasattr(self, "update_banner") and self.update_banner.isVisible():
+            self._position_update_banner()
 
     def _toggle_dock_popover(self, name: str):
         if self._active_popover_name == name and self._popovers[name].isVisible():
@@ -6161,17 +6631,21 @@ class MainWindow(QMainWindow):
             return
         pop = self._popovers[name]
         trig = self._popover_triggers[name]
+        in_header = hasattr(self, "header_bar") and self.header_bar.isAncestorOf(trig)
         in_top_bar = hasattr(self, "top_tools_bar") and self.top_tools_bar.isAncestorOf(trig)
-        if not in_top_bar and not self.ders_bar.isVisible():
+        if not in_header and not in_top_bar and not self.ders_bar.isVisible():
             return
         if in_top_bar and not self.top_tools_bar.isVisible():
             return
         w = max(320, self._root.width())
         h = max(240, self._root.height())
-        top_y = (self.header_bar.height() if self.header_bar.isVisible() else 0) + 8
+        top_y = (self.header_bar.height() if self.header_bar.isVisible() else 0) + 4
         pw, ph = pop.sizeHint().width(), pop.sizeHint().height()
         t_pos = trig.mapTo(self._root, QPoint(0, 0))
-        if in_top_bar:
+        if in_header:
+            px = t_pos.x() + trig.width() // 2 - pw // 2
+            py = self.header_bar.geometry().bottom() + 4
+        elif in_top_bar:
             px = t_pos.x() + trig.width() // 2 - pw // 2
             py = self.top_tools_bar.geometry().bottom() + 2
         elif self.ders_bar.orientation == "vertical":
@@ -6233,7 +6707,7 @@ class MainWindow(QMainWindow):
     def _sync_outside_click_filter(self):
         drawer_open = bool(hasattr(self, "settings_drawer") and self.settings_drawer.isVisible())
         pop_open = bool(
-            self._active_popover_name in ("thickness", "color")
+            self._active_popover_name in ("thickness", "color", "lesson_timer")
             and self._active_popover_name in getattr(self, "_popovers", {})
             and self._popovers[self._active_popover_name].isVisible()
         )
@@ -6250,7 +6724,7 @@ class MainWindow(QMainWindow):
                     if obj is self.board or self.board.isAncestorOf(obj):
                         event.accept()
                         return True
-            if self._active_popover_name in ("thickness", "color") and self._active_popover_name in self._popovers:
+            if self._active_popover_name in ("thickness", "color", "lesson_timer") and self._active_popover_name in self._popovers:
                 tpop = self._popovers[self._active_popover_name]
                 ttrig = self._popover_triggers.get(self._active_popover_name)
                 if tpop.isVisible():
@@ -6260,16 +6734,16 @@ class MainWindow(QMainWindow):
                         self._close_all_popovers()
         if etype == QEvent.Type.Enter:
             for name, trig in self._popover_triggers.items():
-                if name != "thickness" and obj is trig:
+                if name not in ("thickness", "lesson_timer") and obj is trig:
                     self._open_dock_popover(name)
                     break
             for name, pop in self._popovers.items():
-                if name != "thickness" and obj is pop:
+                if name not in ("thickness", "lesson_timer") and obj is pop:
                     self._popover_close_timer.stop()
                     break
         elif etype == QEvent.Type.Leave:
-            hover_trigs = [t for n, t in self._popover_triggers.items() if n != "thickness"]
-            hover_pops = [p for n, p in self._popovers.items() if n != "thickness"]
+            hover_trigs = [t for n, t in self._popover_triggers.items() if n not in ("thickness", "lesson_timer")]
+            hover_pops = [p for n, p in self._popovers.items() if n not in ("thickness", "lesson_timer")]
             if obj in hover_trigs or obj in hover_pops:
                 self._popover_close_timer.start()
         return super().eventFilter(obj, event)
@@ -6417,6 +6891,9 @@ class MainWindow(QMainWindow):
             tb_y = top_y + 2
             self.top_tools_bar.setGeometry(tb_x, tb_y, tb_w, tb_h)
             self.top_tools_bar.raise_()
+            if hasattr(self, "equation_panel") and self.equation_panel.isVisible():
+                self._position_equation_panel()
+                self.equation_panel.raise_()
 
         # Position draggable floating dock respecting user's chosen edge/orientation
         bottom_clear = 16
@@ -6434,8 +6911,18 @@ class MainWindow(QMainWindow):
                 if self.ders_bar.dock_edge == "right":
                     right_clear = dock_w + 24
             else:
-                hint_w = self.ders_bar.sizeHint().width()
-                dock_w = min(w - 28, max(440 if not show_labels else 620, hint_w + 8))
+                for _dw in (
+                    getattr(self, "_dock_color_box", None),
+                    getattr(self, "_dock_left_island", None),
+                    getattr(self, "_dock_right_island", None),
+                    self.ders_bar,
+                ):
+                    if _dw is not None:
+                        if _dw.layout() is not None:
+                            _dw.layout().activate()
+                        _dw.updateGeometry()
+                hint_w = max(self.ders_bar.sizeHint().width(), self.ders_bar.minimumSizeHint().width())
+                dock_w = min(w - 28, max(440 if not show_labels else 620, hint_w + 18))
                 dock_h = 64 if show_labels else 52
                 if self.ders_bar.dock_edge == "top":
                     dock_x = max(14, (w - dock_w) // 2)
@@ -6468,7 +6955,7 @@ class MainWindow(QMainWindow):
             pb_h = self.page_bar.height()
             pb_x = 16
             pb_y = max(top_y + 8, h - pb_h - 16)
-            if getattr(self, "_workspace_mode", "work") == "work":
+            if getattr(self, "_workspace_mode", "work") in ("work", "free"):
                 self.page_bar.setGeometry(pb_x, pb_y, pb_w, pb_h)
                 self.page_bar.show()
                 self.page_bar.raise_()
@@ -6546,6 +7033,8 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "air_cursor_overlay") and self.air_cursor_overlay.isVisible():
             self.air_cursor_overlay.raise_()
+        if hasattr(self, "update_banner") and self.update_banner.isVisible():
+            self._position_update_banner()
 
     def _settings_drawer_toggled(self, checked: bool):
         self.settings_drawer.setVisible(checked)
@@ -6562,6 +7051,7 @@ class MainWindow(QMainWindow):
         if tool_name != "laser" and hasattr(self.board, "clear_laser"):
             self.board.clear_laser()
         self.drawing.tool = tool_name
+        self.gesture.palm_eraser = self._effective_palm_eraser_enabled()
         if tool_name == "shape" and self.layout_mode == "odak":
             self.toolbar.open_panel = "shape"
             self.toolbar._rebuild()
@@ -6579,9 +7069,41 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(labels.get(tool_name, ""))
         self.board.update()
 
+    def _effective_palm_eraser_enabled(self) -> bool:
+        if hasattr(self, "palm_eraser_check") and not bool(self.palm_eraser_check.isChecked()):
+            return False
+        if self.drawing.tool in ("select", "shape"):
+            return False
+        if getattr(self, "_two_hand_zoom", None) is not None and self._two_hand_zoom.active:
+            return False
+        if getattr(self, "_shape_zoom_active", False):
+            return False
+        return True
+
+    def _finish_stroke_selection(self):
+        if hasattr(self, "board"):
+            self.board._selection_style_open = False
+        if hasattr(self.drawing, "clear_selection"):
+            self.drawing.clear_selection()
+        self.board.update()
+
+    def _on_board_selection_styled(self):
+        if hasattr(self, "page_manager"):
+            self.page_manager.snapshot_from(self.drawing, self.board)
+        self.board.update()
+
+    def _get_air_selection_action_btn(self, action_name: str) -> QPushButton:
+        btn = self._air_sel_action_btns.get(action_name)
+        if btn is None:
+            btn = QPushButton(action_name, self)
+            btn.hide()
+            btn.clicked.connect(lambda _=False, act=action_name: self.board._apply_selection_style_action(act))
+            self._air_sel_action_btns[action_name] = btn
+        return btn
+
     def _delete_selected_strokes(self):
         fw = self.focusWidget()
-        if fw is not None and hasattr(self, "equation_panel") and self.equation_panel.isAncestorOf(fw):
+        if isinstance(fw, (QLineEdit, QAbstractSpinBox, QTextEdit)) and fw.isVisible():
             return
         if self.board.bg_image is not None and self.board.bg_image_selected:
             self._clear_bg_image()
@@ -6589,12 +7111,23 @@ class MainWindow(QMainWindow):
             return
         if not getattr(self.drawing, "selected_uids", None):
             return
+        self.board._selection_style_open = False
         removed = self.drawing.delete_selected()
         if removed:
+            self.page_manager.snapshot_from(self.drawing, self.board)
+            if hasattr(self, "equation_panel"):
+                self.equation_panel.sync_from_strokes(self.drawing.strokes)
             self.statusBar().showMessage(f"{removed} çizim silindi.")
             self.board.update()
 
     def _select_preset_color(self, hex_color: str):
+        if self.drawing.tool == "select" and getattr(self.drawing, "selected_uids", None):
+            self.drawing.color = hex_color
+            if self.drawing.restyle_selected(color=hex_color):
+                self.page_manager.snapshot_from(self.drawing, self.board)
+            self._sync_controls_from_drawing()
+            self.board.update()
+            return
         self.drawing.finish()
         if getattr(self.board, "bg_image_selected", False):
             self.board.set_background_image_selected(False)
@@ -7098,6 +7631,135 @@ class MainWindow(QMainWindow):
         if hasattr(self, "bottom_reach_prompt_card"):
             self.bottom_reach_prompt_card.hide()
 
+    def _position_clear_confirm_card(self):
+        if not hasattr(self, "clear_confirm_card") or not hasattr(self, "_root"):
+            return
+        w = max(320, self._root.width())
+        h = max(240, self._root.height())
+        self.clear_confirm_card.adjustSize()
+        cw = self.clear_confirm_card.sizeHint().width()
+        ch = self.clear_confirm_card.sizeHint().height()
+        ox = max(12, (w - cw) // 2)
+        if hasattr(self, "top_tools_bar") and self.top_tools_bar.isVisible():
+            oy = self.top_tools_bar.y() + self.top_tools_bar.height() + 14
+        elif hasattr(self, "header_bar") and self.header_bar.isVisible():
+            oy = self.header_bar.height() + 14
+        else:
+            oy = 16
+        oy = max(12, min(oy, max(12, h - ch - 14)))
+        self.clear_confirm_card.setGeometry(ox, oy, cw, ch)
+        if self.clear_confirm_card.isVisible():
+            self.clear_confirm_card.raise_()
+
+    def _show_clear_confirm_card(self):
+        if not hasattr(self, "clear_confirm_card"):
+            return
+        if self.clear_confirm_card.isVisible():
+            return
+        self._close_all_popovers()
+        self._position_clear_confirm_card()
+        self.clear_confirm_card.show()
+        self.clear_confirm_card.raise_()
+        if hasattr(self, "_clear_confirm_timer"):
+            self._clear_confirm_timer.start(6000)
+
+    def _confirm_double_open_clear(self):
+        if hasattr(self, "_clear_confirm_timer"):
+            self._clear_confirm_timer.stop()
+        if hasattr(self, "clear_confirm_card"):
+            self.clear_confirm_card.hide()
+        self._clear()
+        self.statusBar().showMessage("Tahta temizlendi (Geri Al / Ctrl+Z ile döndürebilirsin)")
+
+    def _cancel_double_open_clear(self):
+        if hasattr(self, "_clear_confirm_timer"):
+            self._clear_confirm_timer.stop()
+        if hasattr(self, "clear_confirm_card"):
+            self.clear_confirm_card.hide()
+
+    def _position_update_banner(self):
+        if not hasattr(self, "update_banner") or not hasattr(self, "_root"):
+            return
+        w = max(320, self._root.width())
+        h = max(240, self._root.height())
+        self.update_banner.adjustSize()
+        uw = self.update_banner.sizeHint().width()
+        uh = self.update_banner.sizeHint().height()
+        if hasattr(self, "top_tools_bar") and self.top_tools_bar.isVisible():
+            oy = self.top_tools_bar.y() + self.top_tools_bar.height() + 10
+        elif hasattr(self, "header_bar") and self.header_bar.isVisible():
+            oy = self.header_bar.height() + 10
+        else:
+            oy = 14
+        right_edge = w - 16
+        if hasattr(self, "settings_drawer") and self.settings_drawer.isVisible():
+            right_edge = min(right_edge, self.settings_drawer.x() - 12)
+        ox = max(12, right_edge - uw)
+        oy = max(12, min(oy, max(12, h - uh - 14)))
+        self.update_banner.setGeometry(ox, oy, uw, uh)
+        if self.update_banner.isVisible():
+            self.update_banner.raise_()
+
+    def _start_auto_update_check(self):
+        if getattr(self, "closing", False):
+            return
+        self._start_update_check(manual=False)
+
+    def _check_for_updates_manual(self):
+        self._start_update_check(manual=True)
+
+    def _start_update_check(self, *, manual: bool):
+        if getattr(self, "closing", False):
+            return
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        if manual:
+            if hasattr(self, "check_updates_btn"):
+                self.check_updates_btn.setEnabled(False)
+            self.statusBar().showMessage("Güncellemeler kontrol ediliyor…")
+        worker = UpdateCheckWorker(manual=manual, parent=self)
+        worker.finished_check.connect(self._on_update_check_finished)
+        worker.finished.connect(self._on_update_worker_finished)
+        self._update_worker = worker
+        worker.start()
+
+    def _on_update_worker_finished(self):
+        worker = self._update_worker
+        self._update_worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_update_check_finished(self, info: UpdateInfo | None, manual: bool):
+        if hasattr(self, "check_updates_btn"):
+            self.check_updates_btn.setEnabled(True)
+        if getattr(self, "closing", False):
+            return
+        if info is not None:
+            if manual or info.tag != self._dismissed_update_version:
+                self._show_update_banner(info)
+        elif manual:
+            self.statusBar().showMessage(f"GeoAir Studio güncel (v{APP_VERSION}).")
+
+    def _show_update_banner(self, info: UpdateInfo):
+        self._update_info = info
+        if hasattr(self, "update_banner_label"):
+            self.update_banner_label.setText(f"Yeni sürüm hazır: {info.tag}")
+        if hasattr(self, "update_banner"):
+            self._position_update_banner()
+            self.update_banner.show()
+            self.update_banner.raise_()
+
+    def _open_update_download(self):
+        if self._update_info is not None and self._update_info.url:
+            QDesktopServices.openUrl(QUrl(self._update_info.url))
+
+    def _dismiss_update_banner(self):
+        if self._update_info is not None:
+            self._dismissed_update_version = self._update_info.tag
+            self._save_user_settings()
+        if hasattr(self, "update_banner"):
+            self.update_banner.hide()
+
     def _sync_onboarding_card_visibility(self):
         if not hasattr(self, "onboarding_card"):
             return
@@ -7119,41 +7781,6 @@ class MainWindow(QMainWindow):
         self.board.show_onboarding_hint = False
         if hasattr(self, "onboarding_card"):
             self.onboarding_card.hide()
-
-        # One-time gentle camera-mode prompt card for bottom-reach crop
-        self.bottom_reach_prompt_card = _AeroGlassFrame(self._root, radius=16.0, glass_provider=self._glass_state)
-        self.bottom_reach_prompt_card.setObjectName("OnboardingCard")
-        self.bottom_reach_prompt_card.setMaximumWidth(420)
-        self._glass_panels.append(self.bottom_reach_prompt_card)
-        br_lay = QVBoxLayout(self.bottom_reach_prompt_card)
-        br_lay.setContentsMargins(16, 14, 16, 14)
-        br_lay.setSpacing(8)
-        br_title = QLabel("Ekranın Altında Kolay Yazım Açık")
-        br_title.setObjectName("OnboardingTitle")
-        br_title.setWordWrap(True)
-        br_desc = QLabel(
-            "Ekranın en altına rahatça yazabilmen için kamera görüntüsü hafifçe yukarı odaklandı. "
-            "İstersen Ayarlar'dan kapatabilirsin."
-        )
-        br_desc.setObjectName("OnboardingSubtitle")
-        br_desc.setWordWrap(True)
-        br_btns = QHBoxLayout()
-        br_btns.setSpacing(8)
-        br_btns.addStretch(1)
-        self.bottom_reach_prompt_no_btn = QPushButton("Kırpmayı Kapat")
-        self.bottom_reach_prompt_no_btn.setObjectName("OnboardingSecondaryBtn")
-        self.bottom_reach_prompt_no_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.bottom_reach_prompt_no_btn.clicked.connect(self._dismiss_bottom_reach_prompt)
-        self.bottom_reach_prompt_yes_btn = QPushButton("Tamam")
-        self.bottom_reach_prompt_yes_btn.setObjectName("OnboardingPrimaryBtn")
-        self.bottom_reach_prompt_yes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.bottom_reach_prompt_yes_btn.clicked.connect(self._accept_bottom_reach_prompt)
-        self.bottom_reach_prompt_no_btn.hide()
-        br_btns.addWidget(self.bottom_reach_prompt_yes_btn)
-        br_lay.addWidget(br_title)
-        br_lay.addWidget(br_desc)
-        br_lay.addLayout(br_btns)
-        self.bottom_reach_prompt_card.hide()
 
     def _onboarding_primary_clicked(self):
         self._dismiss_onboarding_card()
@@ -7209,7 +7836,7 @@ class MainWindow(QMainWindow):
         self.session = self.pipeline_factory(CameraEngine(device, requested), self.profile.tracking_width,
                                              self.model_path, self.metrics)
         if hasattr(self.session, "set_dominant_hand"):
-            self.session.set_dominant_hand(self.dominant_hand, mirror_handedness=self.gesture.mirror)
+            self.session.set_dominant_hand(self.dominant_hand, mirror_handedness=False)
         if hasattr(self.session, "set_tracking_mode"):
             self.session.set_tracking_mode(self.gesture.mode)
         self.session.start()
@@ -7250,6 +7877,7 @@ class MainWindow(QMainWindow):
         self.size_select.setCurrentIndex(CAMERA_SIZES.index(self.profile.camera_size))
         self.size_select.blockSignals(False)
         self.display_timer.setInterval(round(1000 / self.profile.display_fps))
+        self._sync_camera_quality_buttons()
         self._save_user_settings()
         self._configuration_changed()
 
@@ -7294,6 +7922,17 @@ class MainWindow(QMainWindow):
     def _position_equation_panel(self):
         pw = self.equation_panel.width()
         y = 54 if self.layout_mode == "odak" else 14
+        if (
+            hasattr(self, "top_tools_bar")
+            and self.top_tools_bar.isVisible()
+            and hasattr(self, "board")
+            and hasattr(self, "_root")
+        ):
+            tb_bottom_board = self.board.mapFrom(
+                self._root,
+                QPoint(0, self.top_tools_bar.y() + self.top_tools_bar.height()),
+            ).y()
+            y = max(y, tb_bottom_board + 8)
         max_h = max(240, self.board.height() - y - 16)
         ph = min(self.equation_panel.sizeHint().height(), max_h)
         x = max(12, self.board.width() - pw - 16)
@@ -7315,9 +7954,13 @@ class MainWindow(QMainWindow):
         self._roi_anchor = None
         self._roi_hand_active = False
         self.board.roi_rect = None
+        if hasattr(self, "equation_panel"):
+            self.equation_panel.set_roi_active(self.roi_mode)
         if self.roi_mode:
             if not self.equation_panel.isVisible():
                 self._toggle_equation_panel()
+            if self.equation_panel.keypad_toggle_btn.isChecked():
+                self.equation_panel.keypad_toggle_btn.setChecked(False)
             self.equation_panel.set_status("Tahtadaki denklemin etrafına fare veya el ile kutu çizin.")
             self.statusBar().showMessage("OCR Alan Seçimi aktif: denklemin etrafına kutu çizin.")
         else:
@@ -7327,6 +7970,25 @@ class MainWindow(QMainWindow):
     def _ensure_axes_guide(self):
         idx = GUIDE_ORDER.index("axes")
         self.guide_select.setCurrentIndex(idx)
+
+    def _toggle_axes_guide(self):
+        if self.board.guide == "axes":
+            target = getattr(self, "_prev_guide_before_axes", "none")
+            if target == "axes" or target not in GUIDE_ORDER:
+                target = "none"
+            self.guide_select.setCurrentIndex(GUIDE_ORDER.index(target))
+        else:
+            self._prev_guide_before_axes = self.board.guide
+            self.guide_select.setCurrentIndex(GUIDE_ORDER.index("axes"))
+
+    def _on_keypoints_toggled(self, checked: bool):
+        self._resample_plotted_graphs()
+        self.board.update()
+        self.statusBar().showMessage(
+            "Grafik kök / tepe noktaları gösteriliyor."
+            if checked
+            else "Grafik kök / tepe noktaları gizlendi."
+        )
 
     def _run_roi_ocr(self, roi_rect: tuple[float, float, float, float]):
         if self.closing:
@@ -7339,7 +8001,7 @@ class MainWindow(QMainWindow):
         if roi_kind == "graph_only":
             msg = (
                 "Bu alan yalnızca çizilmiş grafik içeriyor; lütfen tahtaya elle yazdığın "
-                "denklemi seç (grafikten denklem bulma V0.5'te eklenecek)."
+                "denklemi seç."
             )
             if not self.equation_panel.isVisible():
                 self._toggle_equation_panel()
@@ -7533,6 +8195,8 @@ class MainWindow(QMainWindow):
     def _handle_drawing_event(self, event: PenEvent):
         if event.kind == "begin":
             self._dismiss_onboarding_card()
+            if hasattr(self, "settings_drawer") and self.settings_drawer.isVisible():
+                self.settings_toggle.setChecked(False)
         self._palm_erasing_now = bool(event.eraser and event.kind in ("begin", "point"))
         self.board.palm_erasing = self._palm_erasing_now
         palm_r = self._palm_eraser_radius()
@@ -7552,6 +8216,13 @@ class MainWindow(QMainWindow):
             return
         else:
             limit = self.drawing.handle(event, self.gesture.thresholds[0])
+            if (
+                event.kind == "end"
+                and getattr(self.drawing, "selected_uids", None)
+                and hasattr(self, "board")
+                and self.board.isVisible()
+            ):
+                self.board.setFocus()
         if limit is None:
             return
         if limit == "stroke_limit":
@@ -7587,6 +8258,8 @@ class MainWindow(QMainWindow):
                 self._roi_anchor = None
                 self.board.roi_rect = None
                 self.roi_mode = self.board.roi_mode = False
+                if hasattr(self, "equation_panel"):
+                    self.equation_panel.set_roi_active(False)
                 self._run_roi_ocr(rect)
                 self.board.update()
             return
@@ -7633,11 +8306,7 @@ class MainWindow(QMainWindow):
         window = Fit.inside(BOARD_SIZE, (bw, bh))
         wx = window.x + (board_point[0] / BOARD_SIZE[0]) * window.width
         wy = window.y + (board_point[1] / BOARD_SIZE[1]) * window.height
-        pt = self.board.mapTo(self._root, QPoint(round(wx), round(wy)))
-        # Allow reaching top header pills when finger moves to the very top edge of the board
-        if board_point[1] <= 26.0 and self.header_bar.isVisible():
-            return QPoint(pt.x(), max(6, self.header_bar.height() // 2))
-        return pt
+        return self.board.mapTo(self._root, QPoint(round(wx), round(wy)))
 
     def _find_button_near(self, container: QWidget, root_pt: QPoint) -> QAbstractButton | None:
         if isinstance(container, QAbstractButton):
@@ -7659,27 +8328,68 @@ class MainWindow(QMainWindow):
         root_pt = self._board_to_root(board_point)
         if root_pt is None:
             return None, False, None
+        # 1. Floating clear-confirmation capsule (front-most, +8 px expanded hit-box on buttons)
+        if hasattr(self, "clear_confirm_card") and self.clear_confirm_card.isVisible():
+            cc = self.clear_confirm_card
+            for cbtn in (self.clear_confirm_ok_btn, self.clear_confirm_cancel_btn):
+                if cbtn.isVisible() and cbtn.isEnabled():
+                    b_orig = cbtn.mapTo(self._root, QPoint(0, 0))
+                    b_rect = QRectF(b_orig.x() - 8, b_orig.y() - 8, cbtn.width() + 16, cbtn.height() + 16)
+                    if b_rect.contains(QPointF(root_pt)):
+                        return cbtn, True, root_pt
+            cc_orig = cc.mapTo(self._root, QPoint(0, 0)) if cc.parentWidget() is not self._root else cc.pos()
+            if QRectF(cc_orig.x() - 4, cc_orig.y() - 4, cc.width() + 8, cc.height() + 8).contains(QPointF(root_pt)):
+                return None, True, root_pt
+        # 2. Board-painted bg_image action capsule ("✓ Tamam, Üzerine Yaz" / "✕ Resmi Kaldır", +8 px hit-box)
+        if (
+            board_point is not None
+            and hasattr(self, "board")
+            and self.board.bg_image_selected
+            and self.board.bg_image is not None
+        ):
+            bg_pt = QPointF(board_point[0], board_point[1])
+            for act_name, act_rect in self.board._bg_action_rects().items():
+                if act_rect.adjusted(-8.0, -8.0, 8.0, 8.0).contains(bg_pt):
+                    proxy = self._air_bg_done_btn if act_name == "done" else self._air_bg_clear_btn
+                    return proxy, True, root_pt
+        # 2b. Board-painted stroke selection action capsule ("✓ Tamam" · "🎨 Stil" · "✕ Sil" + mini style strip, +8 px hit-box)
+        if (
+            board_point is not None
+            and hasattr(self, "board")
+            and getattr(self.drawing, "selected_uids", None)
+        ):
+            sel_act = self.board._hit_selection_action(board_point, pad=8.0)
+            if sel_act is not None:
+                if sel_act == "done":
+                    proxy = self._air_sel_done_btn
+                elif sel_act == "delete":
+                    proxy = self._air_sel_delete_btn
+                else:
+                    proxy = self._get_air_selection_action_btn(sel_act)
+                return proxy, True, root_pt
         containers: list[QWidget] = []
         # Check front-to-back in z-order
-        if self._active_popover_name:
+        if self._active_popover_name and self._active_popover_name != "lesson_timer":
             pop = self._popovers.get(self._active_popover_name)
             if pop is not None and pop.isVisible():
                 containers.append(pop)
-        drawing_busy = bool(getattr(self.drawing, "has_active", False))
+        for pop_key in ("env", "guide", "media", "export"):
+            pop = self._popovers.get(pop_key)
+            if pop is not None and pop.isVisible() and pop not in containers:
+                containers.append(pop)
+        for pop_attr in ("env_pop", "guide_pop", "media_pop", "export_pop"):
+            pop = getattr(self, pop_attr, None)
+            if pop is not None and pop.isVisible() and pop not in containers:
+                containers.append(pop)
+        # Floating top tools island, f(x) panel, bottom drawing dock & page controls respond to air-dwell;
+        # header_bar, settings_drawer, onboarding_card and fullscreen_fab stay mouse-only.
         dock_names = (
-            ("onboarding_card", "settings_drawer", "dock_restore_btn", "page_drawer", "header_bar")
-            if drawing_busy
-            else (
-                "onboarding_card",
-                "settings_drawer",
-                "top_tools_bar",
-                "ders_bar",
-                "dock_restore_btn",
-                "page_bar",
-                "page_drawer",
-                "fullscreen_fab",
-                "header_bar",
-            )
+            "equation_panel",
+            "top_tools_bar",
+            "ders_bar",
+            "dock_restore_btn",
+            "page_bar",
+            "page_drawer",
         )
         for name in dock_names:
             w = getattr(self, name, None)
@@ -7717,11 +8427,46 @@ class MainWindow(QMainWindow):
         if hasattr(self, "air_cursor_overlay"):
             self.air_cursor_overlay.set_state(None)
 
+    @staticmethod
+    def _slider_value_from_x(slider: QSlider, local_x: float) -> int:
+        if hasattr(slider, "_value_from_x") and callable(slider._value_from_x):
+            return int(slider._value_from_x(float(local_x)))
+        lo = int(slider.minimum())
+        hi = int(slider.maximum())
+        w = max(1.0, float(slider.width()))
+        frac = max(0.0, min(1.0, float(local_x) / w))
+        return lo + int(round(frac * (hi - lo)))
+
+    def _air_slider_candidates(self) -> list[QSlider]:
+        sliders: list[QSlider] = []
+        for sl_attr in ("dock_width_slider", "dock_thickness_slider", "eraser_size_slider"):
+            sl = getattr(self, sl_attr, None)
+            if sl is not None and sl.isVisible():
+                sliders.append(sl)
+        eq = getattr(self, "equation_panel", None)
+        if eq is not None and eq.isVisible():
+            for sl in eq.findChildren(QSlider):
+                if sl.isVisible() and sl not in sliders:
+                    sliders.append(sl)
+        return sliders
+
     def _reset_gesture(self, discard_inflight: bool = True):
         self.gesture.reset()
         if not self._pointer_active:
             self.drawing.finish()
         self._toolbar_captured = False
+        self._air_drag_slider = None
+        if getattr(self, "_air_bg_dragging", False):
+            self._air_bg_dragging = False
+            if hasattr(self, "board"):
+                self.board.end_bg_drag()
+        if getattr(self, "_shape_zoom_active", False):
+            self.drawing.commit_selection_transform()
+            self._shape_zoom_active = False
+            self._shape_zoom_scale = 1.0
+            self._shape_zoom_angle = 0.0
+            if hasattr(self, "board"):
+                self.board.two_hand_zoom_text = ""
         self._roi_hand_active = False
         self.toolbar.clear_hover()
         self._clear_air_dock_hover()
@@ -7740,6 +8485,58 @@ class MainWindow(QMainWindow):
         self.board.cursor = self.board.raw_cursor = self.board.observation = None
         self.board.update()
 
+    def _handle_air_bg_image_event(self, event: PenEvent) -> bool:
+        """Handle air-gesture selection, drag, resize and action pills for background images."""
+        if event.eraser:
+            return False
+        if event.kind == "begin":
+            if event.point is None:
+                return False
+            if self.board.bg_image_selected:
+                bg_act = self.board._hit_bg_action(event.point, pad=8.0)
+                if bg_act == "done":
+                    self.board.set_background_image_selected(False)
+                    self._toolbar_captured = True
+                    return True
+                if bg_act == "clear":
+                    self._clear_bg_image()
+                    self._toolbar_captured = True
+                    return True
+                if self.drawing.tool == "select" and self.board.begin_bg_drag(event.point):
+                    if hasattr(self.drawing, "clear_selection"):
+                        self.drawing.clear_selection()
+                    self._air_bg_dragging = True
+                    self._toolbar_captured = True
+                    return True
+                self.board.set_background_image_selected(False)
+                return False
+            if (
+                self.drawing.tool == "select"
+                and self.board.bg_image is not None
+                and self.board.bg_image_rect is not None
+                and self.board.begin_bg_drag(event.point)
+            ):
+                if hasattr(self.drawing, "clear_selection"):
+                    self.drawing.clear_selection()
+                self._air_bg_dragging = True
+                self._toolbar_captured = True
+                return True
+            return False
+        if event.kind == "point":
+            if self._air_bg_dragging:
+                if event.point is not None:
+                    self.board.update_bg_drag(event.point)
+                return True
+            return False
+        if event.kind == "end":
+            if self._air_bg_dragging:
+                self._air_bg_dragging = False
+                self._toolbar_captured = False
+                self.board.end_bg_drag()
+                return True
+            return False
+        return False
+
     def _build_settings_payload(self) -> dict:
         return {
             "pinch_start": round(self.pinch_start_spin.value(), 3),
@@ -7750,6 +8547,8 @@ class MainWindow(QMainWindow):
             "active_margin": round(self.active_margin_spin.value(), 3),
             "z_weight": round(self.z_weight_spin.value(), 3),
             "palm_eraser": bool(self.palm_eraser_check.isChecked()),
+            "double_open_clear": bool(self.double_open_clear_check.isChecked()),
+            "dismissed_update_version": sanitize_dismissed_update_version(getattr(self, "_dismissed_update_version", DEFAULT_DISMISSED_UPDATE_VERSION)),
             "mirror": bool(self.mirror.isChecked()),
             "gesture_mode": self.gesture.mode,
             "dominant_hand": self.dominant_hand,
@@ -7770,12 +8569,14 @@ class MainWindow(QMainWindow):
             "aero_glass": bool(getattr(self, "aero_glass", DEFAULT_AERO_GLASS)),
             "bottom_reach_crop": bool(self.bottom_reach_crop_check.isChecked()),
             "bottom_reach_prompt_seen": bool(getattr(self, "_bottom_reach_prompt_seen", DEFAULT_BOTTOM_REACH_PROMPT_SEEN)),
+            "camera_bg_mode": sanitize_camera_bg_mode(getattr(self, "_camera_bg_mode", DEFAULT_CAMERA_BG_MODE)),
             "live_status_dismissed": bool(self.board.live_status_dismissed),
             "record_mic": bool(getattr(self, "_record_mic_enabled", False)),
             "record_quality": sanitize_record_quality(getattr(self, "_record_quality", None)),
             "record_clean_audio": bool(getattr(self, "_record_clean_audio", True)),
             "record_mic_device": sanitize_record_mic_device(getattr(self, "_record_mic_device", "")),
             "record_keep_mp3": bool(getattr(self, "_record_keep_mp3", False)),
+            "record_include_ui": bool(getattr(self, "_record_include_ui", False)),
             "custom_preset": dict(getattr(self, "_custom_preset", self._snapshot_custom_preset())),
             "profile": self.profile.name,
             "camera_index": (self.camera_select.currentData().index if self.camera_select.currentData() is not None else self._saved_camera_index),
@@ -7854,14 +8655,15 @@ class MainWindow(QMainWindow):
         self.gesture.pinch_end = end_val
         self.gesture.mirror = self.board.mirror = self.mirror.isChecked()
         if self.session is not None and hasattr(self.session, "set_dominant_hand"):
-            self.session.set_dominant_hand(self.dominant_hand, mirror_handedness=self.gesture.mirror)
+            self.session.set_dominant_hand(self.dominant_hand, mirror_handedness=False)
         self.gesture.sensitivity = self.sensitivity.value()
         self.gesture.filter.min_cutoff = self.cutoff.value()
         self.gesture.filter.beta = self.beta.value()
         self.gesture.active_margin = self.active_margin_spin.value()
         self.board.active_margin = self.gesture.active_margin
         self.gesture.z_weight = self.z_weight_spin.value()
-        self.gesture.palm_eraser = bool(self.palm_eraser_check.isChecked())
+        self.gesture.palm_eraser = self._effective_palm_eraser_enabled()
+        self.gesture.double_open_clear = bool(self.double_open_clear_check.isChecked())
         self.gesture.bottom_reach_crop = bool(self.bottom_reach_crop_check.isChecked())
         self.board.bottom_reach_crop = self.gesture.bottom_reach_crop
         self.board.update()
@@ -7869,7 +8671,12 @@ class MainWindow(QMainWindow):
         if (
             not getattr(self, "_applying_preset", False)
             and not getattr(self, "_loading_settings", False)
-            and sender_widget not in (self.mirror, self.palm_eraser_check, self.bottom_reach_crop_check)
+            and sender_widget not in (
+                self.mirror,
+                self.palm_eraser_check,
+                self.double_open_clear_check,
+                self.bottom_reach_crop_check,
+            )
         ):
             self._custom_preset = self._snapshot_custom_preset()
         self._sync_simple_gesture_controls()
@@ -8134,6 +8941,12 @@ class MainWindow(QMainWindow):
                 btn.blockSignals(False)
         if hasattr(self, "_pop_env_hint"):
             self._pop_env_hint.setText(f"ℹ {BOARD_MODE_HINTS.get(self.board.board_mode, '')}")
+        if hasattr(self, "settings_uc_angles_check"):
+            is_uc_s = (self.board.guide == "unit_circle")
+            self.settings_uc_angles_check.setVisible(is_uc_s)
+            self.settings_uc_angles_check.blockSignals(True)
+            self.settings_uc_angles_check.setChecked(bool(self.board.show_unit_circle_angles))
+            self.settings_uc_angles_check.blockSignals(False)
         if hasattr(self, "_pop_uc_angles_check"):
             is_uc = (self.board.guide == "unit_circle")
             self._pop_uc_angles_check.setVisible(is_uc)
@@ -8148,6 +8961,91 @@ class MainWindow(QMainWindow):
                 btn.blockSignals(True)
                 btn.setChecked(self.board.guide == key)
                 btn.blockSignals(False)
+        self._sync_camera_bg_controls()
+        self._sync_camera_quality_buttons()
+        if hasattr(self, "equation_panel"):
+            self.equation_panel.set_axes_active(self.board.guide == "axes")
+
+    def _sync_camera_quality_buttons(self):
+        if not hasattr(self, "_pop_camera_quality_buttons"):
+            return
+        cur_profile = getattr(getattr(self, "profile", None), "name", DEFAULT_PROFILE)
+        for key, btn in self._pop_camera_quality_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == cur_profile)
+            btn.blockSignals(False)
+
+    def _select_camera_quality_profile(self, profile_key: str):
+        if not hasattr(self, "profile_select"):
+            return
+        idx = self.profile_select.findData(profile_key)
+        if idx < 0:
+            return
+        if self.profile_select.currentIndex() != idx:
+            self.profile_select.setCurrentIndex(idx)
+        else:
+            self._sync_camera_quality_buttons()
+        self.statusBar().showMessage(f"Kamera kalitesi: {PROFILE_LABELS.get(profile_key, profile_key)}")
+
+    def _sync_camera_bg_controls(self):
+        cur = sanitize_camera_bg_mode(getattr(self, "_camera_bg_mode", DEFAULT_CAMERA_BG_MODE))
+        if hasattr(self, "camera_bg_select"):
+            idx = self.camera_bg_select.findData(cur)
+            if idx >= 0:
+                self.camera_bg_select.blockSignals(True)
+                self.camera_bg_select.setCurrentIndex(idx)
+                self.camera_bg_select.blockSignals(False)
+        if hasattr(self, "_pop_camera_bg_buttons"):
+            for key, btn in self._pop_camera_bg_buttons.items():
+                btn.blockSignals(True)
+                btn.setChecked(key == cur)
+                btn.blockSignals(False)
+
+    def _camera_bg_combo_changed(self, *_):
+        if not hasattr(self, "camera_bg_select"):
+            return
+        mode = self.camera_bg_select.currentData()
+        if mode is not None:
+            self._set_camera_bg_mode(mode)
+
+    def _set_camera_bg_mode(self, mode: str):
+        norm = sanitize_camera_bg_mode(mode)
+        self._camera_bg_mode = norm
+        if hasattr(self, "board"):
+            self.board.set_camera_bg_mode(norm)
+        self._sync_camera_bg_controls()
+        self._sync_camera_quality_buttons()
+        if hasattr(self, "equation_panel"):
+            self.equation_panel.set_axes_active(self.board.guide == "axes")
+
+    def _sync_camera_quality_buttons(self):
+        if not hasattr(self, "_pop_camera_quality_buttons"):
+            return
+        cur_profile = getattr(getattr(self, "profile", None), "name", DEFAULT_PROFILE)
+        for key, btn in self._pop_camera_quality_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == cur_profile)
+            btn.blockSignals(False)
+
+    def _select_camera_quality_profile(self, profile_key: str):
+        if not hasattr(self, "profile_select"):
+            return
+        idx = self.profile_select.findData(profile_key)
+        if idx < 0:
+            return
+        if self.profile_select.currentIndex() != idx:
+            self.profile_select.setCurrentIndex(idx)
+        else:
+            self._sync_camera_quality_buttons()
+        self.statusBar().showMessage(f"Kamera kalitesi: {PROFILE_LABELS.get(profile_key, profile_key)}")
+        self._save_user_settings()
+        seg = getattr(getattr(self, "board", None), "segmenter", None)
+        if norm != "off" and seg is not None and not seg.available:
+            self.statusBar().showMessage(
+                "Kamera arka plan modeli bulunamadı; normal kamera görüntüsü gösteriliyor."
+            )
+        else:
+            self.statusBar().showMessage(f"Kamera arka planı: {CAMERA_BG_MODE_LABELS[norm]}")
 
     def _select_gesture_mode_btn(self, mode: str):
         idx = self.gesture_mode_select.findData(mode)
@@ -8167,7 +9065,7 @@ class MainWindow(QMainWindow):
             btn.setChecked(dh_mode == mode)
             btn.blockSignals(False)
         if self.session is not None and hasattr(self.session, "set_dominant_hand"):
-            self.session.set_dominant_hand(mode, mirror_handedness=self.gesture.mirror)
+            self.session.set_dominant_hand(mode, mirror_handedness=False)
         self._save_user_settings()
         self.statusBar().showMessage(f"Baskın El: {DOMINANT_HAND_LABELS[mode]}")
 
@@ -8313,7 +9211,62 @@ class MainWindow(QMainWindow):
 
     def _format_timer_mmss(self, seconds: int) -> str:
         s = max(0, int(seconds))
+        if s >= 3600:
+            hrs = s // 3600
+            rem = s % 3600
+            return f"{hrs}:{rem // 60:02d}:{rem % 60:02d}"
         return f"{s // 60:02d}:{s % 60:02d}"
+
+    def _format_lesson_mode_label(self, target_sec: int) -> str:
+        s = max(0, int(target_sec))
+        if s == 0:
+            return "∞"
+        if s % 60 == 0:
+            return f"{s // 60} dk"
+        if s < 60:
+            return f"{s} sn"
+        return self._format_timer_mmss(s)
+
+    def _sync_lesson_timer_popover_controls(self):
+        target = int(getattr(self, "_lesson_target_sec", 0))
+        if hasattr(self, "_lesson_timer_preset_buttons"):
+            for sec_val, btn in self._lesson_timer_preset_buttons.items():
+                btn.blockSignals(True)
+                btn.setChecked(sec_val == target)
+                btn.blockSignals(False)
+        if hasattr(self, "lesson_custom_min_spin") and hasattr(self, "lesson_custom_sec_spin"):
+            mins = min(180, target // 60)
+            secs = target % 60
+            self.lesson_custom_min_spin.blockSignals(True)
+            self.lesson_custom_min_spin.setValue(mins)
+            self.lesson_custom_min_spin.blockSignals(False)
+            self.lesson_custom_sec_spin.blockSignals(True)
+            self.lesson_custom_sec_spin.setValue(secs)
+            self.lesson_custom_sec_spin.blockSignals(False)
+
+    def _toggle_lesson_timer_popover(self):
+        self._toggle_dock_popover("lesson_timer")
+
+    def _apply_lesson_timer_target(self, target_sec: int, *, close_popover: bool = True):
+        self._lesson_qtimer.stop()
+        self._lesson_running = False
+        self._lesson_expired = False
+        self._lesson_target_sec = max(0, int(target_sec))
+        self._lesson_sec = self._lesson_target_sec
+        if self._lesson_target_sec in self._lesson_presets:
+            self._lesson_preset_idx = self._lesson_presets.index(self._lesson_target_sec)
+        if hasattr(self, "lesson_timer_mode_btn"):
+            self.lesson_timer_mode_btn.setText(self._format_lesson_mode_label(self._lesson_target_sec))
+        self._sync_lesson_timer_popover_controls()
+        self._update_lesson_timer_ui()
+        if close_popover:
+            self._close_all_popovers()
+
+    def _apply_custom_lesson_timer(self):
+        if not hasattr(self, "lesson_custom_min_spin") or not hasattr(self, "lesson_custom_sec_spin"):
+            return
+        total = int(self.lesson_custom_min_spin.value()) * 60 + int(self.lesson_custom_sec_spin.value())
+        self._apply_lesson_timer_target(total, close_popover=True)
 
     def _update_lesson_timer_ui(self, expired: bool = False):
         if not hasattr(self, "lesson_timer_btn"):
@@ -8344,35 +9297,32 @@ class MainWindow(QMainWindow):
             self._lesson_qtimer.stop()
             self._update_lesson_timer_ui()
             return
-        preset = self._lesson_presets[self._lesson_preset_idx]
-        if preset > 0 and self._lesson_sec <= 0:
-            self._lesson_sec = preset
+        target = int(getattr(self, "_lesson_target_sec", 0))
+        if target > 0 and self._lesson_sec <= 0:
+            self._lesson_sec = target
+        self._lesson_expired = False
         self._lesson_running = True
         self._lesson_qtimer.start()
         self._update_lesson_timer_ui()
 
     def _cycle_lesson_timer_preset(self):
-        self._lesson_qtimer.stop()
-        self._lesson_running = False
         self._lesson_preset_idx = (self._lesson_preset_idx + 1) % len(self._lesson_presets)
-        preset = self._lesson_presets[self._lesson_preset_idx]
-        self._lesson_sec = preset
-        labels = {0: "∞", 300: "5 dk", 600: "10 dk", 900: "15 dk"}
-        self.lesson_timer_mode_btn.setText(labels.get(preset, "∞"))
-        self._update_lesson_timer_ui()
+        self._apply_lesson_timer_target(self._lesson_presets[self._lesson_preset_idx], close_popover=False)
 
     def _reset_lesson_timer(self):
         self._lesson_qtimer.stop()
         self._lesson_running = False
-        self._lesson_sec = self._lesson_presets[self._lesson_preset_idx]
+        self._lesson_expired = False
+        self._lesson_sec = int(getattr(self, "_lesson_target_sec", 0))
         self._update_lesson_timer_ui()
 
     def _lesson_timer_tick(self):
-        preset = self._lesson_presets[self._lesson_preset_idx]
-        if preset > 0:
+        target = int(getattr(self, "_lesson_target_sec", 0))
+        if target > 0:
             self._lesson_sec = max(0, self._lesson_sec - 1)
             if self._lesson_sec == 0:
                 self._lesson_running = False
+                self._lesson_expired = True
                 self._lesson_qtimer.stop()
                 self._update_lesson_timer_ui(expired=True)
                 self.statusBar().showMessage("Ders zamanlayıcısı: Süre doldu!")
@@ -9179,6 +10129,8 @@ class MainWindow(QMainWindow):
         self.bg_opacity_slider.setValue(100)
         self.bg_opacity_slider.blockSignals(False)
         self.bg_opacity_label.setText("%100")
+        if hasattr(self, "page_manager"):
+            self.page_manager.snapshot_from(self.drawing, self.board)
         self.statusBar().showMessage("Arka plan resmi kaldırıldı.")
 
     def _clear_bg_image(self):
@@ -9676,41 +10628,116 @@ class MainWindow(QMainWindow):
                 continue
             if not self._pointer_active and not self.roi_mode:
                 img_zoom = self.board.bg_image is not None and self.board.bg_image_selected
-                can_zoom_target = img_zoom or (self.board.guide != "none")
+                shape_zoom = (not img_zoom) and bool(self.drawing.selected_uids)
+                can_zoom_target = img_zoom or shape_zoom or (self.board.guide != "none")
                 single_hand_drawing = bool(
                     self.drawing.active is not None
                     or self.drawing.has_active
                     or self.gesture.active
                     or self._palm_erasing_now
                 )
-                if not can_zoom_target or (single_hand_drawing and not self._two_hand_zoom.active):
+                has_selected_target = bool(
+                    img_zoom or (self.drawing.tool == "select" and self.drawing.selected_uids)
+                )
+                allow_two_hand_override = has_selected_target and bool(
+                    getattr(observation, "two_hands_detected", False)
+                )
+                if not can_zoom_target or (
+                    single_hand_drawing
+                    and not self._two_hand_zoom.active
+                    and not allow_two_hand_override
+                ):
+                    if self._shape_zoom_active:
+                        self.drawing.commit_selection_transform()
+                        self._shape_zoom_active = False
+                        self._shape_zoom_scale = 1.0
+                        self._shape_zoom_angle = 0.0
                     self._two_hand_zoom.reset()
                     if self.board.two_hand_zoom_text:
                         self.board.two_hand_zoom_text = ""
                 else:
-                    cur_scale = self.board.bg_image_scale if img_zoom else self.board.guide_scale
-                    zh_active, zh_scale = self._two_hand_zoom.update(
-                        observation,
-                        cur_scale,
-                        min_scale=0.25 if img_zoom else 0.5,
-                        max_scale=2.5,
-                    )
+                    if img_zoom:
+                        cur_scale = self.board.bg_image_scale
+                        cur_angle = self.board.bg_image_angle
+                    elif shape_zoom:
+                        cur_scale = self._shape_zoom_scale
+                        cur_angle = self._shape_zoom_angle
+                    else:
+                        cur_scale = self.board.guide_scale
+                        cur_angle = None
+                    prev_confirm = self._two_hand_zoom.confirm_frames
+                    if not (img_zoom or shape_zoom):
+                        self._two_hand_zoom.confirm_frames = max(prev_confirm, 5)
+                    try:
+                        zh_active, zh_scale = self._two_hand_zoom.update(
+                            observation,
+                            cur_scale,
+                            min_scale=0.25 if (img_zoom or shape_zoom) else 0.5,
+                            max_scale=2.5,
+                            current_angle=cur_angle,
+                            mirror=self.gesture.mirror,
+                        )
+                    finally:
+                        self._two_hand_zoom.confirm_frames = prev_confirm
                     if zh_active:
-                        if zh_scale is not None:
-                            if img_zoom:
+                        if self._air_bg_dragging:
+                            self._air_bg_dragging = False
+                            self._toolbar_captured = False
+                            self.board.end_bg_drag()
+                        if self.gesture.active or self.gesture.palm_erasing or self._palm_erasing_now or self.drawing.has_active:
+                            self.gesture.reset()
+                            self.drawing.finish()
+                            self._palm_erasing_now = False
+                            self.board.palm_erasing = False
+                            self.board.effective_eraser_radius = None
+                        self.gesture.palm_eraser = False
+                        if img_zoom:
+                            if zh_scale is not None:
                                 self.board.set_background_image_scale(zh_scale)
                                 self._sync_bg_image_controls()
-                            elif self.board.guide != "none":
+                            if self._two_hand_zoom.target_angle is not None:
+                                self.board.set_background_image_angle(self._two_hand_zoom.target_angle)
+                            shown_scale = zh_scale if zh_scale is not None else cur_scale
+                            angle_part = (
+                                f" · {int(round(self.board.bg_image_angle))}°"
+                                if abs(self.board.bg_image_angle) >= 1.0
+                                else ""
+                            )
+                            self.board.two_hand_zoom_text = f"İki El Yakınlaştırma (Resim) • %{int(round(shown_scale * 100))}{angle_part}"
+                        elif shape_zoom:
+                            if not self._shape_zoom_active:
+                                self._shape_zoom_scale = 1.0
+                                self._shape_zoom_angle = 0.0
+                                self.drawing.begin_selection_transform()
+                                self._shape_zoom_active = True
+                            if zh_scale is not None:
+                                self._shape_zoom_scale = zh_scale
+                            if self._two_hand_zoom.target_angle is not None:
+                                self._shape_zoom_angle = self._two_hand_zoom.target_angle
+                            self.drawing.transform_selection(self._shape_zoom_scale, self._shape_zoom_angle)
+                            angle_part = (
+                                f" · {int(round(self._shape_zoom_angle))}°"
+                                if abs(self._shape_zoom_angle) >= 1.0
+                                else ""
+                            )
+                            self.board.two_hand_zoom_text = f"İki El Dönüştürme (Şekil) • %{int(round(self._shape_zoom_scale * 100))}{angle_part}"
+                        else:
+                            if zh_scale is not None and self.board.guide != "none":
                                 self._set_guide_scale(zh_scale, debounce_save=True)
-                        shown_scale = zh_scale if zh_scale is not None else cur_scale
-                        target_lbl = "Resim" if img_zoom else "Ölçek"
-                        self.board.two_hand_zoom_text = f"İki El Yakınlaştırma ({target_lbl}) • %{int(round(shown_scale * 100))}"
+                            shown_scale = zh_scale if zh_scale is not None else cur_scale
+                            self.board.two_hand_zoom_text = f"İki El Yakınlaştırma (Ölçek) • %{int(round(shown_scale * 100))}"
                         self.board.observation = observation
                         self.board.drawing_active = False
                         render = True
                         continue
-                    elif self.board.two_hand_zoom_text:
-                        self.board.two_hand_zoom_text = ""
+                    else:
+                        if self._shape_zoom_active:
+                            self.drawing.commit_selection_transform()
+                            self._shape_zoom_active = False
+                            self._shape_zoom_scale = 1.0
+                            self._shape_zoom_angle = 0.0
+                        if self.board.two_hand_zoom_text:
+                            self.board.two_hand_zoom_text = ""
             palm_open_now = bool(
                 observation.detected
                 and len(observation.landmarks) == 21
@@ -9723,6 +10750,7 @@ class MainWindow(QMainWindow):
             )
             if self.gesture.palm_erasing or self._palm_erasing_now:
                 self._palm_ui_lock_until_ns = max(self._palm_ui_lock_until_ns, now + PALM_UI_LOCK_NS)
+            self.gesture.palm_eraser = self._effective_palm_eraser_enabled()
             for event in self.gesture.update(observation):
                 if event.eraser:
                     self._palm_ui_lock_until_ns = max(self._palm_ui_lock_until_ns, now + PALM_UI_LOCK_NS)
@@ -9742,6 +10770,8 @@ class MainWindow(QMainWindow):
                         self._roi_anchor = None
                         self.board.roi_rect = None
                         self.roi_mode = self.board.roi_mode = False
+                        if hasattr(self, "equation_panel"):
+                            self.equation_panel.set_roi_active(False)
                         self._run_roi_ocr(rect)
                     continue
                 if event.kind == "begin":
@@ -9770,25 +10800,26 @@ class MainWindow(QMainWindow):
                             self._toolbar_captured = True
                             continue
                     else:
+                        if in_floating_ui and root_pt is not None:
+                            hit_sl = False
+                            for sl in self._air_slider_candidates():
+                                sl_local = sl.mapFrom(self._root, root_pt)
+                                pad_x = 0 if air_btn is not None else 8
+                                pad_y = 4 if air_btn is not None else 12
+                                if -pad_x <= sl_local.x() <= sl.width() + pad_x and -pad_y <= sl_local.y() <= sl.height() + pad_y:
+                                    self._air_drag_slider = sl
+                                    sl.setValue(self._slider_value_from_x(sl, float(sl_local.x())))
+                                    self._toolbar_captured = True
+                                    hit_sl = True
+                                    break
+                            if hit_sl:
+                                continue
                         if air_btn is not None:
                             self._air_dwell_fired = True
                             self.board.air_dwell_progress = 0.0
                             air_btn.click()
                             self._toolbar_captured = True
                             continue
-                        if in_floating_ui and root_pt is not None:
-                            hit_sl = False
-                            for sl_attr in ("dock_width_slider", "dock_thickness_slider", "eraser_size_slider"):
-                                sl = getattr(self, sl_attr, None)
-                                if sl is not None and sl.isVisible():
-                                    sl_local = sl.mapFrom(self._root, root_pt)
-                                    if -6 <= sl_local.x() <= sl.width() + 6 and -8 <= sl_local.y() <= sl.height() + 8:
-                                        sl.setValue(sl._value_from_x(float(sl_local.x())))
-                                        self._toolbar_captured = True
-                                        hit_sl = True
-                                        break
-                            if hit_sl:
-                                continue
                         if in_floating_ui:
                             self._toolbar_captured = True
                             continue
@@ -9805,21 +10836,22 @@ class MainWindow(QMainWindow):
                                 continue
                             if self.toolbar.open_panel is not None:
                                 self.toolbar.close_popover()
-                    if self.board.bg_image_selected:
-                        bg_act = self.board._hit_bg_action(event.point)
-                        if bg_act == "done":
-                            self.board.set_background_image_selected(False)
-                            self._toolbar_captured = True
-                            continue
-                        if bg_act == "clear":
-                            self._clear_bg_image()
-                            self._toolbar_captured = True
-                            continue
-                        self.board.set_background_image_selected(False)
+                    if self._handle_air_bg_image_event(event):
+                        continue
                     self._handle_drawing_event(event)
                 elif event.kind == "point":
                     if event.eraser:
                         self._handle_drawing_event(event)
+                    elif self._air_drag_slider is not None:
+                        sl = self._air_drag_slider
+                        if sl.isVisible() and event.point is not None:
+                            rpt = self._board_to_root(event.point)
+                            if rpt is not None:
+                                sl_local = sl.mapFrom(self._root, rpt)
+                                sl.setValue(self._slider_value_from_x(sl, float(sl_local.x())))
+                        continue
+                    elif self._handle_air_bg_image_event(event):
+                        continue
                     elif not self._toolbar_captured:
                         if (
                             self.gesture.active
@@ -9834,14 +10866,29 @@ class MainWindow(QMainWindow):
                                 )
                         self._handle_drawing_event(event)
                 elif event.kind == "end":
+                    if self._air_drag_slider is not None:
+                        self._air_drag_slider = None
+                        self._toolbar_captured = False
+                        continue
                     if event.eraser:
                         self._handle_drawing_event(event)
+                    elif self._handle_air_bg_image_event(event):
+                        continue
                     elif self._toolbar_captured:
                         self._toolbar_captured = False
                         if self.drawing.has_active:
                             self._handle_drawing_event(event)
                     else:
                         self._handle_drawing_event(event)
+            if self.gesture.double_open_clear and self.gesture.consume_clear_board_gesture():
+                if self._palm_erasing_now or self.board.palm_erasing:
+                    self._palm_erasing_now = False
+                    self.board.palm_erasing = False
+                    self.board.effective_eraser_radius = None
+                    self.drawing.finish()
+                self._palm_ui_lock_until_ns = max(self._palm_ui_lock_until_ns, now + PALM_UI_LOCK_NS)
+                if self.drawing.strokes and not self.clear_confirm_card.isVisible():
+                    self._show_clear_confirm_card()
             palm_ui_blocked = bool(
                 self.gesture.palm_erasing
                 or self._palm_erasing_now
@@ -9915,6 +10962,13 @@ class MainWindow(QMainWindow):
                 float(self._palm_eraser_radius()) if palm_active else None
             )
             self.board.drawing_active = bool(self.drawing.has_active or palm_active)
+            two_hand_target_selected = bool(
+                self.board.bg_image_selected
+                or (
+                    self.drawing.tool == "select"
+                    and bool(getattr(self.drawing, "selected_uids", None))
+                )
+            )
             stroke_locked = bool(
                 (
                     self.drawing.active is not None
@@ -9923,6 +10977,7 @@ class MainWindow(QMainWindow):
                 )
                 and not self._pointer_active
                 and not self._palm_erasing_now
+                and not two_hand_target_selected
             )
             if hasattr(session, "set_stroke_lock"):
                 session.set_stroke_lock(stroke_locked)
@@ -9999,6 +11054,9 @@ class MainWindow(QMainWindow):
 
     def _set_width(self, width):
         self.drawing.width = width
+        if self.drawing.tool == "select" and getattr(self.drawing, "selected_uids", None):
+            if self.drawing.restyle_selected(width=int(width)):
+                self.page_manager.snapshot_from(self.drawing, self.board)
         self._sync_controls_from_drawing()
         self.board.update()
 
@@ -10097,6 +11155,13 @@ class MainWindow(QMainWindow):
                 self.session.output.drain()
             self._reset_gesture()
         if color.isValid():
+            if self.drawing.tool == "select" and getattr(self.drawing, "selected_uids", None):
+                self.drawing.color = color.name()
+                if self.drawing.restyle_selected(color=color.name()):
+                    self.page_manager.snapshot_from(self.drawing, self.board)
+                self._sync_controls_from_drawing()
+                self.board.update()
+                return
             self.drawing.color = color.name()
             if self.drawing.tool not in ("pen", "shape"):
                 self.drawing.tool = "pen"
@@ -10182,6 +11247,7 @@ class MainWindow(QMainWindow):
         self._clear()
 
     def _clear(self):
+        self._cancel_double_open_clear()
         self._disarm_clear()
         self._reset_gesture()
         had_strokes = bool(self.drawing.strokes)
@@ -10244,6 +11310,9 @@ class MainWindow(QMainWindow):
         self._set_focus_overlay_mode(FOCUS_OVERLAY_ORDER[idx])
 
     def _exit_fullscreen(self):
+        if hasattr(self, "clear_confirm_card") and self.clear_confirm_card.isVisible():
+            self._cancel_double_open_clear()
+            return
         if getattr(self.board, "focus_overlay_mode", "none") != "none":
             self._set_focus_overlay_mode("none")
             return
@@ -10379,6 +11448,10 @@ class MainWindow(QMainWindow):
         self._position_floating_settings()
         if hasattr(self, "bottom_reach_prompt_card") and self.bottom_reach_prompt_card.isVisible():
             self._position_bottom_reach_prompt_card()
+        if hasattr(self, "clear_confirm_card") and self.clear_confirm_card.isVisible():
+            self._position_clear_confirm_card()
+        if hasattr(self, "update_banner") and self.update_banner.isVisible():
+            self._position_update_banner()
         if hasattr(self, "equation_panel") and self.equation_panel.isVisible():
             self._position_equation_panel()
             self.equation_panel.raise_()
@@ -10440,6 +11513,10 @@ class MainWindow(QMainWindow):
         self._record_keep_mp3 = bool(checked)
         self._save_user_settings()
 
+    def _record_include_ui_toggled(self, checked: bool):
+        self._record_include_ui = bool(checked)
+        self._save_user_settings()
+
     def _record_clean_audio_toggled(self, checked: bool):
         self._record_clean_audio = bool(checked)
         self._save_user_settings()
@@ -10475,13 +11552,18 @@ class MainWindow(QMainWindow):
         _label, rec_size, fps = RECORDING_QUALITY_PRESETS[quality]
         target_h = max(16, int(rec_size[1]) & ~1)
         bw, bh = 0, 0
-        if hasattr(self, "board") and self.board is not None:
-            board_sz = self.board.size()
-            bw, bh = board_sz.width(), board_sz.height()
+        capture_widget = (
+            self._root
+            if (getattr(self, "_record_include_ui", False) and hasattr(self, "_root") and self._root is not None)
+            else getattr(self, "board", None)
+        )
+        if capture_widget is not None:
+            cap_sz = capture_widget.size()
+            bw, bh = cap_sz.width(), cap_sz.height()
             if bw <= 0 or bh <= 0:
-                board_qimg = self.board.grab().toImage()
-                if not board_qimg.isNull():
-                    bw, bh = board_qimg.width(), board_qimg.height()
+                cap_qimg = capture_widget.grab().toImage()
+                if not cap_qimg.isNull():
+                    bw, bh = cap_qimg.width(), cap_qimg.height()
         if bw > 0 and bh > 0:
             rec_w = max(16, int(round(target_h * (bw / bh))) & ~1)
             rec_size = (rec_w, target_h)
@@ -10512,6 +11594,7 @@ class MainWindow(QMainWindow):
                 clean_audio=self._record_clean_audio,
                 audio_device=self._record_mic_device,
                 keep_separate_mp3=self._record_keep_mp3,
+                wall_clock_sync=True,
             )
             self._record_timer.setInterval(max(16, int(round(1000 / fps))))
             self._record_timer.start()
@@ -10543,7 +11626,20 @@ class MainWindow(QMainWindow):
             self._record_timer.stop()
             return
         try:
-            qimg = self.board.grab().toImage()
+            if getattr(self, "_record_include_ui", False) and hasattr(self, "_root") and self._root is not None:
+                qimg = self._root.grab().toImage()
+            else:
+                pm = self.board.grab()
+                if hasattr(self, "page_drawer") and self.page_drawer.isVisible():
+                    drawer_pm = self.page_drawer.grab()
+                    if not drawer_pm.isNull():
+                        offset = self.board.mapFromGlobal(self.page_drawer.mapToGlobal(QPoint(0, 0)))
+                        p = QPainter(pm)
+                        try:
+                            p.drawPixmap(offset, drawer_pm)
+                        finally:
+                            p.end()
+                qimg = pm.toImage()
             self._recorder.write_qimage(qimg)
             sec = int(self._recorder.elapsed_seconds)
             self.record_btn.setText(f"{sec // 60:02d}:{sec % 60:02d}")
@@ -10554,8 +11650,13 @@ class MainWindow(QMainWindow):
         self._record_timer.stop()
         out_path, frames, elapsed = self._recorder.stop()
         if hasattr(self, "record_btn"):
-            self.record_btn.setIcon(QIcon())
-            self.record_btn.setText("⏺ Kayıt")
+            _rec_col = {
+                "goodnotes_light": "#48484A",
+                "notion_dark": "#B4B4B0",
+            }.get(_normalize_ui_theme(self.ui_theme), "#B0B0B5")
+            self.record_btn.setIcon(tool_icon("record", _rec_col, 16, accent_color="#ef4444"))
+            self.record_btn.setIconSize(QSize(16, 16))
+            self.record_btn.setText(" Kayıt")
             self.record_btn.setToolTip("Kayıt seçeneklerini aç (Mikrofon · Kalite · Temiz ses)")
             self.record_btn.setStyleSheet("")
         if hasattr(self, "record_mic_btn"):
@@ -10584,16 +11685,33 @@ class MainWindow(QMainWindow):
             "_popover_close_timer",
             "_record_timer",
             "_clear_arm_timer",
+            "_clear_confirm_timer",
             "_settings_save_timer",
             "_calibration_countdown_timer",
             "_calibration_done_timer",
+            "_update_check_timer",
         ):
             timer = getattr(self, attr, None)
             if timer is not None:
                 timer.stop()
+        upd = getattr(self, "_update_worker", None)
+        if upd is not None:
+            try:
+                upd.finished_check.disconnect()
+            except Exception:
+                pass
+            upd.requestInterruption()
+            if upd.isRunning():
+                upd.quit()
+                if not upd.wait(200):
+                    upd.setParent(None)
+            self._update_worker = None
         panel = getattr(self, "equation_panel", None)
-        if panel is not None and hasattr(panel, "_validate_timer"):
-            panel._validate_timer.stop()
+        if panel is not None:
+            if hasattr(panel, "_validate_timer"):
+                panel._validate_timer.stop()
+            if hasattr(panel, "stop_all_param_animations"):
+                panel.stop_all_param_animations()
         if hasattr(self, "calibration_hand_preview"):
             self.calibration_hand_preview.stop()
 
@@ -10603,6 +11721,15 @@ class MainWindow(QMainWindow):
             timer = getattr(self, attr, None)
             if timer is not None:
                 timer.stop()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            fw = self.focusWidget()
+            if not (isinstance(fw, (QLineEdit, QAbstractSpinBox, QTextEdit)) and fw.isVisible()):
+                self._delete_selected_strokes()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def closeEvent(self, event):
         first_request = not self.closing
@@ -10625,6 +11752,8 @@ class MainWindow(QMainWindow):
             if timed_out:
                 self.session = None
                 self.scan = None
+            if hasattr(self, "board") and getattr(self.board, "segmenter", None) is not None:
+                self.board.segmenter.close()
             clear_autosave(getattr(self, "_autosave_path", None))
             event.accept()
             return
@@ -10675,5 +11804,5 @@ def run():
     window = MainWindow()
     if not app_icon.isNull():
         window.setWindowIcon(app_icon)
-    window.show()
+    window.showMaximized()
     return application.exec()

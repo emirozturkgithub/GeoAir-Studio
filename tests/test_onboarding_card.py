@@ -261,7 +261,7 @@ class OnboardingCardTests(unittest.TestCase):
 
             self.assertEqual(win.onboarding_title.text(), "Çizime hazır")
             self.assertEqual(win.onboarding_close_btn.text(), "×")
-            self.assertEqual(win.onboarding_footnote.text(), "İlk çizimden sonra gizlenir")
+            self.assertEqual(win.onboarding_footnote.text(), "Başlatınca otomatik gizlenir")
             self.assertEqual(win.onboarding_mouse_btn.text(), "Yalnızca Fare")
 
             all_texts = [lbl.text() for lbl in card.findChildren(QLabel)]

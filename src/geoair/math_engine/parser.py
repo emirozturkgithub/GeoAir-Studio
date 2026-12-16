@@ -222,6 +222,14 @@ def _normalize_equation(raw: str) -> str:
     text = text.replace(r"\cdot", "*").replace(r"\times", "*").replace(r"\div", "/")
     text = _replace_abs_bars(text)
     text = text.replace("{", "(").replace("}", ")")
+    # Support implicit parameter*x and parameter*fn notation (e.g. "ax^2 + b", "mx + c", "a sin(bx)")
+    # without touching known function/constant names (sin, cos, exp, abs, sqrt, pi, ...).
+    text = re.sub(r"(?<![A-Za-z_])([abckm])\s*x(?![A-Za-z0-9_])", r"\1*x", text)
+    text = re.sub(
+        r"(?<![A-Za-z_])([abckm])\s+(?=(?:sin|cos|tan|cot|sec|csc|asin|acos|atan|sinh|cosh|tanh|log10|log|ln|exp|abs|Abs|sqrt|pi)\b)",
+        r"\1*",
+        text,
+    )
     text = re.sub(r"\s+", " ", text).strip()
     return text
 

@@ -51,6 +51,31 @@ class MathEngineCoreTests(unittest.TestCase):
             val = float(parsed.expr.subs(parsed.variable, x_val).evalf())
             self.assertAlmostEqual(val, expected, places=5, msg=f"Failed on {expr_str}")
 
+    def test_implicit_parametric_multiplication_without_asterisk(self):
+        from geoair.math_engine.parser import detect_parameters, parse_parametric_equation
+
+        self.assertEqual(detect_parameters("ax^2 + b"), ("a", "b"))
+        self.assertEqual(detect_parameters("mx + c"), ("c", "m"))
+        self.assertEqual(detect_parameters("a sin(bx)"), ("a", "b"))
+
+        parsed_lin, params_lin = parse_parametric_equation("mx + c", {"m": 2.0, "c": 1.0})
+        self.assertEqual(params_lin, ("c", "m"))
+        self.assertAlmostEqual(float(parsed_lin.expr.subs(parsed_lin.variable, 3.0).evalf()), 7.0, places=5)
+
+        parsed_quad, params_quad = parse_parametric_equation("ax^2 + b", {"a": 2.0, "b": -3.0})
+        self.assertEqual(params_quad, ("a", "b"))
+        self.assertAlmostEqual(float(parsed_quad.expr.subs(parsed_quad.variable, 2.0).evalf()), 5.0, places=5)
+
+        parsed_trig, params_trig = parse_parametric_equation("a sin(bx)", {"a": 3.0, "b": 1.0})
+        self.assertEqual(params_trig, ("a", "b"))
+        self.assertAlmostEqual(float(parsed_trig.expr.subs(parsed_trig.variable, 0.0).evalf()), 0.0, places=5)
+
+        # Known functions must not be broken
+        self.assertEqual(detect_parameters("exp(x)"), ())
+        self.assertEqual(detect_parameters("sin(x)"), ())
+        self.assertAlmostEqual(float(parse_equation("exp(x)").expr.subs(parsed_lin.variable, 0.0).evalf()), 1.0, places=5)
+        self.assertAlmostEqual(float(parse_equation("sin(x)").expr.subs(parsed_lin.variable, 0.0).evalf()), 0.0, places=5)
+
     def test_parser_rejects_code_injection_and_unknown_symbols(self):
         bad_inputs = (
             "",
@@ -480,5 +505,76 @@ class MathAndPointerQtTests(unittest.TestCase):
                 window._run_roi_ocr(roi)
                 mock_worker.assert_not_called()
             self.assertIn("grafik içeriyor", window.equation_panel.status_label.text())
+        finally:
+            window.close()
+
+    def test_math_panel_keypoints_toggle_axes_roi_sync_and_param_animation(self):
+        from geoair.ui import MainWindow
+
+        window = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            window.resize(1280, 760)
+            window.show()
+            window._dismiss_onboarding_card()
+            self.app.processEvents()
+
+            # 1) Plot parabola x^2 - 4 -> keypoints present
+            window._toggle_equation_panel()
+            window.equation_panel.input_edit.setText("x^2 - 4")
+            window.equation_panel.plot_btn.click()
+            self.app.processEvents()
+            kp_before = [s for s in window.drawing.strokes if s.shape == "keypoint"]
+            self.assertGreater(len(kp_before), 0)
+
+            # Toggle "● Kök/Tepe" OFF -> keypoints immediately disappear
+            window.equation_panel.keypoints_toggle_btn.click()
+            self.app.processEvents()
+            self.assertFalse(window.equation_panel.show_key_points)
+            self.assertEqual([s for s in window.drawing.strokes if s.shape == "keypoint"], [])
+
+            # Toggle "● Kök/Tepe" back ON -> keypoints immediately return
+            window.equation_panel.keypoints_toggle_btn.click()
+            self.app.processEvents()
+            self.assertGreater(len([s for s in window.drawing.strokes if s.shape == "keypoint"]), 0)
+
+            # 2) "X-Y Eksen" toggles coordinate axes ON/OFF and syncs with board.guide
+            self.assertEqual(window.board.guide, "axes")
+            self.assertTrue(window.equation_panel.axes_btn.isChecked())
+            window.equation_panel.axes_btn.click()
+            self.app.processEvents()
+            self.assertNotEqual(window.board.guide, "axes")
+            self.assertFalse(window.equation_panel.axes_btn.isChecked())
+            window.equation_panel.axes_btn.click()
+            self.app.processEvents()
+            self.assertEqual(window.board.guide, "axes")
+            self.assertTrue(window.equation_panel.axes_btn.isChecked())
+
+            # 3) "Alan Seç (R)" syncs with roi_mode and collapses keypad
+            window.equation_panel.keypad_toggle_btn.setChecked(True)
+            window.equation_panel.roi_btn.click()
+            self.app.processEvents()
+            self.assertTrue(window.roi_mode)
+            self.assertTrue(window.equation_panel.roi_btn.isChecked())
+            self.assertFalse(window.equation_panel.keypad_toggle_btn.isChecked())
+            window.equation_panel.roi_btn.click()
+            self.app.processEvents()
+            self.assertFalse(window.roi_mode)
+            self.assertFalse(window.equation_panel.roi_btn.isChecked())
+
+            # 4) Parametric slider ▶/⏸ animation steps smoothly and stops cleanly on hide
+            window.equation_panel.input_edit.setText("a*x^2")
+            window.equation_panel.plot_btn.click()
+            self.app.processEvents()
+            self.assertIn("a", window.equation_panel._param_play_buttons)
+            play_btn = window.equation_panel._param_play_buttons["a"]
+            slider = window.equation_panel._param_sliders["a"]
+            start_val = slider.value()
+            play_btn.click()
+            self.assertEqual(play_btn.text(), "⏸")
+            window.equation_panel._step_param_animation("a")
+            self.assertNotEqual(slider.value(), start_val)
+            window.equation_panel.hide()
+            self.assertFalse(window.equation_panel._param_anim_timers)
+            self.assertEqual(play_btn.text(), "▶")
         finally:
             window.close()

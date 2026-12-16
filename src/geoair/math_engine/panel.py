@@ -1,4 +1,4 @@
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -163,12 +163,27 @@ _DEFAULT_PARAM_VALUES: dict[str, float] = {
 }
 
 
+class _AutoHeightScrollArea(QScrollArea):
+    """Scroll area whose sizeHint tracks its inner content so the panel shrinks/grows cleanly."""
+
+    def sizeHint(self) -> QSize:
+        w = self.widget()
+        if w is not None:
+            sh = w.sizeHint()
+            return QSize(sh.width(), sh.height())
+        return super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, 0)
+
+
 class EquationPanel(QFrame):
     """GeoGebra-inspired floating graphing calculator panel for Equation -> Graph entry."""
 
     plot_requested = Signal(str)
     roi_requested = Signal()
     axes_requested = Signal()
+    keypoints_toggled = Signal(bool)
     delete_graph_requested = Signal(object)
     recolor_graph_requested = Signal(object, str)
     parametric_changed = Signal(str, dict)
@@ -186,6 +201,10 @@ class EquationPanel(QFrame):
         self._entry_seq = 0
         self._active_param_entry_id: str | None = None
         self._param_value_labels: dict[str, QLabel] = {}
+        self._param_sliders: dict[str, QSlider] = {}
+        self._param_play_buttons: dict[str, QPushButton] = {}
+        self._param_anim_timers: dict[str, QTimer] = {}
+        self._param_anim_dirs: dict[str, int] = {}
         self._selected_color: str | None = None  # None => Auto-cycle GeoGebra palette
         self._color_buttons: dict[str, QPushButton] = {}
         self._validate_timer = QTimer(self)
@@ -291,8 +310,26 @@ class EquationPanel(QFrame):
         color_row.addStretch(1)
         layout.addLayout(color_row)
 
+        # Scrollable middle body (keypad + live sliders + plotted list) so nothing clips
+        # when sliders and keypad are open simultaneously.
+        self.body_scroll = _AutoHeightScrollArea()
+        self.body_scroll.setObjectName("EqBodyScroll")
+        self.body_scroll.setWidgetResizable(True)
+        self.body_scroll.setFrameShape(QFrame.NoFrame)
+        self.body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.body_scroll.setAutoFillBackground(False)
+        self.body_scroll.viewport().setAutoFillBackground(False)
+
+        self.body_content = QWidget()
+        self.body_content.setObjectName("EqBodyContent")
+        self.body_content.setAutoFillBackground(False)
+        body_lay = QVBoxLayout(self.body_content)
+        body_lay.setContentsMargins(0, 0, 0, 0)
+        body_lay.setSpacing(7)
+
         # Tabbed GeoGebra On-Screen Math Keyboard
         self.keypad_container = QWidget()
+        self.keypad_container.setAutoFillBackground(False)
         kp_lay = QVBoxLayout(self.keypad_container)
         kp_lay.setContentsMargins(0, 0, 0, 0)
         kp_lay.setSpacing(5)
@@ -315,7 +352,7 @@ class EquationPanel(QFrame):
         self.keypad_stack.addWidget(self._build_functions_tab())
         self.keypad_stack.addWidget(self._build_examples_tab())
         kp_lay.addWidget(self.keypad_stack)
-        layout.addWidget(self.keypad_container)
+        body_lay.addWidget(self.keypad_container)
 
         # Live Parameter Sliders (shown when a parametric function with a, b, c, k, m is plotted)
         self.sliders_section = QFrame()
@@ -333,10 +370,11 @@ class EquationPanel(QFrame):
         self.sliders_rows_layout.setSpacing(4)
         sliders_sec_lay.addLayout(self.sliders_rows_layout)
         self.sliders_section.hide()
-        layout.addWidget(self.sliders_section)
+        body_lay.addWidget(self.sliders_section)
 
         # Plotted Functions Algebra List (hidden until >= 1 function plotted)
         self.list_section = QWidget()
+        self.list_section.setAutoFillBackground(False)
         list_sec_lay = QVBoxLayout(self.list_section)
         list_sec_lay.setContentsMargins(0, 2, 0, 0)
         list_sec_lay.setSpacing(4)
@@ -353,9 +391,12 @@ class EquationPanel(QFrame):
         self.list_scroll.setObjectName("EqListScroll")
         self.list_scroll.setWidgetResizable(True)
         self.list_scroll.setFrameShape(QFrame.NoFrame)
-        self.list_scroll.setMaximumHeight(124)
+        self.list_scroll.setAutoFillBackground(False)
+        self.list_scroll.viewport().setAutoFillBackground(False)
+        self.list_scroll.setMaximumHeight(140)
 
         self.list_content = QWidget()
+        self.list_content.setAutoFillBackground(False)
         self.list_layout = QVBoxLayout(self.list_content)
         self.list_layout.setContentsMargins(0, 0, 0, 0)
         self.list_layout.setSpacing(4)
@@ -363,22 +404,30 @@ class EquationPanel(QFrame):
         self.list_scroll.setWidget(self.list_content)
         list_sec_lay.addWidget(self.list_scroll)
         self.list_section.hide()
-        layout.addWidget(self.list_section)
+        body_lay.addWidget(self.list_section)
 
-        # Bottom Utility Row (OCR + Axes)
+        self.body_scroll.setWidget(self.body_content)
+        layout.addWidget(self.body_scroll, 1)
+
+        # Bottom Utility Row (OCR + Axes + Keypoints)
         actions = QHBoxLayout()
         actions.setSpacing(6)
         self.roi_btn = QPushButton("Alan Seç (R)")
+        self.roi_btn.setObjectName("EqSubtleBtn")
+        self.roi_btn.setCheckable(True)
         self.roi_btn.setToolTip("Tahtadaki el yazısı denklemi OCR ile oku")
         self.roi_btn.clicked.connect(self.roi_requested.emit)
         self.axes_btn = QPushButton("X-Y Eksen")
-        self.axes_btn.setToolTip("Koordinat eksenlerini göster")
+        self.axes_btn.setObjectName("EqSubtleBtn")
+        self.axes_btn.setCheckable(True)
+        self.axes_btn.setToolTip("Koordinat eksenlerini aç / kapat")
         self.axes_btn.clicked.connect(self.axes_requested.emit)
         self.keypoints_toggle_btn = QPushButton("● Kök/Tepe")
         self.keypoints_toggle_btn.setObjectName("EqSubtleBtn")
         self.keypoints_toggle_btn.setCheckable(True)
         self.keypoints_toggle_btn.setChecked(True)
         self.keypoints_toggle_btn.setToolTip("Kökleri (K), y-kesişimini (Y) ve tepe noktalarını (T) otomatik işaretle")
+        self.keypoints_toggle_btn.toggled.connect(self.keypoints_toggled.emit)
         actions.addWidget(self.roi_btn)
         actions.addWidget(self.axes_btn)
         actions.addWidget(self.keypoints_toggle_btn)
@@ -521,6 +570,9 @@ class EquationPanel(QFrame):
 
     def _toggle_keypad(self, visible: bool):
         self.keypad_container.setVisible(visible)
+        if hasattr(self, "body_content"):
+            self.body_content.adjustSize()
+            self.body_scroll.updateGeometry()
         self.adjustSize()
         self.size_changed.emit()
 
@@ -670,6 +722,7 @@ class EquationPanel(QFrame):
         return entry_id
 
     def clear_plotted_entries(self):
+        self.stop_all_param_animations()
         self._entries.clear()
         self._archived_entries.clear()
         self._next_index = 0
@@ -758,17 +811,74 @@ class EquationPanel(QFrame):
         self._update_next_prefix()
         self._on_input_changed(self.input_edit.text())
 
+    def stop_all_param_animations(self):
+        for timer in list(self._param_anim_timers.values()):
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except Exception:
+                pass
+        self._param_anim_timers.clear()
+        self._param_anim_dirs.clear()
+        for btn in self._param_play_buttons.values():
+            btn.blockSignals(True)
+            btn.setChecked(False)
+            btn.setText("▶")
+            btn.blockSignals(False)
+
+    def _toggle_param_animation(self, param_name: str, checked: bool):
+        btn = self._param_play_buttons.get(param_name)
+        if not checked:
+            timer = self._param_anim_timers.pop(param_name, None)
+            if timer is not None:
+                timer.stop()
+                timer.deleteLater()
+            if btn is not None:
+                btn.setText("▶")
+            return
+        if btn is not None:
+            btn.setText("⏸")
+        self._param_anim_dirs.setdefault(param_name, 1)
+        timer = self._param_anim_timers.get(param_name)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setInterval(60)
+            timer.timeout.connect(lambda p=param_name: self._step_param_animation(p))
+            self._param_anim_timers[param_name] = timer
+        timer.start()
+
+    def _step_param_animation(self, param_name: str):
+        slider = self._param_sliders.get(param_name)
+        if slider is None:
+            self._toggle_param_animation(param_name, False)
+            return
+        direction = self._param_anim_dirs.get(param_name, 1)
+        nxt = slider.value() + direction
+        if nxt >= slider.maximum():
+            nxt = slider.maximum()
+            self._param_anim_dirs[param_name] = -1
+        elif nxt <= slider.minimum():
+            nxt = slider.minimum()
+            self._param_anim_dirs[param_name] = 1
+        slider.setValue(nxt)
+
     def _rebuild_param_sliders(self):
+        self.stop_all_param_animations()
         while self.sliders_rows_layout.count():
             item = self.sliders_rows_layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
         self._param_value_labels.clear()
+        self._param_sliders.clear()
+        self._param_play_buttons.clear()
 
         entry = self.get_entry(self._active_param_entry_id) if self._active_param_entry_id else None
         if entry is None or not entry.get("params"):
             self.sliders_section.hide()
+            if hasattr(self, "body_content"):
+                self.body_content.adjustSize()
+                self.body_scroll.updateGeometry()
             self.adjustSize()
             self.size_changed.emit()
             return
@@ -785,6 +895,15 @@ class EquationPanel(QFrame):
             lbl.setFixedWidth(56)
             self._param_value_labels[pname] = lbl
 
+            play_btn = QPushButton("▶")
+            play_btn.setObjectName("EqSubtleBtn")
+            play_btn.setCheckable(True)
+            play_btn.setFixedSize(22, 20)
+            play_btn.setFocusPolicy(Qt.NoFocus)
+            play_btn.setToolTip(f"{pname} parametresini otomatik oynat / duraklat")
+            play_btn.toggled.connect(lambda checked, p=pname: self._toggle_param_animation(p, checked))
+            self._param_play_buttons[pname] = play_btn
+
             slider = QSlider(Qt.Orientation.Horizontal)
             slider.setRange(-50, 50)
             slider.setSingleStep(1)
@@ -794,6 +913,7 @@ class EquationPanel(QFrame):
             slider.valueChanged.connect(
                 lambda v, eid=entry["id"], p=pname: self._on_param_slider_changed(eid, p, v / 10.0)
             )
+            self._param_sliders[pname] = slider
 
             reset_btn = QPushButton("↺")
             reset_btn.setObjectName("EqSubtleBtn")
@@ -806,11 +926,17 @@ class EquationPanel(QFrame):
             )
 
             row_lay.addWidget(lbl)
+            row_lay.addWidget(play_btn)
             row_lay.addWidget(slider, 1)
             row_lay.addWidget(reset_btn)
             self.sliders_rows_layout.addWidget(row_w)
 
         self.sliders_section.show()
+        if self.keypad_toggle_btn.isChecked():
+            self.keypad_toggle_btn.setChecked(False)
+        if hasattr(self, "body_content"):
+            self.body_content.adjustSize()
+            self.body_scroll.updateGeometry()
         self.adjustSize()
         self.size_changed.emit()
 
@@ -877,8 +1003,18 @@ class EquationPanel(QFrame):
             self.list_layout.insertWidget(self.list_layout.count() - 1, row_frame)
 
         has_entries = bool(self._entries)
+        n_entries = len(self._entries)
+        if n_entries == 0:
+            self.list_scroll.setMinimumHeight(0)
+        elif n_entries == 1:
+            self.list_scroll.setMinimumHeight(40)
+        else:
+            self.list_scroll.setMinimumHeight(min(140, max(80, n_entries * 38)))
         self.list_section.setVisible(has_entries)
-        self.list_title.setText(f"Çizili Fonksiyonlar ({len(self._entries)})")
+        self.list_title.setText(f"Çizili Fonksiyonlar ({n_entries})")
+        if hasattr(self, "body_content"):
+            self.body_content.adjustSize()
+            self.body_scroll.updateGeometry()
         self.adjustSize()
         self.size_changed.emit()
 
@@ -903,8 +1039,23 @@ class EquationPanel(QFrame):
         self.plot_requested.emit(self.input_edit.text())
 
     def _on_close(self):
+        self.stop_all_param_animations()
         self.hide()
         self.closed.emit()
+
+    def hideEvent(self, event):
+        self.stop_all_param_animations()
+        super().hideEvent(event)
+
+    def set_axes_active(self, active: bool):
+        self.axes_btn.blockSignals(True)
+        self.axes_btn.setChecked(bool(active))
+        self.axes_btn.blockSignals(False)
+
+    def set_roi_active(self, active: bool):
+        self.roi_btn.blockSignals(True)
+        self.roi_btn.setChecked(bool(active))
+        self.roi_btn.blockSignals(False)
 
     def set_equation_text(self, text: str, status: str | None = None):
         self.input_edit.setText(text)
@@ -1070,8 +1221,31 @@ class EquationPanel(QFrame):
                 text-align: left;
                 padding: 3px 8px;
             }}
-            QScrollArea#EqListScroll {{
+            QScrollArea#EqListScroll,
+            QScrollArea#EqListScroll > QWidget > QWidget,
+            QScrollArea#EqBodyScroll,
+            QScrollArea#EqBodyScroll > QWidget > QWidget,
+            QWidget#EqBodyContent {{
                 background: transparent;
+                border: none;
+            }}
+            QScrollArea#EqBodyScroll QScrollBar:vertical,
+            QScrollArea#EqListScroll QScrollBar:vertical {{
+                background: transparent;
+                width: 6px;
+                margin: 2px 0 2px 2px;
+            }}
+            QScrollArea#EqBodyScroll QScrollBar::handle:vertical,
+            QScrollArea#EqListScroll QScrollBar::handle:vertical {{
+                background: {input_border};
+                border-radius: 3px;
+                min-height: 20px;
+            }}
+            QScrollArea#EqBodyScroll QScrollBar::add-line:vertical,
+            QScrollArea#EqBodyScroll QScrollBar::sub-line:vertical,
+            QScrollArea#EqListScroll QScrollBar::add-line:vertical,
+            QScrollArea#EqListScroll QScrollBar::sub-line:vertical {{
+                height: 0px;
             }}
             QFrame#EqFnRow {{
                 background-color: {input_bg};

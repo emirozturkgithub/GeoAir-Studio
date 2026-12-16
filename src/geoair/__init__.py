@@ -1,3 +1,5 @@
 """GeoAir Studio, kamera tabanlı çizim tahtası."""
 
-__version__ = "0.4.0"
+from .config import APP_VERSION
+
+__version__ = APP_VERSION

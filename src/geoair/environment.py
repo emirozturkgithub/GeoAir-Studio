@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import hypot
+from math import atan2, degrees, hypot
 from typing import Literal, Sequence
 
 import numpy as np
@@ -98,6 +98,7 @@ class TwoHandZoomController:
         max_scale: float = 2.5,
         confirm_frames: int = 2,
         min_start_distance: float = 0.14,
+        rotation_deadzone_deg: float = 8.0,
     ):
         self.pinch_threshold = pinch_threshold
         self.release_threshold = release_threshold
@@ -105,16 +106,29 @@ class TwoHandZoomController:
         self.max_scale = max_scale
         self.confirm_frames = max(1, int(confirm_frames))
         self.min_start_distance = max(0.04, float(min_start_distance))
+        self.rotation_deadzone_deg = max(0.0, float(rotation_deadzone_deg))
         self.active: bool = False
         self._streak: int = 0
         self._anchor_dist: float = 0.0
         self._base_scale: float = 1.0
         self._smooth_scale: float = 1.0
+        self._base_angle: float = 0.0
+        self._prev_raw_angle: float | None = None
+        self._cum_angle_delta: float = 0.0
+        self._rot_unlocked: bool = False
+        self._rot_deadzone_offset: float = 0.0
+        self._smooth_angle: float = 0.0
+        self.target_angle: float | None = None
 
     def reset(self):
         self.active = False
         self._streak = 0
         self._anchor_dist = 0.0
+        self._prev_raw_angle = None
+        self._cum_angle_delta = 0.0
+        self._rot_unlocked = False
+        self._rot_deadzone_offset = 0.0
+        self.target_angle = None
 
     def update(
         self,
@@ -123,8 +137,11 @@ class TwoHandZoomController:
         *,
         min_scale: float | None = None,
         max_scale: float | None = None,
+        current_angle: float | None = None,
+        mirror: bool = False,
     ) -> tuple[bool, float | None]:
-        """Returns (is_active, new_scale_or_None)."""
+        """Returns (is_active, new_scale_or_None). Updated target_angle is exposed on self.target_angle."""
+        self.target_angle = None
         if observation is None or not observation.two_hands_detected:
             self.reset()
             return False, None
@@ -146,6 +163,10 @@ class TwoHandZoomController:
         dist = hypot(c1[0] - c2[0], c1[1] - c2[1])
         if dist < 0.04:
             return self.active, None
+
+        x1 = (1.0 - c1[0]) if mirror else c1[0]
+        x2 = (1.0 - c2[0]) if mirror else c2[0]
+        raw_angle = degrees(atan2(c2[1] - c1[1], x2 - x1))
 
         lo = self.min_scale if min_scale is None else min_scale
         hi = self.max_scale if max_scale is None else max_scale
@@ -170,7 +191,31 @@ class TwoHandZoomController:
             self._anchor_dist = dist
             self._base_scale = float(current_scale)
             self._smooth_scale = float(current_scale)
+            self._base_angle = float(current_angle or 0.0)
+            self._smooth_angle = self._base_angle
+            self._prev_raw_angle = raw_angle
+            self._cum_angle_delta = 0.0
+            self._rot_unlocked = False
+            self._rot_deadzone_offset = 0.0
             return True, None
+
+        if current_angle is not None and self._prev_raw_angle is not None:
+            step = ((raw_angle - self._prev_raw_angle + 180.0) % 360.0) - 180.0
+            self._prev_raw_angle = raw_angle
+            self._cum_angle_delta += step
+            if not self._rot_unlocked:
+                if abs(self._cum_angle_delta) >= self.rotation_deadzone_deg:
+                    self._rot_unlocked = True
+                    self._rot_deadzone_offset = (
+                        self.rotation_deadzone_deg if self._cum_angle_delta > 0.0 else -self.rotation_deadzone_deg
+                    )
+            if self._rot_unlocked:
+                eff_delta = self._cum_angle_delta - self._rot_deadzone_offset
+                raw_target_angle = self._base_angle + eff_delta
+                self._smooth_angle = self._smooth_angle + 0.35 * (raw_target_angle - self._smooth_angle)
+                rounded_angle = round(self._smooth_angle, 1)
+                if abs(rounded_angle - float(current_angle)) >= 0.3:
+                    self.target_angle = rounded_angle
 
         ratio = dist / max(self._anchor_dist, 1e-4)
         raw_target = max(lo, min(hi, self._base_scale * ratio))

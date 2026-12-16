@@ -10,6 +10,7 @@ from .geometry import (
     finger_posture,
     is_fist,
     is_open_palm,
+    is_relaxed_closed_palm,
     pinch_metrics,
 )
 from .observations import HandObservation
@@ -34,7 +35,7 @@ MAX_MARGINAL_START_DRIFT = 42.0
 BRIEF_LOSS_NS = 135_000_000
 MAX_BRIEF_LOSS_FRAMES = 4
 JUMP_LIMIT = 0.12 * max(BOARD_SIZE)
-HARD_JUMP_LIMIT = 0.15 * max(BOARD_SIZE)
+HARD_JUMP_LIMIT = 0.185 * max(BOARD_SIZE)
 REAPPEAR_RESET_LIMIT = 0.10 * max(BOARD_SIZE)
 REAPPEAR_MAX_RAW_LIMIT = 0.16 * max(BOARD_SIZE)
 DEFAULT_PINCH_START = 0.25
@@ -55,6 +56,12 @@ PALM_ERASER_FRAMES = 4
 PALM_ERASER_RELEASE_FRAMES = 2
 PALM_ERASER_COOLDOWN_NS = 150_000_000
 PALM_ERASER_JUMP_LIMIT = 220.0
+PALM_WIPE_LEG_PX = 45.0
+PALM_WIPE_RETURN_PX = 40.0
+POST_DRAW_PALM_COOLDOWN_NS = 500_000_000
+DOUBLE_OPEN_CLEAR_WINDOW_NS = 3_200_000_000
+DOUBLE_OPEN_CLEAR_COOLDOWN_NS = 2_000_000_000
+DOUBLE_OPEN_CLEAR_PALM_SUPPRESS_NS = 450_000_000
 
 
 @dataclass(frozen=True)
@@ -82,6 +89,7 @@ class GestureEngine:
         z_weight: float = 0.00,
         palm_eraser: bool = False,
         bottom_reach_crop: bool = False,
+        double_open_clear: bool = True,
     ):
         self.filter = OneEuroFilter(min_cutoff, beta)
         self._palm_filter = OneEuroFilter(min_cutoff, beta)
@@ -94,6 +102,7 @@ class GestureEngine:
         self.z_weight = max(0.0, min(1.0, float(z_weight)))
         self.palm_eraser = bool(palm_eraser)
         self.bottom_reach_crop = bool(bottom_reach_crop)
+        self.double_open_clear = bool(double_open_clear)
         self.mode: GestureMode = mode if mode in GESTURE_MODES else "pinch"
         self.active = False
         self.palm_erasing = False
@@ -101,6 +110,17 @@ class GestureEngine:
         self._index_release_frames: int = 0
         self._index_clear_release_frames: int = 0
         self._index_release_pending: bool = False
+        self._doc_stage: int = 0
+        self._double_open_cycle_times: list[int] = []
+        self._doc_cooldown_until_ns: int = 0
+        self._clear_board_pending: bool = False
+        self._palm_suppress_until_ns: int = 0
+        self._palm_wipe_anchor: Point | None = None
+        self._palm_wipe_dir_x: int = 0
+        self._palm_wipe_peak_x: float = 0.0
+        self._palm_wipe_dir_y: int = 0
+        self._palm_wipe_peak_y: float = 0.0
+        self._last_active_ns: int | None = None
         self.reset()
 
     @property
@@ -161,9 +181,65 @@ class GestureEngine:
         self._index_release_pending = False
         self._active_palm: float | None = None
         self._stroke_palm_ref: float | None = None
+        self._last_active_ns = None
+        self._reset_palm_wipe()
+        self._reset_double_open_clear()
+        self._clear_board_pending = False
         self.filter.reset()
         self._palm_filter.reset()
         return events
+
+    def _reset_palm_wipe(self) -> None:
+        self._palm_wipe_anchor = None
+        self._palm_wipe_dir_x = 0
+        self._palm_wipe_peak_x = 0.0
+        self._palm_wipe_dir_y = 0
+        self._palm_wipe_peak_y = 0.0
+
+    def _reset_double_open_clear(self) -> None:
+        self._doc_stage = 0
+        self._double_open_cycle_times.clear()
+
+    def consume_clear_board_gesture(self) -> bool:
+        if self._clear_board_pending:
+            self._clear_board_pending = False
+            return True
+        return False
+
+    def _update_double_open_clear(self, time_ns: int, palm_open: bool, fist_now: bool) -> bool:
+        if not self.double_open_clear or self.active or time_ns < self._doc_cooldown_until_ns:
+            self._reset_double_open_clear()
+            return False
+        self._double_open_cycle_times = [
+            t for t in self._double_open_cycle_times if (time_ns - t) <= DOUBLE_OPEN_CLEAR_WINDOW_NS
+        ]
+        if self._doc_stage == 0:
+            if palm_open:
+                self._doc_stage = 1
+        elif self._doc_stage == 1:
+            if fist_now:
+                self._doc_stage = 2
+        elif self._doc_stage == 2:
+            if palm_open:
+                self._double_open_cycle_times.append(time_ns)
+                self._double_open_cycle_times = [
+                    t for t in self._double_open_cycle_times if (time_ns - t) <= DOUBLE_OPEN_CLEAR_WINDOW_NS
+                ]
+                if len(self._double_open_cycle_times) >= 2:
+                    self._clear_board_pending = True
+                    self._doc_cooldown_until_ns = time_ns + DOUBLE_OPEN_CLEAR_COOLDOWN_NS
+                    self._palm_cooldown_until_ns = max(
+                        self._palm_cooldown_until_ns,
+                        time_ns + DOUBLE_OPEN_CLEAR_PALM_SUPPRESS_NS,
+                    )
+                    self._palm_suppress_until_ns = max(
+                        self._palm_suppress_until_ns,
+                        time_ns + DOUBLE_OPEN_CLEAR_PALM_SUPPRESS_NS,
+                    )
+                    self._reset_double_open_clear()
+                    return True
+                self._doc_stage = 1
+        return False
 
     @staticmethod
     def _is_near_frame_edge(norm_pt: Point | None) -> bool:
@@ -196,6 +272,7 @@ class GestureEngine:
         self._palm_filter.reset()
         self._prev_palm_cursor = None
         self._prev_raw_palm_cursor = None
+        self._reset_palm_wipe()
         if self._loss_since is None:
             self._loss_since = time_ns
         self._loss_frames += 1
@@ -396,33 +473,93 @@ class GestureEngine:
         palm_open = is_open_palm(observation.landmarks, aspect, observation.depths, self.z_weight)
         if self.active:
             self._last_active_ns = time_ns
-        _la = getattr(self, '_last_active_ns', None); recent_draw = (_la is not None and (time_ns - _la) < 250_000_000)
+        _la = getattr(self, "_last_active_ns", None)
+        recent_draw = _la is not None and (time_ns - _la) < 250_000_000
         if (self.active or recent_draw) and observation.landmarks[0][1] > 0.85:
             palm_open = False
+        post_draw_palm_blocked = bool(
+            self.active
+            or (_la is not None and (time_ns - _la) < POST_DRAW_PALM_COOLDOWN_NS)
+        )
+        fist_for_clear = (
+            False
+            if (palm_open or self.active or not self.double_open_clear)
+            else is_relaxed_closed_palm(observation.landmarks, aspect, observation.depths, self.z_weight)
+        )
+        if self._update_double_open_clear(time_ns, palm_open, fist_for_clear):
+            self._palm_streak = 0
+            self._palm_off_streak = 0
+            self._reset_palm_wipe()
+            if self.palm_erasing:
+                self.palm_erasing = False
+                self._palm_filter.reset()
+                self._prev_palm_cursor = None
+                self._prev_raw_palm_cursor = None
+                events += (PenEvent("end", time_ns, eraser=True),)
         if self.palm_eraser:
-            if palm_open:
+            if palm_open and time_ns >= self._palm_suppress_until_ns and not post_draw_palm_blocked:
                 self._palm_streak += 1
                 self._palm_off_streak = 0
-                if self._palm_streak >= PALM_ERASER_FRAMES:
-                    palm_pt = observation.landmarks[9]
-                    if self.bottom_reach_crop:
-                        palm_pt = (
-                            max(0.0, min(1.0, (palm_pt[0] - 0.05) / 0.90)),
-                            max(0.0, min(1.0, palm_pt[1] / 0.90)),
-                        )
-                    if margin > 0.0:
-                        span = max(1.0 - 2.0 * margin, 1e-6)
-                        palm_pt = (
-                            max(0.0, min(1.0, (palm_pt[0] - margin) / span)),
-                            max(0.0, min(1.0, (palm_pt[1] - margin) / span)),
-                        )
-                    else:
-                        palm_pt = (max(0.0, min(1.0, palm_pt[0])), max(0.0, min(1.0, palm_pt[1])))
-                    palm_proj = fit.project(palm_pt, self.mirror)
-                    raw_palm_cursor = (
-                        max(0.0, min(float(BOARD_SIZE[0]), palm_proj[0])),
-                        max(0.0, min(float(BOARD_SIZE[1]), palm_proj[1])),
+                palm_pt = observation.landmarks[9]
+                if self.bottom_reach_crop:
+                    palm_pt = (
+                        max(0.0, min(1.0, (palm_pt[0] - 0.05) / 0.90)),
+                        max(0.0, min(1.0, palm_pt[1] / 0.90)),
                     )
+                if margin > 0.0:
+                    span = max(1.0 - 2.0 * margin, 1e-6)
+                    palm_pt = (
+                        max(0.0, min(1.0, (palm_pt[0] - margin) / span)),
+                        max(0.0, min(1.0, (palm_pt[1] - margin) / span)),
+                    )
+                else:
+                    palm_pt = (max(0.0, min(1.0, palm_pt[0])), max(0.0, min(1.0, palm_pt[1])))
+                palm_proj = fit.project(palm_pt, self.mirror)
+                raw_palm_cursor = (
+                    max(0.0, min(float(BOARD_SIZE[0]), palm_proj[0])),
+                    max(0.0, min(float(BOARD_SIZE[1]), palm_proj[1])),
+                )
+                wipe_triggered = self.palm_erasing
+                if not self.palm_erasing:
+                    px, py = raw_palm_cursor
+                    if self._palm_wipe_anchor is None:
+                        self._palm_wipe_anchor = raw_palm_cursor
+                        self._palm_wipe_dir_x = 0
+                        self._palm_wipe_peak_x = px
+                        self._palm_wipe_dir_y = 0
+                        self._palm_wipe_peak_y = py
+                    else:
+                        ax, ay = self._palm_wipe_anchor
+                        if self._palm_wipe_dir_x == 0:
+                            if abs(px - ax) >= PALM_WIPE_LEG_PX:
+                                self._palm_wipe_dir_x = 1 if px > ax else -1
+                                self._palm_wipe_peak_x = px
+                        elif self._palm_wipe_dir_x == 1:
+                            if px > self._palm_wipe_peak_x:
+                                self._palm_wipe_peak_x = px
+                            elif (self._palm_wipe_peak_x - px) >= PALM_WIPE_RETURN_PX:
+                                wipe_triggered = True
+                        elif self._palm_wipe_dir_x == -1:
+                            if px < self._palm_wipe_peak_x:
+                                self._palm_wipe_peak_x = px
+                            elif (px - self._palm_wipe_peak_x) >= PALM_WIPE_RETURN_PX:
+                                wipe_triggered = True
+                        if not wipe_triggered:
+                            if self._palm_wipe_dir_y == 0:
+                                if abs(py - ay) >= PALM_WIPE_LEG_PX:
+                                    self._palm_wipe_dir_y = 1 if py > ay else -1
+                                    self._palm_wipe_peak_y = py
+                            elif self._palm_wipe_dir_y == 1:
+                                if py > self._palm_wipe_peak_y:
+                                    self._palm_wipe_peak_y = py
+                                elif (self._palm_wipe_peak_y - py) >= PALM_WIPE_RETURN_PX:
+                                    wipe_triggered = True
+                            elif self._palm_wipe_dir_y == -1:
+                                if py < self._palm_wipe_peak_y:
+                                    self._palm_wipe_peak_y = py
+                                elif (py - self._palm_wipe_peak_y) >= PALM_WIPE_RETURN_PX:
+                                    wipe_triggered = True
+                if wipe_triggered:
                     self._palm_filter.min_cutoff = self.filter.min_cutoff
                     self._palm_filter.beta = self.filter.beta
                     if self.active:
@@ -463,6 +600,7 @@ class GestureEngine:
                     return events
             else:
                 self._palm_streak = 0
+                self._reset_palm_wipe()
                 if self.palm_erasing:
                     self._palm_off_streak += 1
                     if self._palm_off_streak >= PALM_ERASER_RELEASE_FRAMES:
@@ -483,6 +621,7 @@ class GestureEngine:
         else:
             self._palm_streak = 0
             self._palm_off_streak = 0
+            self._reset_palm_wipe()
             if self.palm_erasing:
                 self.palm_erasing = False
                 self.armed = True

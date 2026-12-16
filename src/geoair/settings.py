@@ -38,10 +38,15 @@ DEFAULT_RECORD_QUALITY = "standard"
 DEFAULT_RECORD_CLEAN_AUDIO = True
 DEFAULT_RECORD_MIC_DEVICE = ""
 DEFAULT_RECORD_KEEP_MP3 = False
+DEFAULT_RECORD_INCLUDE_UI = False
 DEFAULT_DOCK_SHOW_LABELS = True
 DEFAULT_AERO_GLASS = True
 DEFAULT_BOTTOM_REACH_CROP = True
 DEFAULT_BOTTOM_REACH_PROMPT_SEEN = False
+CAMERA_BG_MODE_VALUES: tuple[str, ...] = ("off", "blur", "remove")
+DEFAULT_CAMERA_BG_MODE = "off"
+DEFAULT_DOUBLE_OPEN_CLEAR = True
+DEFAULT_DISMISSED_UPDATE_VERSION = ""
 
 
 def sanitize_record_quality(value: object) -> str:
@@ -61,6 +66,10 @@ def sanitize_record_keep_mp3(value: object) -> bool:
     return value if isinstance(value, bool) else DEFAULT_RECORD_KEEP_MP3
 
 
+def sanitize_record_include_ui(value: object) -> bool:
+    return value if isinstance(value, bool) else DEFAULT_RECORD_INCLUDE_UI
+
+
 def sanitize_dock_show_labels(value: object) -> bool:
     return value if isinstance(value, bool) else DEFAULT_DOCK_SHOW_LABELS
 
@@ -75,6 +84,23 @@ def sanitize_bottom_reach_crop(value: object) -> bool:
 
 def sanitize_bottom_reach_prompt_seen(value: object) -> bool:
     return value if isinstance(value, bool) else DEFAULT_BOTTOM_REACH_PROMPT_SEEN
+
+
+def sanitize_camera_bg_mode(value: object) -> str:
+    """Return a valid camera background effect mode ('off' | 'blur' | 'remove')."""
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in CAMERA_BG_MODE_VALUES:
+            return lowered
+    return DEFAULT_CAMERA_BG_MODE
+
+
+def sanitize_double_open_clear(value: object) -> bool:
+    return value if isinstance(value, bool) else DEFAULT_DOUBLE_OPEN_CLEAR
+
+
+def sanitize_dismissed_update_version(value: object) -> str:
+    return value.strip() if isinstance(value, str) else DEFAULT_DISMISSED_UPDATE_VERSION
 
 
 def load_settings(path: Path = DEFAULT_SETTINGS_PATH) -> dict:

@@ -39,8 +39,11 @@ def _resolve_roots() -> tuple[Path, Path]:
 
 ROOT, APP_ROOT = _resolve_roots()
 MODEL_PATH = ROOT / "assets" / "models" / "hand_landmarker.task"
+SEGMENTER_MODEL_PATH = ROOT / "assets" / "models" / "selfie_segmenter.tflite"
 APP_ICON_ICO = ROOT / "assets" / "geoair_icon.ico"
 APP_ICON_PNG = ROOT / "assets" / "geoair_icon.png"
+APP_VERSION = "0.8.0"
+GITHUB_REPO = "emirozturkgithub/GeoAir-Studio"
 BOARD_SIZE = (1280, 720)
 TRACKING_GAP_NS = 250_000_000
 

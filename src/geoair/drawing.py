@@ -369,7 +369,7 @@ class StrokeEngine:
         self.shape: ShapeKind = "line"
         self.smart_shapes: bool = False
         self.symmetry: bool = False
-        self.eraser_radius = 17
+        self.eraser_radius = 25
         self.eraser_mode: Literal["stroke", "area"] = "stroke"
         self.erase_previous: Point | None = None
         self.erased: list[Stroke] = []
@@ -388,6 +388,10 @@ class StrokeEngine:
         self._select_last_point: Point | None = None
         self._select_orig_strokes: list[Stroke] = []
         self._select_moved: bool = False
+        self._transform_active: bool = False
+        self._transform_orig_strokes: list[Stroke] = []
+        self._transform_center: Point | None = None
+        self._transform_changed: bool = False
 
     @property
     def eraser(self) -> bool:
@@ -988,6 +992,10 @@ class StrokeEngine:
         self._select_last_point = None
         self._select_orig_strokes.clear()
         self._select_moved = False
+        self._transform_active = False
+        self._transform_orig_strokes.clear()
+        self._transform_center = None
+        self._transform_changed = False
 
     def selection_bounds(self) -> tuple[float, float, float, float] | None:
         if not self.selected_uids:
@@ -1150,6 +1158,172 @@ class StrokeEngine:
         self.revision += 1
         return True
 
+    @staticmethod
+    def _transform_stroke(
+        stroke: Stroke,
+        center: Point,
+        scale: float,
+        angle_deg: float,
+        uid: int | None = None,
+    ) -> Stroke:
+        from math import radians
+
+        cx, cy = center
+        rad = radians(angle_deg)
+        ca, sa = cos(rad), sin(rad)
+
+        def _xform_pt(pt: Point) -> Point:
+            dx = (pt[0] - cx) * scale
+            dy = (pt[1] - cy) * scale
+            return (cx + dx * ca - dy * sa, cy + dx * sa + dy * ca)
+
+        new_angle = stroke.angle
+        new_lp = _xform_pt(stroke.label_point) if stroke.label_point is not None else None
+        radius = effective_width(stroke.width, stroke.pen_type) / 2.0
+
+        if stroke.shape in ("rect", "triangle") and len(stroke.samples) == 2:
+            s0, s1 = stroke.samples[0], stroke.samples[1]
+            if stroke.shape == "rect":
+                x0, x1 = min(s0.point[0], s1.point[0]), max(s0.point[0], s1.point[0])
+                y0, y1 = min(s0.point[1], s1.point[1]), max(s0.point[1], s1.point[1])
+                corners = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
+            else:
+                apex = ((s0.point[0] + s1.point[0]) * 0.5, s0.point[1])
+                right = (s1.point[0], s1.point[1])
+                left = (s0.point[0], s1.point[1])
+                corners = (apex, right, left)
+            new_samples = tuple(
+                Sample(_xform_pt(c), s0.time_ns if idx == 0 else s1.time_ns, s0.ratio)
+                for idx, c in enumerate(corners)
+            )
+            segs = shape_segments(stroke.shape, new_samples[0].point, new_samples[-1].point, new_samples, new_angle)
+            pts = [pt for seg in segs for pt in seg]
+            xs, ys = zip(*pts)
+            new_bounds = (min(xs) - radius, min(ys) - radius, max(xs) + radius, max(ys) + radius)
+        elif stroke.shape == "ellipse" and len(stroke.samples) >= 2:
+            s0, s1 = stroke.samples[0], stroke.samples[-1]
+            ecx = (s0.point[0] + s1.point[0]) * 0.5
+            ecy = (s0.point[1] + s1.point[1]) * 0.5
+            rx = max(2.0, abs(s1.point[0] - s0.point[0]) * 0.5 * scale)
+            ry = max(2.0, abs(s1.point[1] - s0.point[1]) * 0.5 * scale)
+            ncx, ncy = _xform_pt((ecx, ecy))
+            new_samples = (
+                Sample((ncx - rx, ncy - ry), s0.time_ns, s0.ratio),
+                Sample((ncx + rx, ncy + ry), s1.time_ns, s1.ratio),
+            )
+            new_angle = stroke.angle + rad
+            segs = shape_segments("ellipse", new_samples[0].point, new_samples[-1].point, new_samples, new_angle)
+            pts = [pt for seg in segs for pt in seg]
+            xs, ys = zip(*pts)
+            new_bounds = (min(xs) - radius, min(ys) - radius, max(xs) + radius, max(ys) + radius)
+        else:
+            new_samples = tuple(Sample(_xform_pt(s.point), s.time_ns, s.ratio) for s in stroke.samples)
+            if stroke.shape == "text":
+                xs = [s.point[0] for s in new_samples]
+                ys = [s.point[1] for s in new_samples]
+                new_bounds = (min(xs), min(ys), max(xs), max(ys))
+            elif stroke.shape == "keypoint":
+                xs = [s.point[0] for s in new_samples]
+                ys = [s.point[1] for s in new_samples]
+                kp_r = 12.0
+                new_bounds = (min(xs) - kp_r, min(ys) - kp_r, max(xs) + kp_r, max(ys) + kp_r)
+            elif stroke.shape is not None:
+                segs = shape_segments(stroke.shape, new_samples[0].point, new_samples[-1].point, new_samples, new_angle)
+                pts = [pt for seg in segs for pt in seg] if segs else [s.point for s in new_samples]
+                xs, ys = zip(*pts)
+                new_bounds = (min(xs) - radius, min(ys) - radius, max(xs) + radius, max(ys) + radius)
+            else:
+                xs = [s.point[0] for s in new_samples]
+                ys = [s.point[1] for s in new_samples]
+                new_bounds = (min(xs) - radius, min(ys) - radius, max(xs) + radius, max(ys) + radius)
+
+        return Stroke(
+            uid=stroke.uid if uid is None else uid,
+            samples=new_samples,
+            color=stroke.color,
+            width=stroke.width,
+            bounds=new_bounds,
+            pen_type=stroke.pen_type,
+            shape=stroke.shape,
+            angle=new_angle,
+            label=stroke.label,
+            label_point=new_lp,
+            is_graph=stroke.is_graph,
+            graph_id=stroke.graph_id,
+        )
+
+    def begin_selection_transform(self) -> Point | None:
+        self.finish()
+        bounds = self.selection_bounds()
+        if bounds is None or not self.selected_uids:
+            return None
+        origs = [s for s in self.strokes if s.uid in self.selected_uids]
+        if not origs:
+            return None
+        self._transform_orig_strokes = origs
+        self._transform_center = ((bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5)
+        self._transform_active = True
+        self._transform_changed = False
+        return self._transform_center
+
+    def transform_selection(self, scale: float = 1.0, angle_deg: float = 0.0) -> bool:
+        if not self._transform_active:
+            if self.begin_selection_transform() is None:
+                return False
+        if not self._transform_orig_strokes or self._transform_center is None:
+            return False
+        clamped_scale = max(0.25, min(4.0, float(scale)))
+        orig_by_uid = {s.uid: s for s in self._transform_orig_strokes}
+        new_strokes: list[Stroke] = []
+        for s in self.strokes:
+            orig = orig_by_uid.get(s.uid)
+            if orig is not None:
+                new_strokes.append(
+                    self._transform_stroke(orig, self._transform_center, clamped_scale, float(angle_deg))
+                )
+            else:
+                new_strokes.append(s)
+        self.strokes = new_strokes
+        self.point_count = sum(len(s.samples) for s in self.strokes)
+        self._transform_changed = True
+        self.revision += 1
+        return True
+
+    def commit_selection_transform(self) -> bool:
+        if not self._transform_active:
+            return False
+        committed_any = False
+        if self._transform_changed and self._transform_orig_strokes:
+            orig_uids = {s.uid for s in self._transform_orig_strokes}
+            new_strokes: list[Stroke] = []
+            added_many: list[Stroke] = []
+            new_selected: set[int] = set()
+            for s in self.strokes:
+                if s.uid in orig_uids:
+                    self.next_uid += 1
+                    committed = replace(s, uid=self.next_uid)
+                    new_strokes.append(committed)
+                    added_many.append(committed)
+                    new_selected.add(committed.uid)
+                else:
+                    new_strokes.append(s)
+            self.strokes = new_strokes
+            self.selected_uids = new_selected
+            self.point_count = sum(len(s.samples) for s in self.strokes)
+            self._remember(
+                UndoAction(
+                    removed=tuple(self._transform_orig_strokes),
+                    added_many=tuple(added_many),
+                )
+            )
+            self.revision += 1
+            committed_any = True
+        self._transform_active = False
+        self._transform_orig_strokes.clear()
+        self._transform_center = None
+        self._transform_changed = False
+        return committed_any
+
     def delete_selected(self) -> int:
         self.finish()
         if not self.selected_uids:
@@ -1198,6 +1372,43 @@ class StrokeEngine:
         if not originals:
             return 0
         self.strokes = new_strokes
+        self._remember(UndoAction(removed=tuple(originals), added_many=tuple(updated)))
+        self.revision += 1
+        return len(originals)
+
+    def restyle_selected(
+        self,
+        *,
+        color: str | None = None,
+        width: int | None = None,
+    ) -> int:
+        if not self.selected_uids or (color is None and width is None):
+            return 0
+        new_width = max(2, min(24, int(width))) if width is not None else None
+        originals: list[Stroke] = []
+        updated: list[Stroke] = []
+        new_strokes: list[Stroke] = []
+        new_selected: set[int] = set()
+        for s in self.strokes:
+            if s.uid in self.selected_uids:
+                target_color = color if color is not None else s.color
+                target_width = new_width if new_width is not None else s.width
+                if target_color == s.color and target_width == s.width:
+                    new_strokes.append(s)
+                    new_selected.add(s.uid)
+                    continue
+                originals.append(s)
+                self.next_uid += 1
+                ns = replace(s, uid=self.next_uid, color=target_color, width=target_width)
+                updated.append(ns)
+                new_strokes.append(ns)
+                new_selected.add(ns.uid)
+            else:
+                new_strokes.append(s)
+        if not originals:
+            return 0
+        self.strokes = new_strokes
+        self.selected_uids = new_selected
         self._remember(UndoAction(removed=tuple(originals), added_many=tuple(updated)))
         self.revision += 1
         return len(originals)

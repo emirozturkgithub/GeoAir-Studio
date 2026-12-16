@@ -11,7 +11,7 @@ goto parse_args
 :args_done
 set "VENV_PY=.venv\Scripts\python.exe"
 
-echo GeoAir Studio v0.4.1 kurulumu baslatiliyor...
+echo GeoAir Studio v0.7 kurulumu baslatiliyor...
 echo.
 
 if exist "%VENV_PY%" goto install

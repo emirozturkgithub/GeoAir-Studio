@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from geoair.config import BOARD_SIZE
 from geoair.drawing import StrokeEngine
-from geoair.geometry import finger_posture, pinch_ratio
+from geoair.geometry import Fit, finger_posture, pinch_ratio
 from geoair.gestures import GestureEngine, PenEvent
 from geoair.observations import HandObservation
 from geoair.tracking import HandTrackingEngine
@@ -1256,18 +1256,18 @@ class SingleFingerModeTests(unittest.TestCase):
 
         # 1) is_open_palm returns True even near bottom (wrist_y=0.88), while GestureEngine suppresses
         # palm eraser during an active stroke at wrist_y > 0.85 and triggers it only when inactive.
-        def make_palm(wrist_y: float):
-            pts = [(0.5, 0.5)] * 21
-            pts[0] = (0.5, wrist_y)
-            pts[9] = (0.5, wrist_y - 0.30)
-            pts[5] = (0.42, wrist_y - 0.28)
-            pts[17] = (0.58, wrist_y - 0.26)
-            pts[3] = (0.38, wrist_y - 0.16)
-            pts[4] = (0.28, wrist_y - 0.28)
-            pts[6], pts[8] = (0.42, wrist_y - 0.44), (0.42, wrist_y - 0.60)
-            pts[10], pts[12] = (0.50, wrist_y - 0.46), (0.50, wrist_y - 0.62)
-            pts[14], pts[16] = (0.56, wrist_y - 0.44), (0.56, wrist_y - 0.58)
-            pts[18], pts[20] = (0.62, wrist_y - 0.38), (0.64, wrist_y - 0.50)
+        def make_palm(wrist_y: float, dx: float = 0.0):
+            pts = [(0.5 + dx, 0.5)] * 21
+            pts[0] = (0.5 + dx, wrist_y)
+            pts[9] = (0.5 + dx, wrist_y - 0.30)
+            pts[5] = (0.42 + dx, wrist_y - 0.28)
+            pts[17] = (0.58 + dx, wrist_y - 0.26)
+            pts[3] = (0.38 + dx, wrist_y - 0.16)
+            pts[4] = (0.28 + dx, wrist_y - 0.28)
+            pts[6], pts[8] = (0.42 + dx, wrist_y - 0.44), (0.42 + dx, wrist_y - 0.60)
+            pts[10], pts[12] = (0.50 + dx, wrist_y - 0.46), (0.50 + dx, wrist_y - 0.62)
+            pts[14], pts[16] = (0.56 + dx, wrist_y - 0.44), (0.56 + dx, wrist_y - 0.58)
+            pts[18], pts[20] = (0.62 + dx, wrist_y - 0.38), (0.64 + dx, wrist_y - 0.50)
             return tuple(pts)
 
         self.assertTrue(is_open_palm(make_palm(0.80), 16 / 9))
@@ -1281,13 +1281,13 @@ class SingleFingerModeTests(unittest.TestCase):
         palm_eng.update(_pinch_obs(10, 0.18, x=0.45, y=0.50))
         palm_eng.update(_pinch_obs(40, 0.18, x=0.45, y=0.50))
         self.assertTrue(palm_eng.active)
-        for i in range(PALM_ERASER_FRAMES + 1):
-            palm_eng.update(HandObservation((70 + i * 30) * 1_000_000, BOARD_SIZE, palm_bottom))
+        for i, dx in enumerate((0.0, 0.06, 0.0, 0.06, 0.0)):
+            palm_eng.update(HandObservation((70 + i * 30) * 1_000_000, BOARD_SIZE, make_palm(0.88, dx=dx)))
         self.assertFalse(palm_eng.palm_erasing)
 
         idle_eng = GestureEngine(mirror=False, palm_eraser=True)
-        for i in range(PALM_ERASER_FRAMES):
-            idle_eng.update(HandObservation((i + 1) * 30_000_000, BOARD_SIZE, palm_bottom))
+        for i, dx in enumerate((0.0, 0.06, 0.0, 0.03)):
+            idle_eng.update(HandObservation((i + 1) * 30_000_000, BOARD_SIZE, make_palm(0.88, dx=dx)))
         self.assertTrue(idle_eng.palm_erasing)
 
         # 2) bottom_reach_crop=True maps x:0.05..0.95, y:0.00..0.90 1:1 onto BOARD_SIZE
@@ -1580,9 +1580,9 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
             cx, cy = norm_xy
             # Place landmark 8 & 9 near norm_xy with all 5 fingers clearly open (is_open_palm=True)
             pts = [(cx, cy)] * 21
-            pts[0] = (cx, min(0.95, cy + 0.30))
+            pts[0] = (cx, cy + 0.30)
             pts[5] = (max(0.05, cx - 0.04), cy + 0.12)
-            pts[9] = (cx, min(0.90, cy + 0.10))  # palm = 0.20
+            pts[9] = (cx, cy + 0.10)  # palm = 0.20
             pts[13] = (min(0.95, cx + 0.03), cy + 0.12)
             pts[17] = (min(0.95, cx + 0.06), cy + 0.13)
             pts[2] = (max(0.04, cx - 0.06), cy + 0.22)
@@ -1604,26 +1604,31 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
             window._start_camera()
             window.palm_eraser_check.setChecked(True)
 
-            btn = window.header_clear_btn
+            btn = window.ders_clear_btn
             clicks = []
             btn.clicked.connect(lambda: clicks.append(True))
 
             # Map floating header_clear_btn center into normalized camera coordinates
             btn_root_pt = btn.mapTo(window._root, btn.rect().center())
             board_pos = window.board.mapFrom(window._root, btn_root_pt)
-            bx = float(board_pos.x()) * BOARD_SIZE[0] / max(1, window.board.width())
-            by = float(board_pos.y()) * BOARD_SIZE[1] / max(1, window.board.height())
+            fit_in = Fit.inside(BOARD_SIZE, (max(1, window.board.width()), max(1, window.board.height())))
+            bx = (float(board_pos.x()) - fit_in.x) * BOARD_SIZE[0] / max(1.0, fit_in.width)
+            by = (float(board_pos.y()) - fit_in.y) * BOARD_SIZE[1] / max(1.0, fit_in.height)
             fit = Fit.cover(BOARD_SIZE, BOARD_SIZE)
             norm_btn = fit.unproject((bx, by), mirror=window.gesture.mirror)
+            if getattr(window.gesture, 'bottom_reach_crop', False):
+                norm_btn = (0.05 + norm_btn[0] * 0.90, norm_btn[1] * 0.90)
 
             base_ns = perf_counter_ns() + 100_000_000
             t_ms = base_ns // 1_000_000
 
-            # 1) Five open fingers over header_clear_btn (even across > DWELL_NS) MUST block hover/dwell/click
+            # 1) Five open fingers wiping over ders_clear_btn (even across > DWELL_NS) MUST block hover/dwell/click
             dwell_ms = DWELL_NS // 1_000_000
-            for step_ms in (0, 100, 200, 300, 420, 540, 660, dwell_ms + 150):
+            wipe_dx = (0.0, 0.06, 0.0, -0.06, 0.0, 0.06, 0.0, 0.0)
+            for idx, step_ms in enumerate((0, 100, 200, 300, 420, 540, 660, dwell_ms + 150)):
                 cur_ns = (t_ms + step_ms) * 1_000_000
-                window.session.output.publish(open_palm_over(t_ms + step_ms, norm_btn))
+                wx = max(0.14, min(0.86, norm_btn[0] + wipe_dx[idx]))
+                window.session.output.publish(open_palm_over(t_ms + step_ms, (wx, norm_btn[1])))
                 with patch("geoair.ui.perf_counter_ns", return_value=cur_ns):
                     window._tick()
                 self.assertEqual(window.board.air_dwell_progress, 0.0)
@@ -1732,6 +1737,238 @@ class CursorAndGestureSelectorQtTests(unittest.TestCase):
         self.assertEqual(img.pixelColor(40, 40).name(), "#111113")
         ring_px = img.pixelColor(47, 40)
         self.assertGreater(ring_px.blue(), ring_px.red() + 60)
+
+    def test_top_tools_bar_popovers_and_equation_panel_air_hit_while_header_stays_mouse_only(self):
+        from PySide6.QtCore import QPoint, QRect
+        from geoair.ui import MainWindow
+
+        window = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            window.resize(1280, 760)
+            window.show()
+            self.app.processEvents()
+
+            def center_in_board(widget):
+                root_pt = widget.mapTo(window._root, widget.rect().center())
+                board_pos = window.board.mapFrom(window._root, root_pt)
+                fit_in = Fit.inside(BOARD_SIZE, (max(1, window.board.width()), max(1, window.board.height())))
+                bx = (float(board_pos.x()) - fit_in.x) * BOARD_SIZE[0] / max(1.0, fit_in.width)
+                by = (float(board_pos.y()) - fit_in.y) * BOARD_SIZE[1] / max(1.0, fit_in.height)
+                return (bx, by)
+
+            # 1) top_tools_bar buttons respond to air-dwell
+            for top_btn in (
+                window.ders_env_btn,
+                window.ders_guide_btn,
+                window.ders_fx_btn,
+                window.ders_image_btn,
+                window.ders_save_btn,
+            ):
+                hit_btn, in_ui, _rpt = window._air_button_at_board_point(center_in_board(top_btn))
+                self.assertIs(hit_btn, top_btn)
+                self.assertTrue(in_ui)
+
+            # 2) env_pop and guide_pop respond when open
+            window._open_dock_popover("env")
+            self.app.processEvents()
+            env_choice = window._pop_env_buttons["chalkboard_green"]
+            hit_env, in_env, _ = window._air_button_at_board_point(center_in_board(env_choice))
+            self.assertIs(hit_env, env_choice)
+            self.assertTrue(in_env)
+
+            window._open_dock_popover("guide")
+            self.app.processEvents()
+            gd_choice = window._pop_guide_buttons["axes"]
+            hit_gd, in_gd, _ = window._air_button_at_board_point(center_in_board(gd_choice))
+            self.assertIs(hit_gd, gd_choice)
+            self.assertTrue(in_gd)
+            window._close_all_popovers()
+
+            # 3) equation_panel sits below top_tools_bar (no Kaydet overlap) & its buttons are air-clickable
+            window._toggle_equation_panel()
+            self.app.processEvents()
+            eq_top_root = window.equation_panel.mapTo(window._root, QPoint(0, 0)).y()
+            tb_bottom_root = window.top_tools_bar.y() + window.top_tools_bar.height()
+            self.assertGreaterEqual(eq_top_root, tb_bottom_root + 8)
+            eq_root_rect = QRect(window.equation_panel.mapTo(window._root, QPoint(0, 0)), window.equation_panel.size())
+            self.assertFalse(eq_root_rect.intersects(window.top_tools_bar.geometry()))
+
+            for eq_btn in (
+                window.equation_panel.plot_btn,
+                window.equation_panel.axes_btn,
+                window.equation_panel.keypad_toggle_btn,
+            ):
+                hit_eq, in_eq, _ = window._air_button_at_board_point(center_in_board(eq_btn))
+                self.assertIs(hit_eq, eq_btn)
+                self.assertTrue(in_eq)
+
+            # 4) Mouse-only locked controls MUST remain blocked from air-dwell
+            window.settings_toggle.setChecked(True)
+            self.app.processEvents()
+            for locked_btn in (
+                window.header_clear_btn,
+                window.fullscreen_fab,
+                window.onboarding_start_btn,
+                window.settings_toggle,
+                window.advanced_toggle,
+            ):
+                hit_locked, in_locked, _ = window._air_button_at_board_point(center_in_board(locked_btn))
+                self.assertIsNone(hit_locked)
+                self.assertFalse(in_locked)
+
+            # 5) Active stroke blocks ALL air UI hits
+            window.drawing.handle(PenEvent("begin", 1_000_000, (400.0, 400.0), 0.2), 0.25)
+            self.assertTrue(window.drawing.has_active)
+            self.assertEqual(window._air_button_at_board_point(center_in_board(window.ders_fx_btn)), (None, False, None))
+            self.assertEqual(
+                window._air_button_at_board_point(center_in_board(window.equation_panel.plot_btn)),
+                (None, False, None),
+            )
+            window.drawing.finish()
+        finally:
+            window.close()
+
+    def test_palm_eraser_disabled_in_select_and_shape_modes_enabled_in_pen_and_eraser(self):
+        from geoair.ui import MainWindow
+
+        def _open_palm_obs(ms: int, x: float = 0.5, y: float = 0.5):
+            return _pose_obs(
+                ms,
+                index_ext=True,
+                middle_ext=True,
+                ring_ext=True,
+                pinky_ext=True,
+                thumb_spread=0.95,
+                thumb_ext=True,
+                x=x,
+                y=y,
+            )
+
+        window = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            window.palm_eraser_check.setChecked(True)
+            window._select_tool("pen")
+            self.assertTrue(window.gesture.palm_eraser)
+
+            window._select_tool("select")
+            self.assertFalse(window.gesture.palm_eraser)
+            # Feeding open-palm wipe frames in select mode must NOT trigger palm erasing
+            wipe_xs = (0.45, 0.55, 0.45, 0.55, 0.45, 0.55)
+            for idx, wx in enumerate(wipe_xs):
+                events = window.gesture.update(_open_palm_obs(idx * 40, x=wx, y=0.5))
+                self.assertFalse(any(ev.eraser for ev in events))
+            self.assertFalse(window.gesture.palm_erasing)
+
+            window._select_tool("shape")
+            self.assertFalse(window.gesture.palm_eraser)
+            for idx, wx in enumerate(wipe_xs, start=6):
+                events = window.gesture.update(_open_palm_obs(idx * 40, x=wx, y=0.5))
+                self.assertFalse(any(ev.eraser for ev in events))
+            self.assertFalse(window.gesture.palm_erasing)
+
+            window._select_tool("eraser")
+            self.assertTrue(window.gesture.palm_eraser)
+
+            window._select_tool("pen")
+            self.assertTrue(window.gesture.palm_eraser)
+        finally:
+            window.close()
+
+    def test_air_pinch_drag_updates_equation_panel_live_slider(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QSlider
+        from geoair.ui import MainWindow
+
+        class _StubQueue:
+            def __init__(self):
+                self.items = []
+
+            def drain(self):
+                out = list(self.items)
+                self.items.clear()
+                return out, 0
+
+        class _StubFrames:
+            def peek(self):
+                return None
+
+        class _StubSession:
+            alive = True
+
+            def __init__(self):
+                self.output = _StubQueue()
+                self.frames = _StubFrames()
+
+            def status(self):
+                return None, None
+
+        window = MainWindow(auto_scan=False, settings_path=None)
+        try:
+            window.resize(1280, 760)
+            window.show()
+            window._dismiss_onboarding_card()
+            window._toggle_equation_panel()
+            window._plot_equation("a*x^2 + b")
+            self.app.processEvents()
+
+            eq_sliders = [s for s in window.equation_panel.findChildren(QSlider) if s.isVisible()]
+            self.assertTrue(eq_sliders, "Expected visible live parameter slider in equation_panel")
+            target_slider = eq_sliders[0]
+            self.assertIn(target_slider, window._air_slider_candidates())
+
+            def slider_point_in_board(sl: QSlider, frac_x: float) -> tuple[float, float]:
+                local_pt = QPoint(int(round(sl.width() * frac_x)), sl.height() // 2)
+                root_pt = sl.mapTo(window._root, local_pt)
+                board_pos = window.board.mapFrom(window._root, root_pt)
+                fit_in = Fit.inside(BOARD_SIZE, (max(1, window.board.width()), max(1, window.board.height())))
+                bx = (float(board_pos.x()) - fit_in.x) * BOARD_SIZE[0] / max(1.0, fit_in.width)
+                by = (float(board_pos.y()) - fit_in.y) * BOARD_SIZE[1] / max(1.0, fit_in.height)
+                return (bx, by)
+
+            pt_left = slider_point_in_board(target_slider, 0.20)
+            pt_right = slider_point_in_board(target_slider, 0.85)
+
+            stub = _StubSession()
+            window.session = stub
+            window.accept_from = 0
+
+            # 1) Air pinch "begin" grabs the live slider at ~20%
+            obs1 = _pinch_obs(100, 0.20)
+            with patch.object(
+                window.gesture,
+                "update",
+                return_value=(PenEvent("begin", obs1.time_ns, pt_left, 0.20),),
+            ):
+                stub.output.items.append(obs1)
+                window._tick()
+            self.assertIs(window._air_drag_slider, target_slider)
+            val_after_begin = target_slider.value()
+
+            # 2) Air pinch "point" drags the live slider to ~85%
+            obs2 = _pinch_obs(133, 0.20)
+            with patch.object(
+                window.gesture,
+                "update",
+                return_value=(PenEvent("point", obs2.time_ns, pt_right, 0.20),),
+            ):
+                stub.output.items.append(obs2)
+                window._tick()
+            self.assertIs(window._air_drag_slider, target_slider)
+            self.assertGreater(target_slider.value(), val_after_begin)
+
+            # 3) Air pinch "end" releases the slider drag cleanly
+            obs3 = _pinch_obs(166, 0.60)
+            with patch.object(
+                window.gesture,
+                "update",
+                return_value=(PenEvent("end", obs3.time_ns, pt_right, 0.60, opening=True),),
+            ):
+                stub.output.items.append(obs3)
+                window._tick()
+            self.assertIsNone(window._air_drag_slider)
+        finally:
+            window.session = None
+            window.close()
 
 class ImprovedTrackingEngineTests(unittest.TestCase):
     def test_active_margin_maps_inner_camera_box_to_full_board(self):
@@ -1849,25 +2086,26 @@ class ImprovedTrackingEngineTests(unittest.TestCase):
         pts[18], pts[20] = (0.62, 0.42), (0.64, 0.30)
         self.assertTrue(is_open_palm(tuple(pts), 16 / 9))
     def test_open_palm_auto_eraser_triggers_and_restores(self):
-        engine = GestureEngine(palm_eraser=True)
-        open_pts = [(0.5, 0.5)] * 21
-        open_pts[0] = (0.5, 0.80)
-        open_pts[9] = (0.5, 0.50)
-        open_pts[5] = (0.42, 0.52)
-        open_pts[17] = (0.58, 0.54)
-        open_pts[3] = (0.38, 0.64)
-        open_pts[4] = (0.28, 0.52)
-        open_pts[6], open_pts[8] = (0.42, 0.36), (0.42, 0.20)
-        open_pts[10], open_pts[12] = (0.50, 0.34), (0.50, 0.18)
-        open_pts[14], open_pts[16] = (0.56, 0.36), (0.56, 0.22)
-        open_pts[18], open_pts[20] = (0.62, 0.42), (0.64, 0.30)
-        open_tuple = tuple(open_pts)
+        def make_open(ms: int, dx: float = 0.0, dy: float = 0.0) -> HandObservation:
+            open_pts = [(0.5 + dx, 0.5 + dy)] * 21
+            open_pts[0] = (0.5 + dx, 0.80 + dy)
+            open_pts[9] = (0.5 + dx, 0.50 + dy)
+            open_pts[5] = (0.42 + dx, 0.52 + dy)
+            open_pts[17] = (0.58 + dx, 0.54 + dy)
+            open_pts[3] = (0.38 + dx, 0.64 + dy)
+            open_pts[4] = (0.28 + dx, 0.52 + dy)
+            open_pts[6], open_pts[8] = (0.42 + dx, 0.36 + dy), (0.42 + dx, 0.20 + dy)
+            open_pts[10], open_pts[12] = (0.50 + dx, 0.34 + dy), (0.50 + dx, 0.18 + dy)
+            open_pts[14], open_pts[16] = (0.56 + dx, 0.36 + dy), (0.56 + dx, 0.22 + dy)
+            open_pts[18], open_pts[20] = (0.62 + dx, 0.42 + dy), (0.64 + dx, 0.30 + dy)
+            return HandObservation(ms * 1_000_000, (1280, 720), tuple(open_pts))
 
-        # 4 consecutive open palm frames trigger eraser begin
+        engine = GestureEngine(palm_eraser=True)
+
+        # Back-and-forth wipe triggers eraser begin, then continues emitting eraser point events
         events = []
-        for i in range(5):
-            obs = HandObservation(i * 30_000_000, (1280, 720), open_tuple)
-            events.extend(engine.update(obs))
+        for i, dx in enumerate((-0.05, 0.05, -0.05, -0.02)):
+            events.extend(engine.update(make_open(i * 30, dx=dx)))
         self.assertTrue(engine.palm_erasing)
         self.assertTrue(any(e.kind == "begin" and e.eraser for e in events))
         self.assertTrue(any(e.kind == "point" and e.eraser for e in events))
@@ -1878,6 +2116,59 @@ class ImprovedTrackingEngineTests(unittest.TestCase):
             end_events.extend(engine.update(_pinch_obs(200 + i * 30, 0.65)))
         self.assertFalse(engine.palm_erasing)
         self.assertTrue(any(e.kind == "end" and e.eraser for e in end_events))
+
+    def test_palm_eraser_requires_back_and_forth_wipe_not_static_or_one_way(self):
+        def make_open(ms: int, x: float = 0.50, y: float = 0.50) -> HandObservation:
+            dx = x - 0.50
+            dy = y - 0.50
+            pts = [(0.5 + dx, 0.5 + dy)] * 21
+            pts[0] = (0.5 + dx, 0.80 + dy)
+            pts[9] = (0.5 + dx, 0.50 + dy)
+            pts[5] = (0.42 + dx, 0.52 + dy)
+            pts[17] = (0.58 + dx, 0.54 + dy)
+            pts[3] = (0.38 + dx, 0.64 + dy)
+            pts[4] = (0.28 + dx, 0.52 + dy)
+            pts[6], pts[8] = (0.42 + dx, 0.36 + dy), (0.42 + dx, 0.20 + dy)
+            pts[10], pts[12] = (0.50 + dx, 0.34 + dy), (0.50 + dx, 0.18 + dy)
+            pts[14], pts[16] = (0.56 + dx, 0.36 + dy), (0.56 + dx, 0.22 + dy)
+            pts[18], pts[20] = (0.62 + dx, 0.42 + dy), (0.64 + dx, 0.30 + dy)
+            return HandObservation(ms * 1_000_000, BOARD_SIZE, tuple(pts))
+
+        # 1) Static open palm (10 frames) must NEVER trigger palm eraser
+        engine = GestureEngine(mirror=False, palm_eraser=True)
+        for i in range(10):
+            evs = engine.update(make_open(i * 30, x=0.50, y=0.50))
+            self.assertFalse(any(e.eraser for e in evs))
+        self.assertFalse(engine.palm_erasing)
+
+        # 2) One-way open palm slide (leaving space / carriage return: x 0.30 -> 0.70) must NEVER trigger
+        engine2 = GestureEngine(mirror=False, palm_eraser=True)
+        for i in range(9):
+            x_val = 0.30 + i * 0.05
+            evs = engine2.update(make_open(i * 30, x=x_val, y=0.50))
+            self.assertFalse(any(e.eraser for e in evs))
+        self.assertFalse(engine2.palm_erasing)
+
+        # 3) Intentional back-and-forth wipe (x: 0.45 -> 0.56 -> 0.45) triggers palm eraser & closes on non-open hand
+        engine3 = GestureEngine(mirror=False, palm_eraser=True)
+        wipe_events = []
+        for i, wx in enumerate((0.45, 0.56, 0.45, 0.48)):
+            wipe_events.extend(engine3.update(make_open(i * 30, x=wx, y=0.50)))
+        self.assertTrue(engine3.palm_erasing)
+        self.assertTrue(any(e.kind == "begin" and e.eraser for e in wipe_events))
+        self.assertTrue(any(e.kind == "point" and e.eraser for e in wipe_events))
+
+        close_events = []
+        for i in range(3):
+            close_events.extend(engine3.update(_pinch_obs(200 + i * 30, 0.65)))
+        self.assertFalse(engine3.palm_erasing)
+        self.assertTrue(any(e.kind == "end" and e.eraser for e in close_events))
+
+        # 4) Vertical back-and-forth wipe also triggers palm eraser
+        engine4 = GestureEngine(mirror=False, palm_eraser=True)
+        for i, wy in enumerate((0.45, 0.56, 0.45)):
+            engine4.update(make_open(i * 30, x=0.50, y=wy))
+        self.assertTrue(engine4.palm_erasing)
 
     def test_pinch_release_with_custom_thresholds_and_open_palm_never_sticks(self):
         def make_open_palm_obs(ms: int, dx: float = 0.0) -> HandObservation:

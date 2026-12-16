@@ -26,12 +26,17 @@ FLICKER_KEEP_DIST = 0.08
 STROKE_LOCK_MAX_DIST = 0.28
 DUPLICATE_HAND_IOU = 0.45
 DUPLICATE_HAND_MIN_DIST = 0.09
-MIN_HAND_DETECTION_CONFIDENCE = 0.66
-MIN_HAND_PRESENCE_CONFIDENCE = 0.55
-MIN_TRACKING_CONFIDENCE = 0.35
+MIN_HAND_DETECTION_CONFIDENCE = 0.48
+MIN_HAND_PRESENCE_CONFIDENCE = 0.40
+MIN_TRACKING_CONFIDENCE = 0.26
 HAND_ONSET_CONFIRM_FRAMES = 2
 HAND_ONSET_MAX_DIST = 0.20
 ONSET_REACQUIRE_GRACE_FRAMES = 4
+OPTICAL_FLOW_MIN_Y = 0.68
+OPTICAL_FLOW_MAX_FRAMES = 36
+OPTICAL_FLOW_MAX_STEP_NORM = 0.09
+OPTICAL_FLOW_MAX_ERR = 28.0
+OPTICAL_FLOW_WORK_WIDTH = 320
 
 
 def normalize_dominant_hand(value: object) -> DominantHand:
@@ -320,6 +325,7 @@ class HandTrackingEngine:
         enable_dynamic_roi: bool = True,
         enable_low_light: bool = True,
         onset_confirm_frames: int = HAND_ONSET_CONFIRM_FRAMES,
+        tracking_mode: str = "pinch",
     ):
         path = require_model(path)
         import cv2
@@ -334,6 +340,7 @@ class HandTrackingEngine:
         self.enable_dynamic_roi: bool = bool(enable_dynamic_roi)
         self.enable_low_light: bool = bool(enable_low_light)
         self.onset_confirm_frames: int = max(1, int(onset_confirm_frames))
+        self._tracking_mode: str = "index" if str(tracking_mode).strip().lower() == "index" else "pinch"
         self._clahe = (
             cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
             if hasattr(cv2, "createCLAHE")
@@ -349,6 +356,13 @@ class HandTrackingEngine:
         self._hand_confirmed: bool = False
         self._onset_streak: int = 0
         self._onset_center: Point | None = None
+        self._last_primary_landmarks: tuple[Point, ...] = ()
+        self._last_primary_depths: tuple[float, ...] = ()
+        self._last_primary_world: tuple[Point3D, ...] = ()
+        self._last_primary_handedness: str = ""
+        self._prev_gray = None
+        self._of_frames: int = 0
+        self.last_optical_flow_used: bool = False
         self.last_roi: RoiBox | None = None
         self.last_low_light_enhanced: bool = False
 
@@ -386,6 +400,14 @@ class HandTrackingEngine:
             self._hand_confirmed = False
             self._onset_streak = 0
             self._onset_center = None
+            self._last_primary_landmarks = ()
+            self._reset_optical_flow()
+
+    def set_tracking_mode(self, mode: str) -> None:
+        new_mode = "index" if str(mode).strip().lower() == "index" else "pinch"
+        if new_mode != self._tracking_mode:
+            self._tracking_mode = new_mode
+            self._reset_optical_flow()
 
     def set_stroke_lock(self, locked: bool) -> None:
         was_locked = bool(getattr(self, "_stroke_locked", False))
@@ -396,6 +418,150 @@ class HandTrackingEngine:
             # second hand is detected without waiting for ROI refresh.
             self._roi = None
             self._roi_streak = 0
+            self._reset_optical_flow()
+
+    def _reset_optical_flow(self) -> None:
+        self._of_frames = 0
+        self._prev_gray = None
+        self.last_optical_flow_used = False
+
+    def _to_flow_gray(self, frame):
+        cv = self.cv
+        if (
+            frame is None
+            or not hasattr(frame, "dtype")
+            or not hasattr(frame, "shape")
+            or len(frame.shape) < 2
+            or not hasattr(cv, "cvtColor")
+        ):
+            return None
+        fh, fw = frame.shape[:2]
+        if fw < 16 or fh < 16:
+            return None
+        work = frame
+        if fw > OPTICAL_FLOW_WORK_WIDTH and hasattr(cv, "resize"):
+            target_h = max(16, int(round(OPTICAL_FLOW_WORK_WIDTH * fh / fw)))
+            work = cv.resize(
+                frame,
+                (OPTICAL_FLOW_WORK_WIDTH, target_h),
+                interpolation=getattr(cv, "INTER_AREA", 3),
+            )
+        ndim = getattr(work, "ndim", len(work.shape))
+        if ndim == 2:
+            return work.copy() if hasattr(work, "copy") else work
+        if ndim == 3 and work.shape[2] == 3 and hasattr(cv, "COLOR_BGR2GRAY"):
+            return cv.cvtColor(work, cv.COLOR_BGR2GRAY)
+        if ndim == 3 and work.shape[2] == 4 and hasattr(cv, "COLOR_BGRA2GRAY"):
+            return cv.cvtColor(work, cv.COLOR_BGRA2GRAY)
+        return None
+
+    def _try_optical_flow_fallback(
+        self,
+        frame,
+        time_ns: int,
+        width: int,
+        height: int,
+    ) -> HandObservation | None:
+        last_landmarks = getattr(self, "_last_primary_landmarks", ())
+        if (
+            getattr(self, "_tracking_mode", "pinch") != "index"
+            or not getattr(self, "_stroke_locked", False)
+            or len(last_landmarks) != 21
+            or getattr(self, "_of_frames", 0) >= OPTICAL_FLOW_MAX_FRAMES
+            or getattr(self, "_prev_gray", None) is None
+        ):
+            return None
+        last_tip = last_landmarks[8]
+        if not (isfinite(last_tip[0]) and isfinite(last_tip[1])) or last_tip[1] < OPTICAL_FLOW_MIN_Y:
+            return None
+        cv = self.cv
+        if not hasattr(cv, "calcOpticalFlowPyrLK"):
+            return None
+        curr_gray = self._to_flow_gray(frame)
+        if curr_gray is None or curr_gray.shape != self._prev_gray.shape:
+            return None
+
+        import numpy as np
+
+        gh, gw = curr_gray.shape[:2]
+        if gw < 16 or gh < 16:
+            return None
+        px = max(2.0, min(float(gw - 3), last_tip[0] * gw))
+        py = max(2.0, min(float(gh - 3), last_tip[1] * gh))
+        off = 3.0
+        seed_pts = (
+            (px, py),
+            (max(1.0, px - off), py),
+            (min(float(gw - 2), px + off), py),
+            (px, max(1.0, py - off)),
+            (px, min(float(gh - 2), py + off)),
+        )
+        p0 = np.array(seed_pts, dtype=np.float32).reshape(-1, 1, 2)
+        term_eps = getattr(cv, "TERM_CRITERIA_EPS", 2)
+        term_cnt = getattr(cv, "TERM_CRITERIA_COUNT", 1)
+        try:
+            p1, st, err = cv.calcOpticalFlowPyrLK(
+                self._prev_gray,
+                curr_gray,
+                p0,
+                None,
+                winSize=(17, 17),
+                maxLevel=2,
+                criteria=(term_eps | term_cnt, 12, 0.03),
+            )
+        except Exception:
+            return None
+        if p1 is None or st is None:
+            return None
+        st_flat = np.asarray(st).reshape(-1)
+        p0_flat = p0.reshape(-1, 2)
+        p1_flat = np.asarray(p1, dtype=np.float32).reshape(-1, 2)
+        err_flat = np.asarray(err, dtype=np.float32).reshape(-1) if err is not None else None
+        valid_deltas: list[tuple[float, float]] = []
+        for i in range(len(st_flat)):
+            if int(st_flat[i]) != 1:
+                continue
+            if err_flat is not None and i < len(err_flat):
+                err_val = float(err_flat[i])
+                if not isfinite(err_val) or err_val > OPTICAL_FLOW_MAX_ERR:
+                    continue
+            nx, ny = float(p1_flat[i, 0]), float(p1_flat[i, 1])
+            if not (isfinite(nx) and isfinite(ny)):
+                continue
+            dx_n = (nx - float(p0_flat[i, 0])) / gw
+            dy_n = (ny - float(p0_flat[i, 1])) / gh
+            if hypot(dx_n, dy_n) <= OPTICAL_FLOW_MAX_STEP_NORM:
+                valid_deltas.append((dx_n, dy_n))
+        if not valid_deltas:
+            return None
+        dxs = sorted(d[0] for d in valid_deltas)
+        dys = sorted(d[1] for d in valid_deltas)
+        mid = len(valid_deltas) // 2
+        dx_norm = dxs[mid]
+        dy_norm = dys[mid]
+        new_tip_x = last_tip[0] + dx_norm
+        new_tip_y = last_tip[1] + dy_norm
+        if not (0.0 <= new_tip_x <= 1.0 and 0.0 <= new_tip_y <= 1.0):
+            return None
+
+        shifted = tuple((lx + dx_norm, ly + dy_norm) for lx, ly in self._last_primary_landmarks)
+        self._last_primary_landmarks = shifted
+        self._prev_primary_center = _palm_center(shifted)
+        self._prev_gray = curr_gray
+        self._of_frames += 1
+        self._miss_frames = 0
+        self._roi = None
+        self._roi_streak = 0
+        self.last_optical_flow_used = True
+        return HandObservation(
+            time_ns,
+            (width, height),
+            shifted,
+            self._last_primary_depths,
+            (),
+            self._last_primary_world,
+            self._last_primary_handedness,
+        )
 
     def __enter__(self):
         return self
@@ -477,6 +643,7 @@ class HandTrackingEngine:
     def detect(self, frame, time_ns: int, tracking_width: int):
         self.last_roi = None
         self.last_low_light_enhanced = False
+        self.last_optical_flow_used = False
         if (
             frame is None
             or not hasattr(frame, "shape")
@@ -490,6 +657,8 @@ class HandTrackingEngine:
             self._hand_confirmed = False
             self._onset_streak = 0
             self._onset_center = None
+            self._last_primary_landmarks = ()
+            self._reset_optical_flow()
             return HandObservation(time_ns, (0, 0), ()), 0.0
 
         onset_required = max(1, int(getattr(self, "onset_confirm_frames", 1)))
@@ -593,12 +762,17 @@ class HandTrackingEngine:
         candidates = _deduplicate_candidates(candidates)
         primary, secondary = self._select_hands(candidates, aspect)
         if primary is None:
+            fallback_obs = self._try_optical_flow_fallback(frame, time_ns, width, height)
+            if fallback_obs is not None:
+                return fallback_obs, model_ms
+            self._reset_optical_flow()
             self._miss_frames += 1
             self._onset_streak = 0
             self._onset_center = None
             if self._miss_frames > MAX_LOCK_MISS_FRAMES:
                 self._prev_primary_center = None
                 self._prev_primary_handedness = ""
+                self._last_primary_landmarks = ()
             if self._miss_frames > ONSET_REACQUIRE_GRACE_FRAMES:
                 self._hand_confirmed = False
             # Immediately revert to full-frame search on miss so recovery is instant.
@@ -631,6 +805,18 @@ class HandTrackingEngine:
         if primary.handedness:
             self._prev_primary_handedness = primary.handedness
         self._miss_frames = 0
+        self._last_primary_landmarks = primary.landmarks
+        self._last_primary_depths = primary.depths
+        self._last_primary_world = primary.world_landmarks
+        self._last_primary_handedness = primary.handedness
+        self._of_frames = 0
+        if (
+            getattr(self, "_tracking_mode", "pinch") == "index"
+            and primary.landmarks[8][1] >= OPTICAL_FLOW_MIN_Y - 0.08
+        ):
+            self._prev_gray = self._to_flow_gray(frame)
+        else:
+            self._prev_gray = None
 
         # Update dynamic ROI for the next frame: disable while 2 hands are visible (two-hand zoom)
         # or if any landmark clipped close to the current ROI border.

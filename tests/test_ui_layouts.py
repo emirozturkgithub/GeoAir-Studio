@@ -88,6 +88,275 @@ class ModernLayoutQtTests(unittest.TestCase):
         finally:
             window.close()
 
+    def test_dock_thickness_capsule_presets_fine_tune_popover_and_all_dock_buttons(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtWidgets import QApplication
+        from geoair.ui import MainWindow, UI_THEME_ORDER
+
+        with TemporaryDirectory() as td:
+            cfg = Path(td) / "geoair_settings.json"
+            window = MainWindow(auto_scan=False, default_layout="ders", settings_path=cfg)
+            window.resize(1280, 760)
+            window.show()
+            self.app.processEvents()
+            try:
+                # 1:1 cursor alignment in UI (bottom_margin == 0.0)
+                self.assertEqual(window.gesture.bottom_margin, 0.0)
+
+                # Top Board Tools Island houses Ortam, Kılavuz, f(x), Belge, Kaydet below header without overlap
+                self.assertTrue(window.top_tools_bar.isVisible())
+                self.assertGreaterEqual(window.top_tools_bar.geometry().top(), window.header_bar.geometry().bottom())
+                for top_btn in (
+                    window.ders_env_btn, window.ders_guide_btn, window.ders_fx_btn,
+                    window.ders_image_btn, window.ders_save_btn,
+                ):
+                    self.assertTrue(window.top_tools_bar.isAncestorOf(top_btn))
+                self.assertEqual(window.ders_fx_btn.text().strip(), "Grafik")
+
+                # Onboarding card sits directly below top_tools_bar (+12..+28 px) without overlapping dock
+                self.assertTrue(window.onboarding_card.isVisible())
+                onb_geo = window.onboarding_card.geometry()
+                tb_geo = window.top_tools_bar.geometry()
+                dock_geo = window.ders_bar.geometry()
+                self.assertFalse(onb_geo.intersects(tb_geo))
+                self.assertFalse(onb_geo.intersects(dock_geo))
+                gap_below_top = onb_geo.top() - (window.top_tools_bar.y() + window.top_tools_bar.height())
+                self.assertGreaterEqual(gap_below_top, 12)
+                self.assertLessEqual(gap_below_top, 28)
+
+                # Dual-island bottom dock houses draw + thickness + colors (left) and actions (right)
+                self.assertFalse(window.ders_bar.isHidden())
+                self.assertLessEqual(window.ders_bar.width(), 1260)
+                for bid in ("pen", "eraser", "shape", "text", "select", "laser"):
+                    self.assertTrue(window._dock_left_island.isAncestorOf(window.ders_tool_buttons[bid]))
+                self.assertTrue(window._dock_left_island.isAncestorOf(window.dock_thickness_btn))
+                self.assertGreaterEqual(len(window.ders_color_buttons), 4)
+                for sw in window.ders_color_buttons.values():
+                    self.assertTrue(window._dock_left_island.isAncestorOf(sw))
+                for right_btn in (
+                    window.ders_air_btn, window.ders_tool_buttons["undo"],
+                    window.ders_clear_btn, window.dock_collapse_btn, window.ders_symmetry_btn,
+                ):
+                    self.assertTrue(window._dock_right_island.isAncestorOf(right_btn))
+                self.assertIn("pen", window._popovers)
+                self.assertIn("eraser", window._popovers)
+                self.assertIn("thickness", window._popovers)
+
+                # Appearance popover opens from ui_theme_toggle, switches all 3 themes & toggles dock_show_labels
+                self.assertEqual(window.ui_theme_toggle.text(), "Temalar")
+                self.assertFalse(window.ui_theme_toggle.icon().isNull())
+                window.ui_theme_toggle.click()
+                self.app.processEvents()
+                self.assertTrue(window._appearance_popover.isVisible())
+                for tk in UI_THEME_ORDER:
+                    window._appearance_popover.theme_buttons[tk].click()
+                    self.app.processEvents()
+                    self.assertEqual(window.ui_theme, tk)
+                    self.assertEqual(window.ui_theme_toggle.text(), "Temalar")
+                    self.assertFalse(window.ui_theme_toggle.icon().isNull())
+                    self.assertTrue(window.theme_choice_btns[tk].isChecked())
+                    self.assertEqual(window.theme_select.currentData(), tk)
+                # Switch to Pure Icon mode (dock_show_labels=False)
+                self.assertTrue(window._dock_show_labels)
+                window._appearance_popover.labels_check.click()
+                self.app.processEvents()
+                self.assertFalse(window._dock_show_labels)
+                self.assertEqual(
+                    window.ders_tool_buttons["pen"].toolButtonStyle(),
+                    Qt.ToolButtonStyle.ToolButtonIconOnly,
+                )
+                self.assertEqual(
+                    window.ders_env_btn.toolButtonStyle(),
+                    Qt.ToolButtonStyle.ToolButtonIconOnly,
+                )
+                self.assertEqual(window.dock_thickness_btn.text(), "▾")
+                self.assertNotIn("px", window.dock_thickness_btn.text().lower())
+                # Switch back to Labeled mode (dock_show_labels=True)
+                window._appearance_popover.labels_check.click()
+                self.app.processEvents()
+                self.assertTrue(window._dock_show_labels)
+                self.assertEqual(
+                    window.ders_tool_buttons["pen"].toolButtonStyle(),
+                    Qt.ToolButtonStyle.ToolButtonTextUnderIcon,
+                )
+                self.assertEqual(
+                    window.ders_env_btn.toolButtonStyle(),
+                    Qt.ToolButtonStyle.ToolButtonTextBesideIcon,
+                )
+                window._appearance_popover.hide()
+
+                # px-free thickness button + visual popover in Pen mode
+                window._select_tool("pen")
+                self.app.processEvents()
+                self.assertTrue(window.dock_thickness_btn.isVisible())
+                self.assertEqual(window.dock_thickness_btn.text(), "Kalınlık")
+                self.assertNotIn("px", window.dock_thickness_btn.text().lower())
+                window.dock_thickness_btn.click()
+                self.app.processEvents()
+                tpop = window._popovers["thickness"]
+                self.assertTrue(tpop.isVisible())
+                self.assertLess(tpop.geometry().bottom(), window.ders_bar.geometry().top() + 2)
+                self.assertNotIn("px", window._dock_thick_pop_title.text().lower())
+                self.assertNotIn("px", window._dock_thick_pop_level.text().lower())
+                self.assertEqual(len(window.dock_thickness_preset_buttons), 3)
+                for idx, (expected_w, expected_lvl) in enumerate(((3, "İnce"), (6, "Orta"), (12, "Kalın"))):
+                    pb = window.dock_thickness_preset_buttons[idx]
+                    self.assertNotIn("px", pb.text().lower())
+                    pb.click()
+                    self.app.processEvents()
+                    self.assertEqual(window.drawing.width, expected_w)
+                    self.assertEqual(window.width_slider.value(), expected_w)
+                    self.assertEqual(window.dock_width_slider.value(), expected_w)
+                    self.assertEqual(window._dock_thick_pop_level.text(), expected_lvl)
+                    self.assertTrue(pb.isChecked())
+                self.assertEqual((window.dock_thickness_slider.minimum(), window.dock_thickness_slider.maximum()), (2, 24))
+                window.dock_thickness_slider.setValue(18)
+                self.app.processEvents()
+                self.assertEqual(window.drawing.width, 18)
+                self.assertEqual(window._dock_thick_pop_level.text(), "Çok Kalın")
+
+                # Outside click closes thickness popover cleanly
+                click_ev = QMouseEvent(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(20.0, 20.0),
+                    QPointF(window.board.mapToGlobal(QPointF(20.0, 20.0).toPoint())),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                QApplication.sendEvent(window.board, click_ev)
+                self.app.processEvents()
+                self.assertFalse(tpop.isVisible())
+
+                # Drawing begin on board also closes thickness popover
+                window.dock_thickness_btn.click()
+                self.app.processEvents()
+                self.assertTrue(tpop.isVisible())
+                window._handle_pointer_event("begin", (400.0, 300.0), False, 1_000_000)
+                window._handle_pointer_event("end", (410.0, 300.0), False, 20_000_000)
+                self.app.processEvents()
+                self.assertFalse(tpop.isVisible())
+
+                # Eraser mode: button label becomes "Boyut", 3 presets set 14 / 26 / 44, slider range 10..56
+                window._select_tool("eraser")
+                self.app.processEvents()
+                self.assertEqual(window.dock_thickness_btn.text(), "Boyut")
+                window.dock_thickness_btn.click()
+                self.app.processEvents()
+                self.assertEqual((window.dock_thickness_slider.minimum(), window.dock_thickness_slider.maximum()), (10, 56))
+                for idx, (expected_r, expected_lvl) in enumerate(((14, "Küçük"), (26, "Orta"), (44, "Büyük"))):
+                    window.dock_thickness_preset_buttons[idx].click()
+                    self.app.processEvents()
+                    self.assertEqual(window.drawing.eraser_radius, expected_r)
+                    self.assertEqual(window.eraser_size_slider.value(), expected_r)
+                    self.assertEqual(window._dock_thick_pop_level.text(), expected_lvl)
+                window._close_all_popovers()
+
+                # Vertical dock orientation works cleanly without overflow
+                window._on_dock_orientation_changed("vertical")
+                self.app.processEvents()
+                self.assertLessEqual(window._dock_thickness_box.sizeHint().width(), window.ders_bar.width())
+
+                # Persist dock_show_labels=False across restart
+                window._set_dock_show_labels(False)
+            finally:
+                window.close()
+
+            saved = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertFalse(saved.get("dock_show_labels"))
+            win2 = MainWindow(auto_scan=False, default_layout="ders", settings_path=cfg)
+            try:
+                self.assertFalse(win2._dock_show_labels)
+                self.assertFalse(win2._appearance_popover.labels_check.isChecked())
+            finally:
+                win2.close()
+
+    def test_dock_three_primary_colors_and_fourth_color_wheel_popover(self):
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtWidgets import QApplication
+        from geoair.ui import DERS_COLORS, MainWindow
+
+        window = MainWindow(auto_scan=False, default_layout="ders", settings_path=None)
+        window.resize(1280, 760)
+        window.show()
+        self.app.processEvents()
+        try:
+            # Default Ders mode: exactly 3 primary quick colors + 4th color wheel button visible
+            self.assertEqual(DERS_COLORS, ("#0f172a", "#e53935", "#1d4ed8"))
+            color_lay = window._dock_color_box.layout()
+            visible_swatches = [
+                color_lay.itemAt(i).widget()
+                for i in range(color_lay.count())
+                if color_lay.itemAt(i).widget() is not None
+                and not color_lay.itemAt(i).widget().isHidden()
+            ]
+            self.assertEqual(len(visible_swatches), 4)
+            self.assertIs(visible_swatches[0], window.ders_color_buttons["#0f172a"])
+            self.assertIs(visible_swatches[1], window.ders_color_buttons["#e53935"])
+            self.assertIs(visible_swatches[2], window.ders_color_buttons["#1d4ed8"])
+            self.assertIs(visible_swatches[3], window.dock_color_picker_btn)
+            self.assertTrue(window.dock_color_picker_btn._is_wheel)
+            self.assertTrue(window.dock_color_picker_btn.isVisible())
+
+            # Clicking 4th color wheel opens color popover above dock with 10 presets + custom button
+            self.assertIn("color", window._popovers)
+            cpop = window._popovers["color"]
+            self.assertFalse(cpop.isVisible())
+            window.dock_color_picker_btn.click()
+            self.app.processEvents()
+            self.assertTrue(cpop.isVisible())
+            self.assertLess(cpop.geometry().bottom(), window.ders_bar.geometry().top() + 2)
+            self.assertEqual(len(window._color_pop_buttons), 10)
+            self.assertIn("#16a34a", window._color_pop_buttons)
+            self.assertEqual(window._color_popover_custom_btn.text(), "Özel Renk Seç…")
+
+            # Selecting Green (#16a34a) updates drawing.color, closes popover, and activates wheel center dot
+            window._color_pop_buttons["#16a34a"].click()
+            self.app.processEvents()
+            self.assertEqual(window.drawing.color, "#16a34a")
+            self.assertFalse(cpop.isVisible())
+            self.assertTrue(window.dock_color_picker_btn._selected)
+            self.assertEqual(window.dock_color_picker_btn._center_color, "#16a34a")
+
+            # Switching back to a primary color clears wheel active state
+            window.ders_color_buttons["#e53935"].click()
+            self.app.processEvents()
+            self.assertEqual(window.drawing.color, "#e53935")
+            self.assertFalse(window.dock_color_picker_btn._selected)
+            self.assertIsNone(window.dock_color_picker_btn._center_color)
+
+            # Outside click closes color popover
+            window.dock_color_picker_btn.click()
+            self.app.processEvents()
+            self.assertTrue(cpop.isVisible())
+            click_ev = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(24.0, 24.0),
+                QPointF(window.board.mapToGlobal(QPointF(24.0, 24.0).toPoint())),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(window.board, click_ev)
+            self.app.processEvents()
+            self.assertFalse(cpop.isVisible())
+
+            # Drawing begin also closes color popover
+            window.dock_color_picker_btn.click()
+            self.app.processEvents()
+            self.assertTrue(cpop.isVisible())
+            window._handle_pointer_event("begin", (400.0, 300.0), False, 1_000_000)
+            window._handle_pointer_event("end", (410.0, 300.0), False, 20_000_000)
+            self.app.processEvents()
+            self.assertFalse(cpop.isVisible())
+        finally:
+            window.close()
+
     def test_advanced_settings_toggle_no_horizontal_jump_and_outside_click_closes_drawer(self):
         from PySide6.QtCore import QEvent, QPointF, Qt
         from PySide6.QtGui import QMouseEvent
@@ -755,6 +1024,230 @@ class ModernLayoutQtTests(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_gesture_mode_visual_cards_and_hidpi_temalar_icon(self):
+        from PySide6.QtCore import QSize
+        from geoair.ui import MainWindow, UI_THEME_ORDER
+
+        window = MainWindow(auto_scan=False, settings_path=None)
+        window.resize(1280, 760)
+        window.show()
+        self.app.processEvents()
+        try:
+            # HiDPI Temalar button icon (3x physical 48x48 -> 16x16 logical) across all 3 themes
+            self.assertEqual(window.ui_theme_toggle.iconSize(), QSize(16, 16))
+            for tk in UI_THEME_ORDER:
+                window._set_ui_theme(tk)
+                self.app.processEvents()
+                pm = window.ui_theme_toggle.icon().pixmap(QSize(16, 16), 3.0)
+                self.assertFalse(pm.isNull())
+                self.assertGreaterEqual(pm.devicePixelRatio(), 2.0)
+                self.assertEqual(window.ui_theme_toggle.text(), "Temalar")
+                self.assertGreaterEqual(window.btn_mode_pinch.hand_icon_lbl.pixmap().devicePixelRatio(), 2.0)
+                self.assertGreaterEqual(window.btn_mode_index.hand_icon_lbl.pixmap().devicePixelRatio(), 2.0)
+
+            # Open settings drawer -> "Nasıl Yazılsın?" visual cards & YAZ | DUR guide strip
+            window.settings_toggle.setChecked(True)
+            self.app.processEvents()
+            self.assertTrue(window.btn_mode_pinch.isCheckable())
+            self.assertTrue(window.btn_mode_index.isCheckable())
+            self.assertTrue(window.btn_mode_pinch.isChecked())
+            self.assertFalse(window.btn_mode_index.isChecked())
+            self.assertEqual(window.btn_mode_pinch.title_lbl.text(), "Çimdik")
+            self.assertEqual(window.btn_mode_pinch.badge_lbl.text(), "Önerilen")
+            self.assertEqual(window.btn_mode_index.title_lbl.text(), "Tek Parmak")
+            self.assertIn("YAZ:", window.mode_write_label.text())
+            self.assertIn("DUR:", window.mode_stop_label.text())
+            self.assertIn("Başparmak + işaret", window.mode_write_label.text())
+
+            # Click Tek Parmak visual card -> switches engine, combobox, checked state & YAZ | DUR strip
+            window.btn_mode_index.click()
+            self.app.processEvents()
+            self.assertEqual(window.gesture.mode, "index")
+            self.assertEqual(window.gesture_mode_select.currentData(), "index")
+            self.assertFalse(window.btn_mode_pinch.isChecked())
+            self.assertTrue(window.btn_mode_index.isChecked())
+            self.assertIn("Yalnızca işaret parmağı", window.mode_write_label.text())
+            self.assertIn("Diğer parmakları aç", window.mode_stop_label.text())
+
+            # Click Çimdik visual card -> restores pinch mode cleanly
+            window.btn_mode_pinch.click()
+            self.app.processEvents()
+            self.assertEqual(window.gesture.mode, "pinch")
+            self.assertTrue(window.btn_mode_pinch.isChecked())
+            self.assertFalse(window.btn_mode_index.isChecked())
+            self.assertIn("Başparmak + işaret", window.mode_write_label.text())
+            self.assertIn("Parmakları birbirinden ayır", window.mode_stop_label.text())
+        finally:
+            window.close()
+
+    def test_drawing_active_matches_real_stroke_and_point_recovers_missing_begin(self):
+        from time import perf_counter_ns
+        from geoair.camera import Camera
+        from geoair.observations import HandObservation
+        from geoair.ui import MainWindow
+
+        class FakeMailbox:
+            def __init__(self):
+                self.items = []
+
+            def publish(self, obs):
+                self.items.append(obs)
+
+            def drain(self):
+                out = tuple(self.items)
+                self.items.clear()
+                return out, 0
+
+        class FakeFrames:
+            def peek(self):
+                return None
+
+        class FakePipeline:
+            def __init__(self, camera, *_):
+                self.camera = camera
+                self.alive = True
+                self.frames = FakeFrames()
+                self.output = FakeMailbox()
+
+            def start(self):
+                self.alive = True
+
+            def status(self):
+                return None, None
+
+            def shutdown(self):
+                self.alive = False
+
+            def join(self, _):
+                return True
+
+        def make_pinch(t_ns: int, ratio: float, x: float = 0.45, y: float = 0.45) -> HandObservation:
+            w, h = BOARD_SIZE
+            pts = [(x, y)] * 21
+            pts[0] = (x, y + 0.30)
+            pts[9] = (x, y + 0.10)
+            pts[4] = (x + ratio * 0.20 * h / w, y)
+            return HandObservation(t_ns, BOARD_SIZE, tuple(pts))
+
+        window = MainWindow(pipeline_factory=FakePipeline, auto_scan=False, settings_path=None)
+        window.resize(1280, 760)
+        window.show()
+        window._dismiss_onboarding_card()
+        self.app.processEvents()
+        try:
+            window.camera_select.addItem("Test", Camera(0, "DSHOW"))
+            window._start_camera()
+            base_ns = perf_counter_ns() + 100_000_000
+
+            # Start a normal pinch stroke so gesture.active == True
+            window.session.output.publish(make_pinch(base_ns, 0.70, x=0.45, y=0.45))
+            window.session.output.publish(make_pinch(base_ns + 20_000_000, 0.18, x=0.45, y=0.45))
+            window.session.output.publish(make_pinch(base_ns + 55_000_000, 0.18, x=0.46, y=0.45))
+            window._tick()
+            self.assertTrue(window.gesture.active)
+            self.assertTrue(window.drawing.has_active)
+            self.assertTrue(window.board.drawing_active)
+
+            # Simulate lost/finished drawing.active while gesture.active is still True and pointer is in toolbar
+            window.drawing.finish()
+            self.assertFalse(window.drawing.has_active)
+            window._toolbar_captured = True
+            window.session.output.publish(make_pinch(base_ns + 85_000_000, 0.18, x=0.47, y=0.45))
+            window._tick()
+            self.assertTrue(window.gesture.active)
+            self.assertFalse(window.drawing.has_active)
+            # board.drawing_active MUST stay False (never lie "Yazıyor" when no stroke is active)
+            self.assertFalse(window.board.drawing_active)
+
+            # Once outside floating UI (_toolbar_captured=False), next point auto-recovers with PenEvent("begin")
+            window._toolbar_captured = False
+            window.session.output.publish(make_pinch(base_ns + 115_000_000, 0.18, x=0.48, y=0.45))
+            window._tick()
+            self.assertTrue(window.drawing.has_active)
+            self.assertTrue(window.board.drawing_active)
+            self.assertIsNotNone(window.drawing.active)
+        finally:
+            window.close()
+
+    def test_aero_glass_persistence_toggle_and_three_theme_rendering(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from geoair.settings import DEFAULT_AERO_GLASS, sanitize_aero_glass
+        from geoair.ui import MainWindow, UI_THEME_ORDER
+
+        self.assertTrue(DEFAULT_AERO_GLASS)
+        self.assertTrue(sanitize_aero_glass(None))
+        self.assertTrue(sanitize_aero_glass("invalid"))
+        self.assertFalse(sanitize_aero_glass(False))
+        self.assertTrue(sanitize_aero_glass(True))
+
+        with TemporaryDirectory() as td:
+            cfg = Path(td) / "geoair_settings.json"
+            window = MainWindow(auto_scan=False, default_layout="ders", settings_path=cfg)
+            window.resize(1280, 760)
+            window.show()
+            self.app.processEvents()
+            try:
+                self.assertTrue(window.aero_glass)
+                self.assertTrue(window.board.aero_glass)
+                window.ui_theme_toggle.click()
+                self.app.processEvents()
+                pop = window._appearance_popover
+                self.assertTrue(pop.isVisible())
+                self.assertEqual(pop.aero_glass_check.text(), "Cam Görünümü (Aero)")
+                self.assertEqual(pop.aero_glass_sub.text(), "Yarı saydam buzlu cam paneller")
+                self.assertTrue(pop.aero_glass_check.isChecked())
+
+                # Verify frosted 1/8 backdrop & rendering across all 3 themes with Aero ON and OFF
+                window.settings_toggle.setChecked(True)
+                self.app.processEvents()
+                for aero_state in (True, False):
+                    pop.aero_glass_check.setChecked(aero_state)
+                    self.app.processEvents()
+                    self.assertEqual(window.aero_glass, aero_state)
+                    self.assertEqual(window.board.aero_glass, aero_state)
+                    for tk in UI_THEME_ORDER:
+                        window._set_ui_theme(tk)
+                        self.app.processEvents()
+                        frosted = window.board.get_frosted_backdrop()
+                        if aero_state:
+                            self.assertIsNotNone(frosted)
+                            self.assertFalse(frosted.isNull())
+                            self.assertLessEqual(frosted.width(), max(32, window.board.width() // 4))
+                        else:
+                            self.assertIsNone(frosted)
+                        for widget in (
+                            window.board,
+                            window.top_tools_bar,
+                            window.ders_bar,
+                            window.onboarding_card,
+                            window.settings_drawer,
+                            pop,
+                        ):
+                            pm = widget.grab()
+                            self.assertFalse(pm.isNull())
+
+                # Toggle Aero OFF via popover checkbox and confirm persistence
+                pop.aero_glass_check.setChecked(False)
+                self.app.processEvents()
+                self.assertFalse(window.aero_glass)
+                self.assertFalse(window.board.aero_glass)
+                pop.hide()
+            finally:
+                window.close()
+
+            saved = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertFalse(saved.get("aero_glass"))
+
+            win2 = MainWindow(auto_scan=False, default_layout="ders", settings_path=cfg)
+            try:
+                self.assertFalse(win2.aero_glass)
+                self.assertFalse(win2.board.aero_glass)
+                self.assertFalse(win2._appearance_popover.aero_glass_check.isChecked())
+            finally:
+                win2.close()
+
 
 class UiConfigAndQssTests(unittest.TestCase):
     def test_default_settings_use_procreate_dark_and_first_launch_prompt(self):
@@ -931,7 +1424,7 @@ class UiConfigAndQssTests(unittest.TestCase):
         draw_guides_fn = next(n for n in raster_tree.body if isinstance(n, ast.FunctionDef) and n.name == "draw_guides")
         dg_args = [a.arg for a in draw_guides_fn.args.args]
 
-        self.assertIn('_make_dock_tool("Belge"', ui_text)
+        self.assertIn('_make_top_tool("Belge"', ui_text)
         self.assertIn("ScrollBarAlwaysOff", ui_text)
         self.assertIn("ElideRight", ui_text)
         self.assertIn("self.btn_export_pdf.hide()", ui_text)

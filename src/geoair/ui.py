@@ -7,12 +7,12 @@ from threading import Event, Thread
 from time import perf_counter_ns
 from typing import Literal
 
-from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QConicalGradient, QFont, QFontMetrics, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QBrush, QColor, QConicalGradient, QCursor, QFont, QFontMetrics, QIcon, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractButton, QApplication, QBoxLayout, QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
-    QGraphicsOpacityEffect, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton,
-    QMenu, QScrollArea, QSizePolicy, QSlider, QSpinBox, QToolButton, QToolTip, QVBoxLayout, QWidget,
+    QAbstractButton, QApplication, QBoxLayout, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
+    QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QMenu, QProxyStyle, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStyle, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 from .board import BOARD_MODES, BOARD_MODE_LABELS, FOCUS_OVERLAY_LABELS, FOCUS_OVERLAY_ORDER, Board
@@ -22,7 +22,7 @@ from .drawing import StrokeEngine
 from .geometry import Fit, is_open_palm
 from .filtering import SMOOTHING_PRESETS
 from .gestures import (
-    BRIEF_LOSS_NS, DEFAULT_PINCH_END, DEFAULT_PINCH_START,
+    BOTTOM_EDGE_MARGIN, BRIEF_LOSS_NS, DEFAULT_PINCH_END, DEFAULT_PINCH_START,
     GESTURE_MODES, GESTURE_MODE_LABELS, GestureEngine, PenEvent, PinchCalibrator,
 )
 from .icons import tool_icon
@@ -38,15 +38,31 @@ from .pages import PageManager, export_pages_to_pdf, render_page_thumbnail, rend
 from .autosave import AUTOSAVE_FILENAME, clear_autosave, has_recoverable_autosave, write_autosave
 from .help_dialog import HelpGuideDialog
 from .project_io import load_project, save_project
-from .recorder import BoardVideoRecorder
+from .recorder import (
+    DEFAULT_RECORDING_QUALITY,
+    RECORDING_QUALITY_PRESETS,
+    BoardVideoRecorder,
+    list_audio_input_devices,
+)
 from .pipeline import CameraPipeline
 from .profiles import CAMERA_SIZES, DEFAULT_PROFILE, PROFILE_LABELS, PROFILE_ORDER, PROFILES
 from .raster import GUIDE_LABELS, GUIDE_ORDER
 from .settings import (
+    DEFAULT_AERO_GLASS,
+    DEFAULT_BOTTOM_REACH_CROP,
+    DEFAULT_BOTTOM_REACH_PROMPT_SEEN,
     DEFAULT_SETTINGS_PATH,
     get_finite_number,
     load_settings,
+    sanitize_aero_glass,
+    sanitize_bottom_reach_crop,
+    sanitize_bottom_reach_prompt_seen,
     sanitize_custom_preset,
+    sanitize_dock_show_labels,
+    sanitize_record_clean_audio,
+    sanitize_record_keep_mp3,
+    sanitize_record_mic_device,
+    sanitize_record_quality,
     save_settings,
 )
 from .telemetry import ProcessMeter, Telemetry, resident_bytes
@@ -68,7 +84,29 @@ LAYOUT_LABELS: dict[LayoutMode, str] = {
     "odak": "Odak",
 }
 STUDIO_COLORS = ("#fafafa", "#e4f95b", "#fb923c", "#f472b6")
-DERS_COLORS = ("#0f172a", "#e53935", "#1d4ed8", "#16a34a")
+DERS_COLORS = ("#0f172a", "#e53935", "#1d4ed8")
+COLOR_POPOVER_PRESETS: tuple[tuple[str, str], ...] = (
+    ("#16a34a", "Yeşil"),
+    ("#f97316", "Turuncu"),
+    ("#a855f7", "Mor"),
+    ("#ec4899", "Pembe"),
+    ("#06b6d4", "Turkuaz"),
+    ("#eab308", "Sarı"),
+    ("#38bdf8", "Açık Mavi"),
+    ("#1e293b", "Koyu Lacivert"),
+    ("#f8fafc", "Beyaz"),
+    ("rainbow", "Gökkuşağı"),
+)
+DOCK_PEN_WIDTH_PRESETS: tuple[tuple[int, str], ...] = (
+    (3, "İnce"),
+    (6, "Orta"),
+    (12, "Kalın"),
+)
+DOCK_ERASER_SIZE_PRESETS: tuple[tuple[int, str], ...] = (
+    (14, "Küçük"),
+    (26, "Orta"),
+    (44, "Büyük"),
+)
 CORE_BOARD_MODES: tuple[str, ...] = ("pip_board", "camera", "chalkboard_green", "chalkboard_dark")
 PALM_UI_LOCK_NS = 600_000_000
 STUDIO_BOARD_MODES: tuple[tuple[str, str, str], ...] = (
@@ -107,12 +145,22 @@ SYNC_FALLBACK_NS = 150_000_000
 class ColorSwatchButton(QPushButton):
     """QPainter tabanlı pürüzsüz (anti-aliased) dairesel renk noktası."""
 
-    def __init__(self, color_hex: str = "#1D1D1F", *, is_rainbow: bool = False, is_plus: bool = False, parent=None):
+    def __init__(
+        self,
+        color_hex: str = "#1D1D1F",
+        *,
+        is_rainbow: bool = False,
+        is_plus: bool = False,
+        is_wheel: bool = False,
+        parent=None,
+    ):
         super().__init__(parent)
         self._swatch_color = color_hex
         self._is_rainbow = is_rainbow
         self._is_plus = is_plus
+        self._is_wheel = is_wheel
         self._selected = False
+        self._center_color: str | None = None
         self._ring_color = "#007AFF"
         self._idle_ring_color = "rgba(29, 29, 31, 64)"
         self._plus_fg = "#1D1D1F"
@@ -128,6 +176,7 @@ class ColorSwatchButton(QPushButton):
         ring_color: str = "#007AFF",
         idle_ring_color: str = "#8E8E93",
         plus_fg: str | None = None,
+        center_color: str | None = None,
     ):
         if color_hex is not None:
             self._swatch_color = color_hex
@@ -136,6 +185,7 @@ class ColorSwatchButton(QPushButton):
         self._idle_ring_color = idle_ring_color
         if plus_fg is not None:
             self._plus_fg = plus_fg
+        self._center_color = center_color
         self.update()
 
     @staticmethod
@@ -154,6 +204,36 @@ class ColorSwatchButton(QPushButton):
             w, h = float(self.width()), float(self.height())
             cx, cy = w * 0.5, h * 0.5
             r_outer = min(w, h) * 0.5 - 1.5
+
+            if self._is_wheel:
+                if self._selected:
+                    painter.setPen(QPen(self._parse_qcolor(self._ring_color), 2.2))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(QPointF(cx, cy), r_outer, r_outer)
+                    r_wheel = max(4.0, r_outer - 3.0)
+                else:
+                    r_wheel = r_outer
+                grad = QConicalGradient(cx, cy, 90.0)
+                grad.setColorAt(0.00, QColor("#EF4444"))
+                grad.setColorAt(0.17, QColor("#F97316"))
+                grad.setColorAt(0.33, QColor("#EAB308"))
+                grad.setColorAt(0.50, QColor("#22C55E"))
+                grad.setColorAt(0.67, QColor("#0EA5E9"))
+                grad.setColorAt(0.83, QColor("#A855F7"))
+                grad.setColorAt(1.00, QColor("#EF4444"))
+                ring_w = max(3.0, r_wheel * 0.36)
+                painter.setPen(QPen(QBrush(grad), ring_w))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(cx, cy), r_wheel - ring_w * 0.5, r_wheel - ring_w * 0.5)
+                if self._selected and self._center_color:
+                    r_dot = max(2.8, r_wheel - ring_w - 0.8)
+                    if str(self._center_color).lower() == "rainbow":
+                        painter.setBrush(grad)
+                    else:
+                        painter.setBrush(QColor(self._center_color))
+                    painter.setPen(QPen(self._parse_qcolor(self._idle_ring_color), 0.8))
+                    painter.drawEllipse(QPointF(cx, cy), r_dot, r_dot)
+                return
 
             if self._is_plus:
                 painter.setPen(QPen(self._parse_qcolor(self._idle_ring_color), 1.4))
@@ -477,7 +557,7 @@ def _is_light_ui_theme(value: object) -> bool:
     return _normalize_ui_theme(value) == "goodnotes_light"
 
 
-def _build_qss(light: bool | str = "apple_dark") -> str:
+def _build_qss(light: bool | str = "apple_dark", aero_glass: bool = False) -> str:
     # Self-contained normalization so standalone AST tests can exec _build_qss directly.
     if isinstance(light, bool):
         theme_key = "goodnotes_light" if light else "apple_dark"
@@ -547,12 +627,23 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         onb_text, onb_sub = "#F5F5F7", "#98989D"
         onb_btn_bg, onb_btn_fg, onb_btn_hover = "#0A84FF", "#FFFFFF", "#0070E0"
 
+    glass_panel_bg = "transparent" if aero_glass else panel
+    glass_panel_border = "none" if aero_glass else f"1px solid {border}"
+    glass_onb_bg = "transparent" if aero_glass else onb_bg
+    glass_onb_border = "none" if aero_glass else f"1px solid {onb_border}"
+    glass_drawer_inner_bg = "transparent" if aero_glass else panel
+    if theme_key == "goodnotes_light":
+        muted_readable = "#1e293b" if aero_glass else "#475569"
+    else:
+        muted_readable = "#dde3ee" if aero_glass else "#b8c1d1"
+
     return f"""
     QMainWindow, QWidget#RootSurface {{
         background-color: {bg};
         color: {text};
-        font-family: -apple-system, "SF Pro Text", "Segoe UI Variable", "Segoe UI", "Inter", sans-serif;
+        font-family: "Segoe UI Variable Text", "Segoe UI", "Inter", sans-serif;
         font-size: 12.5px;
+        font-weight: 500;
     }}
     QFrame#HeaderBar {{
         background-color: transparent;
@@ -605,8 +696,12 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         border-radius: 14px;
         padding: 6px 14px;
         font-size: 12.5px;
-        font-weight: 500;
+        font-weight: 600;
         outline: none;
+    }}
+    QPushButton#HeaderPill[themeToggle="true"] {{
+        padding: 0px 14px 0px 12px;
+        text-align: center;
     }}
     QPushButton#HeaderPill:hover, QPushButton#CamPill:hover {{
         background-color: {hover};
@@ -731,9 +826,37 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         color: {muted};
     }}
     QFrame#DersBar {{
-        background-color: {panel};
-        border: 1px solid {border};
-        border-radius: 26px;
+        background-color: transparent;
+        border: none;
+    }}
+    QFrame#DockIsland {{
+        background-color: {glass_panel_bg};
+        border: {glass_panel_border};
+        border-radius: 24px;
+    }}
+    QFrame#TopToolsBar {{
+        background-color: {glass_panel_bg};
+        border: {glass_panel_border};
+        border-radius: 18px;
+    }}
+    QToolButton#TopToolBtn {{
+        background-color: transparent;
+        color: {text};
+        border: 1px solid transparent;
+        border-radius: 12px;
+        padding: 4px 10px;
+        font-size: 11.5px;
+        font-weight: 600;
+        outline: none;
+    }}
+    QToolButton#TopToolBtn:hover {{
+        background-color: {hover};
+    }}
+    QToolButton#TopToolBtn:checked {{
+        background-color: {accent_bg};
+        color: {accent_fg};
+        border: 1px solid {accent_border};
+        font-weight: 600;
     }}
     QLabel#DockGrip {{
         color: {muted};
@@ -747,8 +870,8 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         border: 1px solid transparent;
         border-radius: 14px;
         padding: 4px 2px;
-        font-size: 10px;
-        font-weight: 500;
+        font-size: 10.5px;
+        font-weight: 600;
         outline: none;
     }}
     QToolButton#DockToolBtn:hover {{
@@ -841,6 +964,59 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         color: {text};
         font-weight: 700;
     }}
+    QToolButton#DockThicknessDot {{
+        background-color: transparent;
+        border: 1.5px solid transparent;
+        border-radius: 13px;
+        padding: 0px;
+        outline: none;
+    }}
+    QToolButton#DockThicknessDot:hover {{
+        background-color: {hover};
+    }}
+    QToolButton#DockThicknessDot:checked {{
+        background-color: {accent_bg};
+        border: 1.5px solid {accent};
+    }}
+    QToolButton#DockThicknessBtn {{
+        background-color: transparent;
+        color: {text};
+        border: 1px solid transparent;
+        border-radius: 14px;
+        padding: 4px 2px;
+        font-size: 10.5px;
+        font-weight: 600;
+        outline: none;
+    }}
+    QToolButton#DockThicknessBtn:hover {{
+        background-color: {hover};
+    }}
+    QToolButton#DockThicknessBtn:checked {{
+        background-color: {accent_bg};
+        color: {accent_fg};
+        border: 1px solid {accent_border};
+        font-weight: 600;
+    }}
+    QToolButton#ThickPresetBtn {{
+        background-color: {track_bg};
+        color: {text};
+        border: 1px solid {border};
+        border-radius: 12px;
+        padding: 6px 8px;
+        font-size: 11px;
+        font-weight: 500;
+        outline: none;
+    }}
+    QToolButton#ThickPresetBtn:hover {{
+        background-color: {hover};
+        border: 1px solid {border_strong};
+    }}
+    QToolButton#ThickPresetBtn:checked {{
+        background-color: {accent_bg};
+        color: {accent_fg};
+        border: 1.5px solid {accent};
+        font-weight: 600;
+    }}
     QPushButton[airHover="true"], QToolButton[airHover="true"] {{
         background-color: {air_bg};
         color: {air_fg};
@@ -861,12 +1037,12 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         border-top: none; border-bottom: none; border-right: none;
     }}
     QFrame#SettingsDrawer, QWidget#SettingsDrawerContent, QScrollArea#SettingsScroll {{
-        background-color: {panel};
+        background-color: {glass_drawer_inner_bg};
         color: {text};
     }}
     QFrame#DockPopover {{
-        background-color: {panel};
-        border: 1px solid {border};
+        background-color: {glass_panel_bg};
+        border: {glass_panel_border};
         border-radius: 18px;
     }}
     QToolButton#PopBtn, QPushButton#PopBtn {{
@@ -916,8 +1092,8 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         border-color: {border_strong};
     }}
     QFrame#PageBar {{
-        background-color: {panel};
-        border: 1px solid {border};
+        background-color: {glass_panel_bg};
+        border: {glass_panel_border};
         border-radius: 16px;
     }}
     QPushButton#PageBarBtn {{
@@ -960,7 +1136,8 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         font-weight: 500;
     }}
     QFrame#SettingsDrawer {{
-        border: 1px solid {border};
+        background-color: {glass_panel_bg};
+        border: {glass_panel_border};
         border-radius: 18px;
     }}
     QFrame#SettingsDrawer QGroupBox {{
@@ -971,13 +1148,14 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         padding-top: 12px;
         font-size: 11px;
         font-weight: 600;
-        color: {muted};
+        color: {muted_readable};
     }}
     QFrame#SettingsDrawer QGroupBox::title {{
         subcontrol-origin: margin;
         left: 2px;
         padding: 0 6px 0 0;
-        color: {muted};
+        font-weight: 600;
+        color: {muted_readable};
     }}
     QCheckBox {{
         color: {text};
@@ -989,9 +1167,10 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         color: {text};
         border: 1px solid {border};
         border-radius: 11px;
-        padding: 5px 4px;
+        padding: 4px 10px;
         font-size: 11px;
-        font-weight: 500;
+        font-weight: 600;
+        text-align: center;
     }}
     QToolButton#SurfaceCardBtn:hover {{
         background-color: {hover};
@@ -1002,8 +1181,8 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         border: 1.5px solid {accent_border};
     }}
     QFrame#OnboardingCard {{
-        background-color: {onb_bg};
-        border: 1px solid {onb_border};
+        background-color: {glass_onb_bg};
+        border: {glass_onb_border};
         border-radius: 18px;
     }}
     QLabel#OnboardingTitle {{
@@ -1248,6 +1427,67 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         color: {accent_fg};
         border: 1.5px solid {accent_border};
     }}
+    QPushButton#GestureModeCard {{
+        background-color: {card};
+        color: {text};
+        border: 1px solid {border};
+        border-radius: 15px;
+        padding: 0px;
+        outline: none;
+    }}
+    QPushButton#GestureModeCard:hover {{
+        background-color: {hover};
+        border-color: {border_strong};
+    }}
+    QPushButton#GestureModeCard:checked {{
+        background-color: {accent_bg};
+        border: 1.5px solid {accent_border};
+    }}
+    QFrame#GestureIconBox {{
+        background-color: {track_bg};
+        border: 1px solid {border};
+        border-radius: 11px;
+    }}
+    QFrame#GestureIconBox[active="true"] {{
+        background-color: {panel};
+        border: 1px solid {accent_border};
+    }}
+    QLabel#GestureCardTitle {{
+        color: {text};
+        font-size: 12.5px;
+        font-weight: 600;
+        background: transparent;
+    }}
+    QLabel#GestureRecBadge {{
+        background-color: {accent_bg};
+        color: {accent_fg};
+        border: 1px solid {accent_border};
+        border-radius: 7px;
+        padding: 1px 6px;
+        font-size: 9.5px;
+        font-weight: 600;
+    }}
+    QLabel#GestureCardSub {{
+        color: {muted_readable};
+        font-size: 10.5px;
+        font-weight: 600;
+        background: transparent;
+    }}
+    QFrame#ModeGuideStrip {{
+        background-color: {track_bg};
+        border: 1px solid {border};
+        border-radius: 11px;
+    }}
+    QFrame#ModeGuideSep {{
+        background-color: {sep_color};
+        border: none;
+    }}
+    QLabel#ModeGuideText {{
+        color: {muted_readable};
+        font-size: 10.5px;
+        font-weight: 600;
+        background: transparent;
+    }}
     QPushButton#ThemeStartBtn {{
         background-color: {accent};
         color: {accent_btn_fg};
@@ -1267,9 +1507,9 @@ def _build_qss(light: bool | str = "apple_dark") -> str:
         background: transparent;
     }}
     QLabel#MutedLabel {{
-        color: {muted};
+        color: {muted_readable};
         font-size: 11px;
-        font-weight: 500;
+        font-weight: 600;
     }}
     QLabel#TitleLabel {{
         font-size: 13.5px;
@@ -1483,7 +1723,159 @@ class ThemePickerDialog(QDialog):
         if callable(self._on_preview):
             self._on_preview(self.selected_theme)
 
-class _OnboardingCardFrame(QFrame):
+_AERO_GLASS_PALETTES: dict[str, dict[str, QColor]] = {
+    "apple_dark": {
+        "fill": QColor(34, 38, 48, 199),
+        "border": QColor(255, 255, 255, 56),
+        "highlight": QColor(255, 255, 255, 85),
+        "shadow": QColor(0, 0, 0, 95),
+    },
+    "goodnotes_light": {
+        "fill": QColor(252, 253, 255, 209),
+        "border": QColor(255, 255, 255, 220),
+        "highlight": QColor(255, 255, 255, 245),
+        "shadow": QColor(15, 23, 42, 24),
+    },
+    "notion_dark": {
+        "fill": QColor(38, 38, 37, 199),
+        "border": QColor(255, 255, 255, 46),
+        "highlight": QColor(255, 255, 255, 76),
+        "shadow": QColor(0, 0, 0, 82),
+    },
+}
+
+
+def _paint_aero_glass_surface(
+    widget: QWidget,
+    painter: QPainter,
+    card_rect: QRectF,
+    radius: float,
+    theme_key: str,
+    board_widget: QWidget | None,
+) -> None:
+    pal = _AERO_GLASS_PALETTES.get(_normalize_ui_theme(theme_key), _AERO_GLASS_PALETTES["apple_dark"])
+    clip_path = QPainterPath()
+    clip_path.addRoundedRect(card_rect, radius, radius)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setClipPath(clip_path)
+    if board_widget is not None and hasattr(board_widget, "get_frosted_backdrop"):
+        frosted = board_widget.get_frosted_backdrop()
+        bw, bh = board_widget.width(), board_widget.height()
+        if frosted is not None and not frosted.isNull() and bw > 0 and bh > 0:
+            top_left_in_board = board_widget.mapFromGlobal(
+                widget.mapToGlobal(QPoint(int(round(card_rect.x())), int(round(card_rect.y()))))
+            )
+            sx = max(0.0, top_left_in_board.x() * frosted.width() / float(bw))
+            sy = max(0.0, top_left_in_board.y() * frosted.height() / float(bh))
+            sw = max(1.0, card_rect.width() * frosted.width() / float(bw))
+            sh = max(1.0, card_rect.height() * frosted.height() / float(bh))
+            if sx + sw > frosted.width():
+                sw = max(1.0, frosted.width() - sx)
+            if sy + sh > frosted.height():
+                sh = max(1.0, frosted.height() - sy)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(card_rect, frosted, QRectF(sx, sy, sw, sh))
+    painter.fillPath(clip_path, pal["fill"])
+    sheen = QLinearGradient(card_rect.left(), card_rect.top(), card_rect.right(), card_rect.top())
+    hi = QColor(pal["highlight"])
+    hi_edge = QColor(hi)
+    hi_edge.setAlpha(0)
+    sheen.setColorAt(0.0, hi_edge)
+    sheen.setColorAt(0.18, hi)
+    sheen.setColorAt(0.82, hi)
+    sheen.setColorAt(1.0, hi_edge)
+    painter.setPen(QPen(sheen, 1.15))
+    painter.drawLine(
+        QPointF(card_rect.left() + radius * 0.45, card_rect.top() + 0.9),
+        QPointF(card_rect.right() - radius * 0.45, card_rect.top() + 0.9),
+    )
+    painter.restore()
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(pal["border"], 1.0))
+    painter.drawRoundedRect(card_rect, radius, radius)
+    painter.restore()
+
+
+class _AeroGlassFrame(QFrame):
+    """QFrame supporting fast 1/8-scale Liquid Glass / Aero translucent frosted backdrop."""
+
+    def __init__(self, parent=None, *, radius: float = 18.0, glass_provider=None):
+        super().__init__(parent)
+        self._glass_radius = float(radius)
+        self._glass_provider = glass_provider
+
+    def paintEvent(self, event):
+        if callable(self._glass_provider):
+            aero_on, theme_key, board_widget = self._glass_provider()
+            if aero_on:
+                p = QPainter(self)
+                try:
+                    card = QRectF(0.5, 0.5, max(1.0, self.width() - 1.0), max(1.0, self.height() - 1.0))
+                    _paint_aero_glass_surface(self, p, card, self._glass_radius, theme_key, board_widget)
+                finally:
+                    p.end()
+                return
+        super().paintEvent(event)
+
+
+class _CrispCheckBoxStyle(QProxyStyle):
+    """Draw high-contrast rounded QCheckBox indicators across light and dark themes."""
+
+    theme_key: str = "goodnotes_light"
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element == QStyle.PrimitiveElement.PE_IndicatorCheckBox and option is not None:
+            rect = QRectF(option.rect).adjusted(1.0, 1.0, -1.0, -1.0)
+            side = min(rect.width(), rect.height())
+            cx = rect.center().x()
+            cy = rect.center().y()
+            box = QRectF(cx - side * 0.5, cy - side * 0.5, side, side)
+            state = option.state
+            checked = bool(state & QStyle.StateFlag.State_On)
+            is_light = _is_light_ui_theme(self.theme_key)
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if checked:
+                fill_col = QColor("#007AFF") if is_light else (
+                    QColor("#529CCA") if self.theme_key == "notion_dark" else QColor("#0A84FF")
+                )
+                painter.setPen(QPen(fill_col, 1.5))
+                painter.setBrush(fill_col)
+                painter.drawRoundedRect(box, 4.5, 4.5)
+                tick = QPainterPath()
+                tick.moveTo(box.left() + side * 0.24, box.top() + side * 0.52)
+                tick.lineTo(box.left() + side * 0.43, box.top() + side * 0.72)
+                tick.lineTo(box.left() + side * 0.77, box.top() + side * 0.30)
+                painter.setPen(
+                    QPen(
+                        QColor("#FFFFFF"),
+                        1.85,
+                        Qt.PenStyle.SolidLine,
+                        Qt.PenCapStyle.RoundCap,
+                        Qt.PenJoinStyle.RoundJoin,
+                    )
+                )
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(tick)
+            else:
+                if is_light:
+                    border_col = QColor("#94a3b8")
+                    bg_col = QColor("#ffffff")
+                else:
+                    border_col = QColor(255, 255, 255, 97)
+                    bg_col = QColor(255, 255, 255, 15)
+                painter.setPen(QPen(border_col, 1.5))
+                painter.setBrush(bg_col)
+                painter.drawRoundedRect(box, 4.5, 4.5)
+            painter.restore()
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+
+class _OnboardingCardFrame(_AeroGlassFrame):
     """Floating gesture guide card that absorbs mouse clicks so board strokes never start underneath."""
 
     def mousePressEvent(self, event):
@@ -1498,11 +1890,12 @@ def _render_onboarding_hand_pixmap(
     stroke_hex: str,
     accent_hex: str,
     size: int = 44,
+    dpr: int = 2,
 ) -> QPixmap:
-    """Render a crisp 2x HiDPI monochrome line-art hand illustration."""
-    dpr = 2
-    pm = QPixmap(size * dpr, size * dpr)
-    pm.setDevicePixelRatio(float(dpr))
+    """Render a crisp HiDPI monochrome line-art hand illustration."""
+    scale_dpr = max(1, int(dpr))
+    pm = QPixmap(size * scale_dpr, size * scale_dpr)
+    pm.setDevicePixelRatio(float(scale_dpr))
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -1555,6 +1948,42 @@ def _render_onboarding_hand_pixmap(
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(accent_hex))
         p.drawEllipse(pt(22.5, 49.0), 3.1, 3.1)
+    elif kind == "index":
+        # Clean line-art hand with ONLY index finger raised and middle/ring/pinky curled
+        hand = QPainterPath()
+        hand.moveTo(pt(39, 90))
+        hand.cubicTo(pt(32, 83), pt(24, 75), pt(21, 63))
+        hand.cubicTo(pt(19, 55), pt(23, 49), pt(30, 50))
+        hand.cubicTo(pt(34, 51), pt(35, 48), pt(34, 43))
+        # Upright index finger
+        hand.cubicTo(pt(34, 30), pt(33, 21), pt(34, 15))
+        hand.cubicTo(pt(35, 8), pt(44, 8), pt(44, 15))
+        hand.cubicTo(pt(45, 22), pt(45, 34), pt(46, 43))
+        # Curled middle, ring, pinky knuckles
+        hand.cubicTo(pt(47, 37), pt(55, 37), pt(56, 44))
+        hand.cubicTo(pt(58, 39), pt(66, 39), pt(67, 47))
+        hand.cubicTo(pt(70, 43), pt(77, 45), pt(77, 54))
+        # Outer palm to wrist
+        hand.cubicTo(pt(77, 65), pt(74, 76), pt(67, 89))
+        hand.cubicTo(pt(59, 93), pt(46, 93), pt(39, 90))
+        hand.closeSubpath()
+        p.drawPath(hand)
+
+        # Subtle inner crease lines for curled thumb and folded fingers
+        crease_col = QColor(stroke_col)
+        crease_col.setAlpha(135)
+        p.setPen(QPen(crease_col, 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        thumb_fold = QPainterPath()
+        thumb_fold.moveTo(pt(28, 56))
+        thumb_fold.cubicTo(pt(37, 56), pt(44, 61), pt(44, 68))
+        p.drawPath(thumb_fold)
+        p.drawLine(pt(47, 51), pt(55, 51))
+        p.drawLine(pt(58, 52), pt(66, 53))
+
+        # Blue accent dot on raised index fingertip
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(accent_hex))
+        p.drawEllipse(pt(39.0, 14.5), 3.1, 3.1)
     else:
         hand = QPainterPath()
         hand.moveTo(pt(36, 90))
@@ -1593,6 +2022,70 @@ def _render_onboarding_hand_pixmap(
 
     p.end()
     return pm
+
+
+class _GestureModeCardButton(QPushButton):
+    """Apple x Huawei visual selector card compatible with checkable QPushButton API."""
+
+    def __init__(self, mode_key: str, title: str, subtitle: str, badge: str = "", parent=None):
+        super().__init__("", parent)
+        self.mode_key = mode_key
+        self.setObjectName("GestureModeCard")
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(132)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 10)
+        lay.setSpacing(6)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.addStretch(1)
+        self.check_dot = QLabel(self)
+        self.check_dot.setFixedSize(16, 16)
+        self.check_dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.check_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        top_row.addWidget(self.check_dot)
+        lay.addLayout(top_row)
+
+        self.icon_box = QFrame(self)
+        self.icon_box.setObjectName("GestureIconBox")
+        self.icon_box.setFixedSize(56, 48)
+        self.icon_box.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        ib_lay = QVBoxLayout(self.icon_box)
+        ib_lay.setContentsMargins(0, 0, 0, 0)
+        ib_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hand_icon_lbl = QLabel(self.icon_box)
+        self.hand_icon_lbl.setFixedSize(42, 42)
+        self.hand_icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hand_icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        ib_lay.addWidget(self.hand_icon_lbl)
+        lay.addWidget(self.icon_box, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(5)
+        title_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.title_lbl = QLabel(title, self)
+        self.title_lbl.setObjectName("GestureCardTitle")
+        self.title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        title_row.addWidget(self.title_lbl)
+        self.badge_lbl: QLabel | None = None
+        if badge:
+            self.badge_lbl = QLabel(badge, self)
+            self.badge_lbl.setObjectName("GestureRecBadge")
+            self.badge_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            title_row.addWidget(self.badge_lbl)
+        lay.addLayout(title_row)
+
+        self.sub_lbl = QLabel(subtitle, self)
+        self.sub_lbl.setObjectName("GestureCardSub")
+        self.sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sub_lbl.setWordWrap(True)
+        self.sub_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self.sub_lbl)
 
 
 def _render_onboarding_tip_icon(kind: str, stroke_hex: str, size: int = 14) -> QPixmap:
@@ -1972,150 +2465,415 @@ class _CalibrationHandPreviewWidget(QWidget):
         p.end()
 
 
-class _MicToastWidget(QFrame):
-    """Non-blocking top-right status capsule shown when toggling microphone recording."""
+def _css_rgba(col: QColor) -> str:
+    return f"rgba({col.red()}, {col.green()}, {col.blue()}, {col.alpha() / 255.0:.3f})"
+
+
+class _RecordPopover(QFrame):
+    """Theme-matched recording options card shown under the single header record button."""
 
     _PALETTES = {
         "goodnotes_light": {
-            "bg": QColor(255, 255, 252, 242),
-            "border": QColor(29, 29, 31, 34),
-            "text": "#1D1D1F",
-            "shadow": QColor(29, 29, 31, 22),
-            "on_icon": "#16A34A",
-            "off_base": "#6E6E73",
-            "off_slash": "#D70015",
-        },
-        "notion_dark": {
-            "bg": QColor(37, 37, 37, 246),
-            "border": QColor(55, 55, 55, 255),
-            "text": "#EBEBEA",
-            "shadow": QColor(0, 0, 0, 68),
-            "on_icon": "#4DAB75",
-            "off_base": "#9B9A97",
-            "off_slash": "#E06C65",
+            "bg": QColor(255, 255, 255, 246), "border": QColor(15, 23, 42, 26), "shadow": QColor(15, 23, 42, 30),
+            "text": QColor("#18181b"), "muted": QColor("#64748b"),
+            "accent": QColor("#2563eb"), "accent_bg": QColor(37, 99, 235, 26),
+            "hover": QColor(15, 23, 42, 14),
         },
         "apple_dark": {
-            "bg": QColor(35, 35, 38, 246),
-            "border": QColor(58, 58, 62, 255),
-            "text": "#F5F5F7",
-            "shadow": QColor(0, 0, 0, 74),
-            "on_icon": "#30D158",
-            "off_base": "#8E8E93",
-            "off_slash": "#FF453A",
+            "bg": QColor(30, 30, 35, 245), "border": QColor(255, 255, 255, 28), "shadow": QColor(0, 0, 0, 110),
+            "text": QColor("#f4f4f5"), "muted": QColor("#a1a1aa"),
+            "accent": QColor("#38bdf8"), "accent_bg": QColor(56, 189, 248, 36),
+            "hover": QColor(255, 255, 255, 14),
+        },
+        "notion_dark": {
+            "bg": QColor(37, 37, 37, 248), "border": QColor(255, 255, 255, 24), "shadow": QColor(0, 0, 0, 100),
+            "text": QColor("#ebebea"), "muted": QColor("#9b9a97"),
+            "accent": QColor("#529cca"), "accent_bg": QColor(82, 156, 202, 36),
+            "hover": QColor(255, 255, 255, 12),
         },
     }
+    _QUALITY_TITLES = {"lite": "Hafif", "standard": "Standart", "high": "Yüksek"}
+    MARGIN = 8
+    RADIUS = 14.0
 
     def __init__(self, parent: QWidget):
-        super().__init__(parent)
-        self.setObjectName("MicToast")
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        self._theme_key = "apple_dark"
-        self._mic_on = False
-        pal = self._PALETTES["apple_dark"]
-        self._bg_col: QColor = pal["bg"]
-        self._border_col: QColor = pal["border"]
-        self._shadow_col: QColor = pal["shadow"]
-
-        lay = QHBoxLayout(self)
-        # Keep 4px outer ring for subtle painted shadow around the 12px capsule
-        lay.setContentsMargins(16, 10, 18, 12)
-        lay.setSpacing(8)
-
-        self._icon_label = QLabel(self)
-        self._icon_label.setFixedSize(16, 16)
-        self._icon_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._icon_label.setStyleSheet("background: transparent; border: none;")
-
-        self._text_label = QLabel("Mikrofon kapalı", self)
-        self._text_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._text_label.setStyleSheet(
-            f"background: transparent; border: none; color: {pal['text']}; font-size: 12.5px; font-weight: 600;"
+        super().__init__(
+            parent,
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint,
         )
+        self.setObjectName("RecordPopover")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._theme_key = "apple_dark"
+        m = self.MARGIN
+        root = QVBoxLayout(self)
+        root.setContentsMargins(m + 14, m + 12, m + 14, m + 14)
+        root.setSpacing(8)
 
-        lay.addWidget(self._icon_label)
-        lay.addWidget(self._text_label)
+        self.title_label = QLabel("Kayıt Seçenekleri", self)
+        self.title_label.setObjectName("RecTitle")
+        root.addWidget(self.title_label)
 
-        self._opacity = QGraphicsOpacityEffect(self)
-        self._opacity.setOpacity(1.0)
-        self.setGraphicsEffect(self._opacity)
+        mic_row = QHBoxLayout()
+        mic_row.setSpacing(8)
+        self.mic_btn = QPushButton("Mikrofon", self)
+        self.mic_btn.setObjectName("RecRow")
+        self.mic_btn.setCheckable(True)
+        self.mic_btn.setFixedHeight(38)
+        self.mic_btn.setIconSize(QSize(16, 16))
+        self.mic_state_label = QLabel("Kapalı", self)
+        self.mic_state_label.setObjectName("RecState")
+        self.mic_state_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        mic_row.addWidget(self.mic_btn, 1)
+        root.addLayout(mic_row)
+        # State chip overlays the right edge of the mic row button.
+        mic_lay = QHBoxLayout(self.mic_btn)
+        mic_lay.setContentsMargins(0, 0, 12, 0)
+        mic_lay.addStretch(1)
+        mic_lay.addWidget(self.mic_state_label)
 
-        self._fade_anim = QPropertyAnimation(self._opacity, b"opacity", self)
-        self._fade_anim.setDuration(220)
-        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._fade_anim.finished.connect(self._on_fade_finished)
+        self.clean_check = QCheckBox("Arka Plan Gürültüsünü Azalt", self)
+        self.clean_check.setObjectName("RecCheck")
+        self.clean_check.setChecked(True)
+        root.addWidget(self.clean_check)
 
-        self._hide_timer = QTimer(self)
-        self._hide_timer.setSingleShot(True)
-        self._hide_timer.setInterval(1850)
-        self._hide_timer.timeout.connect(self._start_fade_out)
+        self.mic_device_label = QLabel("Mikrofon Girişi", self)
+        self.mic_device_label.setObjectName("RecSection")
+        root.addWidget(self.mic_device_label)
+        self.mic_device_combo = QComboBox(self)
+        self.mic_device_combo.setObjectName("RecCombo")
+        self.mic_device_combo.setFixedHeight(34)
+        self.mic_device_combo.addItem("Varsayılan Mikrofon", "")
+        root.addWidget(self.mic_device_combo)
 
-        self.hide()
+        self.keep_mp3_check = QCheckBox("Ayrı ses kaydı (.mp3) da sakla", self)
+        self.keep_mp3_check.setObjectName("RecCheck")
+        self.keep_mp3_check.setChecked(False)
+        root.addWidget(self.keep_mp3_check)
 
-    def apply_theme(self, theme_key: str, mic_on: bool | None = None):
-        if mic_on is not None:
-            self._mic_on = bool(mic_on)
+        self.quality_label = QLabel("Kayıt Kalitesi", self)
+        self.quality_label.setObjectName("RecSection")
+        root.addWidget(self.quality_label)
+        self.quality_group = QButtonGroup(self)
+        self.quality_group.setExclusive(True)
+        self.quality_buttons: dict[str, QPushButton] = {}
+        for key, (_label, size, fps) in RECORDING_QUALITY_PRESETS.items():
+            sub = f"{size[1]}p · {fps:g} FPS" + (" · Önerilen" if key == DEFAULT_RECORDING_QUALITY else "")
+            btn = QPushButton(f"{self._QUALITY_TITLES.get(key, key)}\n{sub}", self)
+            btn.setObjectName("RecQuality")
+            btn.setCheckable(True)
+            btn.setProperty("quality", key)
+            btn.setFixedHeight(46)
+            btn.setToolTip(_label)
+            self.quality_group.addButton(btn)
+            self.quality_buttons[key] = btn
+            root.addWidget(btn)
+        self.quality_buttons[DEFAULT_RECORDING_QUALITY].setChecked(True)
+
+        self.start_btn = QPushButton("Kaydı Başlat", self)
+        self.start_btn.setObjectName("RecStart")
+        self.start_btn.setFixedHeight(40)
+        self.start_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        root.addSpacing(2)
+        root.addWidget(self.start_btn)
+
+        self.setFixedWidth(300 + 2 * m)
+        self.set_mic_state(False)
+        self.apply_theme(self._theme_key)
+
+    def selected_quality(self) -> str:
+        for key, btn in self.quality_buttons.items():
+            if btn.isChecked():
+                return key
+        return DEFAULT_RECORDING_QUALITY
+
+    def set_quality(self, key: str):
+        btn = self.quality_buttons.get(key) or self.quality_buttons[DEFAULT_RECORDING_QUALITY]
+        btn.setChecked(True)
+
+    def refresh_audio_devices(self, devices: list[tuple[str, str]], selected_device: str = ""):
+        combo = self.mic_device_combo
+        prev_block = combo.blockSignals(True)
+        try:
+            combo.clear()
+            items = devices or [("", "Varsayılan Mikrofon")]
+            for dev_key, label in items:
+                combo.addItem(label, dev_key)
+            target = str(selected_device or "").strip()
+            idx = combo.findData(target)
+            if idx < 0 and target:
+                combo.addItem(f"{target} (kayıtlı)", target)
+                idx = combo.count() - 1
+            combo.setCurrentIndex(max(0, idx))
+        finally:
+            combo.blockSignals(prev_block)
+
+    def set_mic_state(self, on: bool):
+        is_on = bool(on)
+        self.mic_state_label.setText("Açık" if is_on else "Kapalı")
+        self.mic_state_label.setProperty("on", is_on)
+        self.mic_state_label.style().unpolish(self.mic_state_label)
+        self.mic_state_label.style().polish(self.mic_state_label)
+        self.mic_device_label.setVisible(is_on)
+        self.mic_device_combo.setVisible(is_on)
+        if self.isVisible():
+            self.adjustSize()
+
+    def apply_theme(self, theme_key: str):
         norm = _normalize_ui_theme(theme_key)
         self._theme_key = norm
-        pal = self._PALETTES.get(norm, self._PALETTES["apple_dark"])
-        self._bg_col = pal["bg"]
-        self._border_col = pal["border"]
-        self._shadow_col = pal["shadow"]
-        if self._mic_on:
-            ico = tool_icon("mic_on", pal["on_icon"], 16)
-            self._text_label.setText("Mikrofon açık")
-        else:
-            ico = tool_icon("mic_off", pal["off_base"], 16, accent_color=pal["off_slash"])
-            self._text_label.setText("Mikrofon kapalı")
-        self._icon_label.setPixmap(ico.pixmap(QSize(16, 16), 2.0))
-        self._text_label.setStyleSheet(
-            f"background: transparent; border: none; color: {pal['text']}; font-size: 12.5px; font-weight: 600;"
+        p = self._PALETTES.get(norm, self._PALETTES["apple_dark"])
+        txt, muted, acc = p["text"].name(), p["muted"].name(), p["accent"].name()
+        bg_hex = p["bg"].name()
+        muted = (
+            ("#1e293b" if getattr(self, "_aero_glass", False) else "#475569")
+            if norm == "goodnotes_light"
+            else ("#dde3ee" if getattr(self, "_aero_glass", False) else "#b8c1d1")
+        )
+        acc_bg, hover, border = _css_rgba(p["accent_bg"]), _css_rgba(p["hover"]), _css_rgba(p["border"])
+        self.setStyleSheet(
+            f"""
+            QLabel {{ background: transparent; color: {txt}; font-family: 'Segoe UI'; }}
+            QLabel#RecTitle {{ font-size: 13px; font-weight: 600; }}
+            QLabel#RecSection {{ color: {muted}; font-size: 11px; font-weight: 500; padding-top: 4px; }}
+            QLabel#RecState {{ color: {muted}; font-size: 11px; font-weight: 500; }}
+            QLabel#RecState[on="true"] {{ color: {acc}; }}
+            QPushButton#RecRow {{
+                background: transparent; color: {txt}; border: 1px solid {border}; border-radius: 10px;
+                text-align: left; padding: 0 12px; font-family: 'Segoe UI'; font-size: 12.5px; font-weight: 500;
+            }}
+            QPushButton#RecRow:hover {{ background: {hover}; }}
+            QPushButton#RecRow:checked {{ background: {acc_bg}; border: 1px solid {border}; }}
+            QComboBox#RecCombo {{
+                background: {hover}; color: {txt}; border: 1px solid {border}; border-radius: 8px;
+                padding: 4px 10px; font-family: 'Segoe UI'; font-size: 12px; font-weight: 500;
+            }}
+            QComboBox#RecCombo:hover {{ border: 1px solid {acc}; }}
+            QComboBox#RecCombo::drop-down {{ border: none; width: 22px; }}
+            QComboBox#RecCombo QAbstractItemView {{
+                background: {bg_hex}; color: {txt}; border: 1px solid {border};
+                selection-background-color: {acc_bg}; selection-color: {acc}; outline: none;
+            }}
+            QCheckBox#RecCheck {{ color: {txt}; font-family: 'Segoe UI'; font-size: 12.5px; font-weight: 500; spacing: 8px; padding: 4px 2px; }}
+            QPushButton#RecQuality {{
+                background: transparent; color: {txt}; border: 1px solid {border}; border-radius: 10px;
+                text-align: left; padding: 4px 12px; font-family: 'Segoe UI'; font-size: 12px; font-weight: 500;
+            }}
+            QPushButton#RecQuality:hover {{ background: {hover}; }}
+            QPushButton#RecQuality:checked {{ background: {acc_bg}; color: {acc}; border: 1px solid {acc}; }}
+            QPushButton#RecStart {{
+                background: #dc2626; color: #ffffff; border: 1px solid {border}; border-radius: 10px;
+                font-family: 'Segoe UI'; font-size: 13px; font-weight: 600;
+            }}
+            QPushButton#RecStart:hover {{ background: #ef4444; }}
+            QPushButton#RecStart:pressed {{ background: #b91c1c; }}
+            """
         )
         self.update()
 
-    def show_state(self, mic_on: bool, theme_key: str):
-        self._hide_timer.stop()
-        self._fade_anim.stop()
-        self._opacity.setOpacity(1.0)
-        self.apply_theme(theme_key, mic_on=mic_on)
+    def show_below(self, anchor: QWidget):
         self.adjustSize()
+        m = self.MARGIN
+        anchor_bl = anchor.mapToGlobal(QPoint(anchor.width(), anchor.height()))
+        x = anchor_bl.x() - self.width() + m
+        y = anchor_bl.y() + 4 - m
+        screen = anchor.screen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            x = max(geo.left(), min(x, geo.right() - self.width() + 1))
+        self.move(x, y)
         self.show()
         self.raise_()
-        self._hide_timer.start()
-
-    def stop(self):
-        self._hide_timer.stop()
-        self._fade_anim.stop()
-
-    def _start_fade_out(self):
-        if not self.isVisible():
-            return
-        self._fade_anim.stop()
-        self._fade_anim.setStartValue(self._opacity.opacity())
-        self._fade_anim.setEndValue(0.0)
-        self._fade_anim.start()
-
-    def _on_fade_finished(self):
-        if self._opacity.opacity() <= 0.01:
-            self.hide()
-            self._opacity.setOpacity(1.0)
 
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        card = QRectF(4.0, 2.0, max(12.0, float(self.width()) - 8.0), max(12.0, float(self.height()) - 7.0))
-        # Subtle layered drop shadow
-        for dy, expand, alpha_mul in ((3.0, 1.5, 0.45), (1.5, 0.5, 0.85)):
-            sc = QColor(self._shadow_col)
-            sc.setAlpha(max(4, min(255, int(round(sc.alpha() * alpha_mul)))))
-            p.setPen(Qt.PenStyle.NoPen)
+        pal = self._PALETTES.get(self._theme_key, self._PALETTES["apple_dark"])
+        m = float(self.MARGIN)
+        card = QRectF(m, m - 2.0, self.width() - 2 * m, self.height() - 2 * m + 2.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        for dy, expand, alpha_mul in ((3.0, 3.0, 0.30), (2.0, 1.5, 0.55), (1.0, 0.5, 0.90)):
+            sc = QColor(pal["shadow"])
+            sc.setAlpha(max(3, min(255, int(round(sc.alpha() * alpha_mul)))))
             p.setBrush(sc)
-            p.drawRoundedRect(card.adjusted(-expand, dy - expand, expand, dy + expand), 12.0, 12.0)
-        p.setBrush(self._bg_col)
-        p.setPen(QPen(self._border_col, 1.0))
-        p.drawRoundedRect(card, 12.0, 12.0)
+            p.drawRoundedRect(card.adjusted(-expand, dy - expand, expand, dy + expand), self.RADIUS, self.RADIUS)
+        p.setBrush(pal["bg"])
+        p.setPen(QPen(pal["border"], 1.0))
+        p.drawRoundedRect(card, self.RADIUS, self.RADIUS)
+        p.end()
+
+
+class _AppearancePopover(QFrame):
+    """Theme & button-label visibility popover opened from the header theme button."""
+
+    _PALETTES = _RecordPopover._PALETTES
+    _THEME_SWATCHES = {
+        "goodnotes_light": "#f4f1ea",
+        "apple_dark": "#1c1c20",
+        "notion_dark": "#2f2f2f",
+    }
+    MARGIN = 8
+    RADIUS = 14.0
+
+    def __init__(self, parent: QWidget):
+        super().__init__(
+            parent,
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint,
+        )
+        self.setObjectName("AppearancePopover")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._theme_key = "apple_dark"
+        self._aero_glass = DEFAULT_AERO_GLASS
+        self._glass_provider = None
+        m = self.MARGIN
+        root = QVBoxLayout(self)
+        root.setContentsMargins(m + 14, m + 12, m + 14, m + 14)
+        root.setSpacing(6)
+
+        self.theme_section = QLabel("Tema", self)
+        self.theme_section.setObjectName("AppSection")
+        root.addWidget(self.theme_section)
+
+        self.theme_group = QButtonGroup(self)
+        self.theme_group.setExclusive(True)
+        self.theme_buttons: dict[str, QPushButton] = {}
+        for tk in UI_THEME_ORDER:
+            btn = QPushButton(UI_THEME_LABELS.get(tk, tk), self)
+            btn.setObjectName("AppThemeBtn")
+            btn.setCheckable(True)
+            btn.setProperty("theme_key", tk)
+            btn.setFixedHeight(36)
+            btn.setIconSize(QSize(14, 14))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.theme_group.addButton(btn)
+            self.theme_buttons[tk] = btn
+            root.addWidget(btn)
+
+        sep = QFrame(self)
+        sep.setObjectName("AppSep")
+        sep.setFixedHeight(1)
+        root.addSpacing(2)
+        root.addWidget(sep)
+        root.addSpacing(2)
+
+        self.view_section = QLabel("Görünüm", self)
+        self.view_section.setObjectName("AppSection")
+        root.addWidget(self.view_section)
+
+        self.aero_glass_check = QCheckBox("Cam Görünümü (Aero)", self)
+        self.aero_glass_check.setObjectName("AppCheck")
+        self.aero_glass_check.setChecked(DEFAULT_AERO_GLASS)
+        root.addWidget(self.aero_glass_check)
+
+        self.aero_glass_sub = QLabel("Yarı saydam buzlu cam paneller", self)
+        self.aero_glass_sub.setObjectName("AppSub")
+        root.addWidget(self.aero_glass_sub)
+
+        self.labels_check = QCheckBox("Düğme Etiketlerini Göster", self)
+        self.labels_check.setObjectName("AppCheck")
+        self.labels_check.setChecked(True)
+        root.addWidget(self.labels_check)
+
+        self.setFixedWidth(252 + 2 * m)
+        self.apply_theme(self._theme_key)
+
+    def set_glass_provider(self, provider):
+        self._glass_provider = provider
+
+    def set_aero_glass(self, enabled: bool):
+        self._aero_glass = bool(enabled)
+        self.aero_glass_check.blockSignals(True)
+        self.aero_glass_check.setChecked(self._aero_glass)
+        self.aero_glass_check.blockSignals(False)
+        self.update()
+
+    def set_theme(self, theme_key: str):
+        norm = _normalize_ui_theme(theme_key)
+        for tk, btn in self.theme_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(tk == norm)
+            btn.blockSignals(False)
+        self.apply_theme(norm)
+
+    def set_show_labels(self, show: bool):
+        self.labels_check.blockSignals(True)
+        self.labels_check.setChecked(bool(show))
+        self.labels_check.blockSignals(False)
+
+    def apply_theme(self, theme_key: str):
+        norm = _normalize_ui_theme(theme_key)
+        self._theme_key = norm
+        p = self._PALETTES.get(norm, self._PALETTES["apple_dark"])
+        txt, muted, acc = p["text"].name(), p["muted"].name(), p["accent"].name()
+        muted = (
+            ("#1e293b" if getattr(self, "_aero_glass", False) else "#475569")
+            if norm == "goodnotes_light"
+            else ("#dde3ee" if getattr(self, "_aero_glass", False) else "#b8c1d1")
+        )
+        acc_bg, hover, border = _css_rgba(p["accent_bg"]), _css_rgba(p["hover"]), _css_rgba(p["border"])
+        for tk, btn in self.theme_buttons.items():
+            sw = QColor(self._THEME_SWATCHES.get(tk, "#1c1c20"))
+            pm = QPixmap(28, 28)
+            pm.setDevicePixelRatio(2.0)
+            pm.fill(Qt.GlobalColor.transparent)
+            pt = QPainter(pm)
+            pt.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            pt.setPen(QPen(p["border"], 1.0))
+            pt.setBrush(sw)
+            pt.drawEllipse(QRectF(1.5, 1.5, 11.0, 11.0))
+            pt.end()
+            btn.setIcon(QIcon(pm))
+        self.setStyleSheet(
+            f"""
+            QLabel {{ background: transparent; color: {txt}; font-family: "Segoe UI Variable Text", "Segoe UI", "Inter", sans-serif; font-weight: 500; }}
+            QLabel#AppSection {{ color: {muted}; font-size: 11px; font-weight: 600; }}
+            QLabel#AppSub {{ color: {muted}; font-size: 10.5px; font-weight: 600; padding-left: 22px; margin-top: -4px; margin-bottom: 2px; }}
+            QFrame#AppSep {{ background: {border}; border: none; }}
+            QPushButton#AppThemeBtn {{
+                background: transparent; color: {txt}; border: 1px solid {border}; border-radius: 10px;
+                text-align: left; padding: 0 12px; font-family: "Segoe UI Variable Text", "Segoe UI", "Inter", sans-serif; font-size: 12.5px; font-weight: 600;
+            }}
+            QPushButton#AppThemeBtn:hover {{ background: {hover}; }}
+            QPushButton#AppThemeBtn:checked {{ background: {acc_bg}; color: {acc}; border: 1px solid {acc}; font-weight: 600; }}
+            QCheckBox#AppCheck {{ color: {txt}; font-family: "Segoe UI Variable Text", "Segoe UI", "Inter", sans-serif; font-size: 12.5px; font-weight: 600; spacing: 8px; padding: 4px 2px; }}
+            """
+        )
+        self.update()
+
+    def show_below(self, anchor: QWidget):
+        self.adjustSize()
+        m = self.MARGIN
+        anchor_bl = anchor.mapToGlobal(QPoint(anchor.width(), anchor.height()))
+        x = anchor_bl.x() - self.width() + m
+        y = anchor_bl.y() + 4 - m
+        screen = anchor.screen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            x = max(geo.left(), min(x, geo.right() - self.width() + 1))
+        self.move(x, y)
+        self.show()
+        self.raise_()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pal = self._PALETTES.get(self._theme_key, self._PALETTES["apple_dark"])
+        m = float(self.MARGIN)
+        card = QRectF(m, m - 2.0, self.width() - 2 * m, self.height() - 2 * m + 2.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        for dy, expand, alpha_mul in ((3.0, 3.0, 0.30), (2.0, 1.5, 0.55), (1.0, 0.5, 0.90)):
+            sc = QColor(pal["shadow"])
+            sc.setAlpha(max(3, min(255, int(round(sc.alpha() * alpha_mul)))))
+            p.setBrush(sc)
+            p.drawRoundedRect(card.adjusted(-expand, dy - expand, expand, dy + expand), self.RADIUS, self.RADIUS)
+        if self._aero_glass:
+            board_w = None
+            if callable(self._glass_provider):
+                _on, _tk, board_w = self._glass_provider()
+            _paint_aero_glass_surface(self, p, card, self.RADIUS, self._theme_key, board_w)
+        else:
+            p.setBrush(pal["bg"])
+            p.setPen(QPen(pal["border"], 1.0))
+            p.drawRoundedRect(card, self.RADIUS, self.RADIUS)
         p.end()
 
 
@@ -2186,7 +2944,7 @@ class MainWindow(QMainWindow):
         self._applying_preset: bool = False
         init_palm_eraser = saved.get("palm_eraser")
         if not isinstance(init_palm_eraser, bool):
-            init_palm_eraser = False
+            init_palm_eraser = True
         init_mirror = saved.get("mirror")
         if not isinstance(init_mirror, bool):
             init_mirror = True
@@ -2213,10 +2971,18 @@ class MainWindow(QMainWindow):
         if init_dock_edge not in ("bottom", "top", "left", "right", "free"):
             init_dock_edge = "bottom"
         init_dock_collapsed = bool(saved.get("dock_collapsed", False))
+        init_dock_show_labels = sanitize_dock_show_labels(saved.get("dock_show_labels"))
+        init_aero_glass = sanitize_aero_glass(saved.get("aero_glass"))
+        init_bottom_reach_crop = sanitize_bottom_reach_crop(saved.get("bottom_reach_crop"))
+        init_bottom_reach_prompt_seen = sanitize_bottom_reach_prompt_seen(saved.get("bottom_reach_prompt_seen"))
         init_status_dismissed = bool(saved.get("live_status_dismissed", False))
         init_record_mic = saved.get("record_mic")
         if not isinstance(init_record_mic, bool):
             init_record_mic = False
+        init_record_quality = sanitize_record_quality(saved.get("record_quality"))
+        init_record_clean_audio = sanitize_record_clean_audio(saved.get("record_clean_audio"))
+        init_record_mic_device = sanitize_record_mic_device(saved.get("record_mic_device"))
+        init_record_keep_mp3 = sanitize_record_keep_mp3(saved.get("record_keep_mp3"))
         init_profile = saved.get("profile")
         if not isinstance(init_profile, str) or init_profile not in PROFILES:
             init_profile = DEFAULT_PROFILE
@@ -2232,8 +2998,10 @@ class MainWindow(QMainWindow):
             pinch_start=init_start,
             pinch_end=init_end,
             active_margin=init_margin,
+            bottom_margin=0.0,
             z_weight=init_z_weight,
             palm_eraser=init_palm_eraser,
+            bottom_reach_crop=init_bottom_reach_crop,
         )
         self._calibrator: PinchCalibrator | None = None
         self.drawing = StrokeEngine()
@@ -2284,17 +3052,29 @@ class MainWindow(QMainWindow):
         self._onboarding_dismissed: bool = False
         self._settings_outside_filter_installed: bool = False
         self._record_mic_enabled: bool = init_record_mic
+        self._record_quality: str = init_record_quality
+        self._record_clean_audio: bool = init_record_clean_audio
+        self._record_mic_device: str = init_record_mic_device
+        self._record_keep_mp3: bool = init_record_keep_mp3
         self._air_hover_btn: QAbstractButton | None = None
         self._air_dwell_start_ns: int | None = None
         self._air_dwell_fired: bool = False
         self._dock_collapsed: bool = init_dock_collapsed
+        self._dock_show_labels: bool = init_dock_show_labels
+        self.aero_glass: bool = init_aero_glass
+        self._bottom_reach_prompt_seen: bool = init_bottom_reach_prompt_seen
+        self._glass_panels: list[QWidget] = []
+        self._last_glass_refresh_ns: int = 0
+        _app = QApplication.instance()
+        if _app is not None and not isinstance(_app.style(), _CrispCheckBoxStyle):
+            _app.setStyle(_CrispCheckBoxStyle(_app.style()))
         self._last_icon_sig: tuple | None = None
         self._active_popover_name: str | None = None
         self._air_outside_popover_since_ns: int | None = None
         self._popover_close_timer = QTimer(self)
         self._popover_close_timer.setSingleShot(True)
         self._popover_close_timer.setInterval(260)
-        self._popover_close_timer.timeout.connect(self._close_all_popovers)
+        self._popover_close_timer.timeout.connect(self._close_dock_popover_on_hover_timeout)
         self.layout_mode: LayoutMode = "studio"
         self.scan = None
         self.scan_cancel = Event()
@@ -2421,11 +3201,26 @@ class MainWindow(QMainWindow):
 
         header.addStretch(1)
 
-        self.ui_theme_toggle = QPushButton("GoodNotes Açık")
+        self.ui_theme_toggle = QPushButton("Temalar")
         self.ui_theme_toggle.setObjectName("HeaderPill")
+        self.ui_theme_toggle.setProperty("themeToggle", True)
         self.ui_theme_toggle.setFixedHeight(40)
-        self.ui_theme_toggle.setToolTip("Temalar arasında geçiş yap (GoodNotes Açık · Procreate Koyu · Notion Karanlık)")
-        self.ui_theme_toggle.clicked.connect(self._toggle_ui_theme)
+        self.ui_theme_toggle.setIconSize(QSize(16, 16))
+        _init_norm = _normalize_ui_theme(init_ui_theme)
+        self.ui_theme_toggle.setIcon(self._make_contrast_theme_icon(_init_norm, 16))
+        self.ui_theme_toggle.setToolTip(
+            f"Temalar ve Görünüm · Aktif: {UI_THEME_LABELS.get(_init_norm, _init_norm)}"
+        )
+        self.ui_theme_toggle.clicked.connect(self._toggle_appearance_popover)
+        self._appearance_popover = _AppearancePopover(self)
+        self._appearance_popover.set_theme(init_ui_theme)
+        self._appearance_popover.set_aero_glass(self.aero_glass)
+        self._appearance_popover.set_show_labels(self._dock_show_labels)
+        self._appearance_popover.set_glass_provider(self._glass_state)
+        for _atk, _abtn in self._appearance_popover.theme_buttons.items():
+            _abtn.clicked.connect(lambda _=False, tk=_atk: self._select_theme_from_appearance_popover(tk))
+        self._appearance_popover.aero_glass_check.toggled.connect(self._set_aero_glass)
+        self._appearance_popover.labels_check.toggled.connect(self._set_dock_show_labels)
         self.header_clear_btn = QPushButton("🗑 Temizle")
         self.header_clear_btn.setObjectName("HeaderPill")
         self.header_clear_btn.setFixedHeight(40)
@@ -2448,21 +3243,30 @@ class MainWindow(QMainWindow):
         self.record_btn = QPushButton("⏺ Kayıt")
         self.record_btn.setObjectName("HeaderPill")
         self.record_btn.setFixedHeight(40)
-        self.record_btn.setToolTip("Tahtayı MP4 videosu olarak kaydet (Başlat / Durdur)")
+        self.record_btn.setToolTip("Kayıt seçeneklerini aç (Mikrofon · Kalite · Temiz ses)")
         self.record_btn.clicked.connect(self._toggle_recording)
-        self.record_mic_btn = QPushButton("Mikrofon")
-        self.record_mic_btn.setObjectName("HeaderPill")
-        self.record_mic_btn.setCheckable(True)
+        # Mic / noise / quality controls live in a popover under the single header record button.
+        self._record_popover = _RecordPopover(self)
+        self.record_mic_btn = self._record_popover.mic_btn
         self.record_mic_btn.setChecked(self._record_mic_enabled)
-        self.record_mic_btn.setFixedHeight(40)
-        self.record_mic_btn.setIconSize(QSize(16, 16))
         self.record_mic_btn.setToolTip(
             "Video kaydında mikrofon sesini aç / kapat (Şu an: Açık)"
             if self._record_mic_enabled
             else "Video kaydında mikrofon sesini aç / kapat (Şu an: Kapalı)"
         )
         self.record_mic_btn.toggled.connect(self._record_mic_toggled)
-        self._mic_toast = _MicToastWidget(self._root)
+        self.record_clean_check = self._record_popover.clean_check
+        self.record_clean_check.setChecked(self._record_clean_audio)
+        self.record_clean_check.toggled.connect(self._record_clean_audio_toggled)
+        self.record_mic_device_combo = self._record_popover.mic_device_combo
+        self.record_mic_device_combo.currentIndexChanged.connect(self._record_mic_device_changed)
+        self.record_keep_mp3_check = self._record_popover.keep_mp3_check
+        self.record_keep_mp3_check.setChecked(self._record_keep_mp3)
+        self.record_keep_mp3_check.toggled.connect(self._record_keep_mp3_toggled)
+        self._record_popover.set_mic_state(self._record_mic_enabled)
+        self._record_popover.set_quality(self._record_quality)
+        self._record_popover.quality_group.buttonToggled.connect(self._record_quality_toggled)
+        self._record_popover.start_btn.clicked.connect(self._start_recording_from_popover)
         self.focus_overlay_btn = QPushButton("🔦 Odak")
         self.focus_overlay_btn.setObjectName("HeaderPill")
         self.focus_overlay_btn.setFixedHeight(40)
@@ -2476,7 +3280,6 @@ class MainWindow(QMainWindow):
         header.addWidget(self.header_clear_btn)
         header.addWidget(self.focus_overlay_btn)
         header.addWidget(self.record_btn)
-        header.addWidget(self.record_mic_btn)
         self.help_btn = QPushButton("?")
         self.help_btn.setObjectName("HeaderPill")
         self.help_btn.setFixedSize(40, 40)
@@ -2487,7 +3290,7 @@ class MainWindow(QMainWindow):
         header.addWidget(self.help_btn)
         outer.addWidget(self.header_bar)
 
-        # 2. Concept-Matched Draggable Floating Dock (collapsible, popovers on hover, 4 quick colors, Ortam/Şekil/Kılavuz/f(x))
+        # 2. Apple x Huawei Dual-Island Floating Dock + Top Board Tools Island (zero "More" menu)
         self.ders_bar = FloatingDock(
             self._root,
             on_orientation_changed=self._on_dock_orientation_changed,
@@ -2496,8 +3299,27 @@ class MainWindow(QMainWindow):
         self.ders_bar.setObjectName("DersBar")
         self.ders_bar.setFixedHeight(68)
         ders_layout = self.ders_bar.box_layout
-        ders_layout.setContentsMargins(10, 6, 10, 6)
-        ders_layout.setSpacing(5)
+        ders_layout.setContentsMargins(0, 0, 0, 0)
+        ders_layout.setSpacing(10)
+
+        # Left Island: Drawing tools + Live Visual Thickness Pill + Color Swatches
+        self._dock_left_island = _AeroGlassFrame(self.ders_bar, radius=24.0, glass_provider=self._glass_state)
+        self._dock_left_island.setObjectName("DockIsland")
+        self._glass_panels.append(self._dock_left_island)
+        self._dock_left_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self._dock_left_island)
+        self._dock_left_layout.setContentsMargins(10, 6, 10, 6)
+        self._dock_left_layout.setSpacing(6)
+        ders_layout.removeWidget(self.ders_bar.grip)
+        self.ders_bar.grip.setParent(self._dock_left_island)
+        self._dock_left_layout.addWidget(self.ders_bar.grip)
+
+        # Right Island: Quick Board Actions (El Açık, Simetri, Geri Al, Temizle, Gizle)
+        self._dock_right_island = _AeroGlassFrame(self.ders_bar, radius=24.0, glass_provider=self._glass_state)
+        self._dock_right_island.setObjectName("DockIsland")
+        self._glass_panels.append(self._dock_right_island)
+        self._dock_right_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self._dock_right_island)
+        self._dock_right_layout.setContentsMargins(8, 6, 8, 6)
+        self._dock_right_layout.setSpacing(4)
 
         def _make_dock_tool(label: str, tip: str = "", checkable: bool = False, danger: bool = False) -> QToolButton:
             tb = QToolButton()
@@ -2511,8 +3333,8 @@ class MainWindow(QMainWindow):
                 tb.setToolTip(tip)
             return tb
 
-        # Group 1: Draw tools (Kalem -> Pen popover, Silgi, Şekil -> Shape popover)
-        self._dock_draw_box = QWidget(self.ders_bar)
+        # Group 1 (Left Island): Draw tools (Kalem, Silgi, Şekil, Metin, Seç, Lazer)
+        self._dock_draw_box = QWidget(self._dock_left_island)
         self._dock_draw_grid = QGridLayout(self._dock_draw_box)
         self._dock_draw_grid.setContentsMargins(0, 0, 0, 0)
         self._dock_draw_grid.setSpacing(3)
@@ -2529,20 +3351,44 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(lambda _, t=bid: self._select_tool(t))
             self.ders_tool_buttons[bid] = btn
             self._dock_draw_grid.addWidget(btn, 0, idx)
-        ders_layout.addWidget(self._dock_draw_box)
+        self._dock_left_layout.addWidget(self._dock_draw_box)
 
         # Divider 1
         self._dock_seps: list[QFrame] = []
-        sep1 = QFrame(self.ders_bar)
+        sep1 = QFrame(self._dock_left_island)
         sep1.setObjectName("DockSep")
         sep1.setFixedSize(1, 34)
         self._dock_seps.append(sep1)
-        ders_layout.addWidget(sep1)
+        self._dock_left_layout.addWidget(sep1)
 
+        # Group 2 (Left Island): Single Live Visual Thickness Pill (no 'px' text)
+        self._dock_thickness_box = QWidget(self._dock_left_island)
+        self._dock_thickness_grid = QGridLayout(self._dock_thickness_box)
+        self._dock_thickness_grid.setContentsMargins(0, 0, 0, 0)
+        self._dock_thickness_grid.setSpacing(0)
+        self.dock_thickness_btn = QToolButton(self._dock_thickness_box)
+        self.dock_thickness_btn.setObjectName("DockThicknessBtn")
+        self.dock_thickness_btn.setCheckable(True)
+        self.dock_thickness_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        self.dock_thickness_btn.setIconSize(QSize(22, 22))
+        self.dock_thickness_btn.setText("Kalınlık")
+        self.dock_thickness_btn.setFixedSize(56, 50)
+        self.dock_thickness_btn.setToolTip("Kalem kalınlığını ayarla")
+        self.dock_thickness_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dock_thickness_btn.clicked.connect(lambda: self._toggle_dock_popover("thickness"))
+        self._dock_thickness_grid.addWidget(self.dock_thickness_btn, 0, 0, Qt.AlignmentFlag.AlignCenter)
+        self._dock_left_layout.addWidget(self._dock_thickness_box)
         self.ders_width_buttons: dict[int, QToolButton] = {}
 
-        # Group 3: 4 Quick Color Swatches (Siyah, Kırmızı, Mavi, Yeşil) + Rainbow in Serbest
-        self._dock_color_box = QWidget(self.ders_bar)
+        # Divider 2
+        sep2 = QFrame(self._dock_left_island)
+        sep2.setObjectName("DockSep")
+        sep2.setFixedSize(1, 34)
+        self._dock_seps.append(sep2)
+        self._dock_left_layout.addWidget(sep2)
+
+        # Group 3 (Left Island): 3 Primary Quick Colors + 4th Color Wheel Popover Trigger (+ Serbest extras)
+        self._dock_color_box = QWidget(self._dock_left_island)
         self._dock_color_grid = QGridLayout(self._dock_color_box)
         self._dock_color_grid.setContentsMargins(2, 0, 2, 0)
         self._dock_color_grid.setSpacing(5)
@@ -2552,7 +3398,6 @@ class MainWindow(QMainWindow):
             "#0f172a": "Siyah",
             "#e53935": "Kırmızı",
             "#1d4ed8": "Mavi",
-            "#16a34a": "Yeşil",
         }
         for idx, hex_c in enumerate(DERS_COLORS):
             sw = ColorSwatchButton(hex_c)
@@ -2565,8 +3410,17 @@ class MainWindow(QMainWindow):
             self.ders_color_buttons[hex_c] = sw
             self._dock_all_swatches.append(sw)
             self._dock_color_grid.addWidget(sw, 0, idx)
+
+        self.dock_color_picker_btn = ColorSwatchButton("#16a34a", is_wheel=True)
+        self.dock_color_picker_btn.setFixedSize(28, 28)
+        self.dock_color_picker_btn.setToolTip("Tüm renkler ve özel renk seçici")
+        self.dock_color_picker_btn.clicked.connect(lambda: self._toggle_dock_popover("color"))
+        self._dock_all_swatches.append(self.dock_color_picker_btn)
+        self._dock_color_grid.addWidget(self.dock_color_picker_btn, 0, len(DERS_COLORS))
+
         self._free_extra_swatches: list[QPushButton] = []
         free_extra_colors = (
+            ("#16a34a", "Yeşil"),
             ("#f97316", "Turuncu"),
             ("#a855f7", "Mor"),
             ("#ec4899", "Pembe"),
@@ -2581,7 +3435,7 @@ class MainWindow(QMainWindow):
             self.ders_color_buttons[hex_c] = sw
             self._free_extra_swatches.append(sw)
             self._dock_all_swatches.append(sw)
-            self._dock_color_grid.addWidget(sw, 0, len(DERS_COLORS) + offset)
+            self._dock_color_grid.addWidget(sw, 0, len(DERS_COLORS) + 1 + offset)
 
         self.ders_rainbow_btn = ColorSwatchButton("rainbow", is_rainbow=True)
         self.ders_rainbow_btn.setFixedSize(28, 28)
@@ -2589,30 +3443,60 @@ class MainWindow(QMainWindow):
         self.ders_rainbow_btn.clicked.connect(lambda: self._select_preset_color("rainbow"))
         self.ders_rainbow_btn.hide()
         self._dock_all_swatches.append(self.ders_rainbow_btn)
-        self._dock_color_grid.addWidget(self.ders_rainbow_btn, 0, len(self.ders_color_buttons))
-        ders_layout.addWidget(self._dock_color_box)
+        self._dock_color_grid.addWidget(self.ders_rainbow_btn, 0, len(self._dock_all_swatches) - 1)
+        self._dock_left_layout.addWidget(self._dock_color_box)
+        ders_layout.addWidget(self._dock_left_island)
 
-        # Divider 3
-        sep3 = QFrame(self.ders_bar)
-        sep3.setObjectName("DockSep")
-        sep3.setFixedSize(1, 34)
-        self._dock_seps.append(sep3)
-        ders_layout.addWidget(sep3)
+        # Top Board Tools Island (Ortam, Kılavuz, f(x), Belge, Kaydet) — centered below header bar
+        self.top_tools_bar = _AeroGlassFrame(self._root, radius=18.0, glass_provider=self._glass_state)
+        self.top_tools_bar.setObjectName("TopToolsBar")
+        self._glass_panels.append(self.top_tools_bar)
+        top_tools_lay = QHBoxLayout(self.top_tools_bar)
+        top_tools_lay.setContentsMargins(8, 4, 8, 4)
+        top_tools_lay.setSpacing(4)
 
-        # Group 4: Actions + Ortam + Kılavuz + f(x) + Gizle
-        self._dock_action_box = QWidget(self.ders_bar)
+        def _make_top_tool(label: str, tip: str = "") -> QToolButton:
+            tb = QToolButton(self.top_tools_bar)
+            tb.setObjectName("TopToolBtn")
+            tb.setText(label)
+            tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            tb.setIconSize(QSize(16, 16))
+            tb.setFixedHeight(32)
+            tb.setCursor(Qt.CursorShape.PointingHandCursor)
+            if tip:
+                tb.setToolTip(tip)
+            return tb
+
+        self.ders_env_btn = _make_top_tool("Ortam", "Tahta ortamını seç (üzerine gel)")
+        self.ders_env_btn.clicked.connect(lambda: self._toggle_dock_popover("env"))
+
+        self.ders_guide_btn = _make_top_tool("Kılavuz", "Defter kılavuzu ve koordinat sistemi")
+        self.ders_guide_btn.clicked.connect(lambda: self._toggle_dock_popover("guide"))
+
+        self.ders_fx_btn = _make_top_tool("  Grafik", "Denklem yaz ve grafiğini çiz (M)")
+        self.ders_fx_btn.clicked.connect(self._toggle_equation_panel)
+
+        self.ders_image_btn = _make_top_tool("Belge", "Tahtaya PDF belgesi veya görsel ekle")
+        self.ders_image_btn.clicked.connect(self._open_bg_image_dialog)
+
+        self.ders_save_btn = _make_top_tool("Kaydet", "Tahtayı PNG olarak kaydet (Ctrl+S)")
+        self.ders_save_btn.clicked.connect(self._save_board_png)
+
+        self._top_tool_btns: list[QToolButton] = [
+            self.ders_env_btn,
+            self.ders_guide_btn,
+            self.ders_fx_btn,
+            self.ders_image_btn,
+            self.ders_save_btn,
+        ]
+        for tbtn in self._top_tool_btns:
+            top_tools_lay.addWidget(tbtn)
+
+        # Group 4 (Right Island): Quick Board Actions (El Açık, Simetri, Geri Al, Temizle, Gizle)
+        self._dock_action_box = QWidget(self._dock_right_island)
         self._dock_action_grid = QGridLayout(self._dock_action_box)
         self._dock_action_grid.setContentsMargins(0, 0, 0, 0)
         self._dock_action_grid.setSpacing(3)
-
-        self.ders_env_btn = _make_dock_tool("Ortam", "Tahta ortamını seç (üzerine gel)")
-        self.ders_env_btn.clicked.connect(lambda: self._toggle_dock_popover("env"))
-
-        self.ders_guide_btn = _make_dock_tool("Kılavuz", "Defter kılavuzu ve koordinat sistemi")
-        self.ders_guide_btn.clicked.connect(lambda: self._toggle_dock_popover("guide"))
-
-        self.ders_fx_btn = _make_dock_tool("f(x)", "Denklem yaz ve grafiğini çiz (M)")
-        self.ders_fx_btn.clicked.connect(self._toggle_equation_panel)
 
         self.ders_symmetry_btn = _make_dock_tool(
             "Simetri",
@@ -2625,12 +3509,6 @@ class MainWindow(QMainWindow):
         undo_btn = _make_dock_tool("Geri Al", "Son işlemi geri al (Ctrl+Z)")
         undo_btn.clicked.connect(self._undo)
         self.ders_tool_buttons["undo"] = undo_btn
-
-        self.ders_image_btn = _make_dock_tool("Belge", "Tahtaya PDF belgesi veya görsel ekle")
-        self.ders_image_btn.clicked.connect(self._open_bg_image_dialog)
-
-        self.ders_save_btn = _make_dock_tool("Kaydet", "Tahtayı PNG olarak kaydet (Ctrl+S)")
-        self.ders_save_btn.clicked.connect(self._save_board_png)
 
         self.ders_clear_btn = _make_dock_tool("Temizle", "Tahtayı temizle (2 tıkla güvenli)", danger=True)
         self.ders_clear_btn.clicked.connect(self._request_clear)
@@ -2648,19 +3526,15 @@ class MainWindow(QMainWindow):
 
         self._dock_action_btns: list[QToolButton] = [
             self.ders_air_btn,
-            self.ders_env_btn,
-            self.ders_guide_btn,
-            self.ders_fx_btn,
             self.ders_symmetry_btn,
             undo_btn,
-            self.ders_image_btn,
-            self.ders_save_btn,
             self.ders_clear_btn,
             self.dock_collapse_btn,
         ]
         for idx, abtn in enumerate(self._dock_action_btns):
             self._dock_action_grid.addWidget(abtn, 0, idx)
-        ders_layout.addWidget(self._dock_action_box)
+        self._dock_right_layout.addWidget(self._dock_action_box)
+        ders_layout.addWidget(self._dock_right_island)
 
         # Compact floating restore pill when dock is collapsed
         self.dock_restore_btn = QPushButton("☰ Araçlar", self._root)
@@ -2678,8 +3552,9 @@ class MainWindow(QMainWindow):
         self.fullscreen_fab.clicked.connect(self._fullscreen)
 
         # Bottom-left Multi-Page Notebook & PDF Export Bar
-        self.page_bar = QFrame(self._root)
+        self.page_bar = _AeroGlassFrame(self._root, radius=16.0, glass_provider=self._glass_state)
         self.page_bar.setObjectName("PageBar")
+        self._glass_panels.append(self.page_bar)
         self.page_bar.setFixedHeight(42)
         pb_lay = QHBoxLayout(self.page_bar)
         pb_lay.setContentsMargins(6, 4, 6, 4)
@@ -2799,12 +3674,15 @@ class MainWindow(QMainWindow):
             "pen": self.ders_tool_buttons["pen"],
             "eraser": self.ders_tool_buttons["eraser"],
             "shape": self.ders_tool_buttons["shape"],
+            "thickness": self.dock_thickness_btn,
+            "color": self.dock_color_picker_btn,
             "env": self.ders_env_btn,
             "guide": self.ders_guide_btn,
         }
         self._build_dock_popovers()
-        for trig in self._popover_triggers.values():
-            trig.installEventFilter(self)
+        for pname, trig in self._popover_triggers.items():
+            if pname != "thickness":
+                trig.installEventFilter(self)
 
         # 3. Main Body (Left Rail + Board + Studio Inspector + Settings Drawer)
         body = QWidget()
@@ -2863,6 +3741,7 @@ class MainWindow(QMainWindow):
             self._on_board_image_cleared,
             self._on_status_badge_dismissed,
         )
+        self.board.bottom_reach_crop = init_bottom_reach_crop
         self.air_cursor_overlay = AirCursorOverlay(self._root)
         self.equation_panel = EquationPanel(self.board)
         self.equation_panel.plot_requested.connect(self._plot_equation)
@@ -2875,8 +3754,9 @@ class MainWindow(QMainWindow):
         self.equation_panel.hide()
 
         # Calm Apple / GoodNotes / Notion style unified startup & gesture guide card on board
-        self.onboarding_card = _OnboardingCardFrame(self.board)
+        self.onboarding_card = _OnboardingCardFrame(self.board, radius=18.0, glass_provider=self._glass_state)
         self.onboarding_card.setObjectName("OnboardingCard")
+        self._glass_panels.append(self.onboarding_card)
         onb_lay = QVBoxLayout(self.onboarding_card)
         onb_lay.setContentsMargins(20, 16, 18, 16)
         onb_lay.setSpacing(12)
@@ -3018,6 +3898,7 @@ class MainWindow(QMainWindow):
         tips_det_lay.addWidget(tips_div)
         for detail_html in (
             "<b>Önden aydınlatma:</b> Elin iyi ışık alsın; arkanda parlak pencere veya ters ışık olmasın.",
+            "<b>Kameranı tam karşına ve dik tut:</b> Ekran çok geriye yatık olursa aşağıya inerken elin kameradan çıkabilir.",
             "<b>İdeal mesafe (50–80 cm):</b> Kameraya yaklaşık bir kol boyu uzakta dur ve çizim yapan elini önde tut.",
             "<b>Kamera erişimi:</b> Zoom veya Teams gibi başka bir uygulama kamerayı kullanmıyor olsun.",
         ):
@@ -3032,7 +3913,7 @@ class MainWindow(QMainWindow):
 
         onb_bot = QHBoxLayout()
         onb_bot.setSpacing(8)
-        self.onboarding_footnote = QLabel("İlk çizimden sonra gizlenir")
+        self.onboarding_footnote = QLabel("Başlatınca otomatik gizlenir")
         self.onboarding_footnote.setObjectName("OnboardingFootnote")
         onb_bot.addWidget(self.onboarding_footnote)
         onb_bot.addStretch(1)
@@ -3049,6 +3930,38 @@ class MainWindow(QMainWindow):
         onb_bot.addWidget(self.onboarding_start_btn)
         onb_lay.addLayout(onb_bot)
         self.onboarding_card.hide()
+
+        # One-time gentle camera-mode prompt card for bottom-reach crop
+        self.bottom_reach_prompt_card = _AeroGlassFrame(self._root, radius=16.0, glass_provider=self._glass_state)
+        self.bottom_reach_prompt_card.setObjectName("OnboardingCard")
+        self.bottom_reach_prompt_card.setMaximumWidth(420)
+        self._glass_panels.append(self.bottom_reach_prompt_card)
+        br_lay = QVBoxLayout(self.bottom_reach_prompt_card)
+        br_lay.setContentsMargins(16, 14, 16, 14)
+        br_lay.setSpacing(8)
+        br_title = QLabel("Ekranın Altında Kolay Yazım Açık")
+        br_title.setObjectName("OnboardingTitle")
+        br_title.setWordWrap(True)
+        br_desc = QLabel("Elin ekranın en altına indiğinde yazı kesilmesin diye kamera görüntüsü hafifçe yakınlaştırıldı. İstediğin zaman Ayarlar'dan kapatabilirsin.")
+        br_desc.setObjectName("OnboardingSubtitle")
+        br_desc.setWordWrap(True)
+        br_btns = QHBoxLayout()
+        br_btns.setSpacing(8)
+        br_btns.addStretch(1)
+        self.bottom_reach_prompt_no_btn = QPushButton("Kırpmayı Kapat")
+        self.bottom_reach_prompt_no_btn.setObjectName("OnboardingSecondaryBtn")
+        self.bottom_reach_prompt_no_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bottom_reach_prompt_no_btn.clicked.connect(self._dismiss_bottom_reach_prompt)
+        self.bottom_reach_prompt_yes_btn = QPushButton("Anladım")
+        self.bottom_reach_prompt_yes_btn.setObjectName("OnboardingPrimaryBtn")
+        self.bottom_reach_prompt_yes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bottom_reach_prompt_yes_btn.clicked.connect(self._accept_bottom_reach_prompt)
+        self.bottom_reach_prompt_no_btn.hide()
+        br_btns.addWidget(self.bottom_reach_prompt_yes_btn)
+        br_lay.addWidget(br_title)
+        br_lay.addWidget(br_desc)
+        br_lay.addLayout(br_btns)
+        self.bottom_reach_prompt_card.hide()
 
         # Backward-compatible aliases so existing references point to the unified card
         self.start_overlay = self.onboarding_card
@@ -3301,8 +4214,9 @@ class MainWindow(QMainWindow):
         body_layout.addWidget(self.studio_inspector)
 
         # 4. Right Floating Settings Drawer (opens over right edge from header Ayarlar button)
-        self.settings_drawer = QFrame(self._root)
+        self.settings_drawer = _AeroGlassFrame(self._root, radius=18.0, glass_provider=self._glass_state)
         self.settings_drawer.setObjectName("SettingsDrawer")
+        self._glass_panels.append(self.settings_drawer)
         self.settings_drawer.setFixedWidth(368)
         drawer_outer = QVBoxLayout(self.settings_drawer)
         drawer_outer.setContentsMargins(0, 0, 0, 0)
@@ -3319,17 +4233,6 @@ class MainWindow(QMainWindow):
         self._settings_drawer_content = drawer_content
         drawer_layout = QVBoxLayout(drawer_content)
         self._settings_drawer_layout = drawer_layout
-        proj_row = QHBoxLayout()
-        proj_row.setSpacing(6)
-        self.btn_save_project = QPushButton("Projeyi Kaydet (.geoair)")
-        self.btn_save_project.setToolTip("Tüm sayfaları düzenlenebilir proje dosyası olarak kaydet (Ctrl+Shift+S)")
-        self.btn_save_project.clicked.connect(self._save_project_dialog)
-        self.btn_open_project = QPushButton("Proje Aç")
-        self.btn_open_project.setToolTip("Kaydedilmiş .geoair projesini aç (Ctrl+O)")
-        self.btn_open_project.clicked.connect(self._open_project_dialog)
-        proj_row.addWidget(self.btn_save_project, 3)
-        proj_row.addWidget(self.btn_open_project, 2)
-        drawer_layout.addLayout(proj_row)
         drawer_layout.setContentsMargins(12, 12, 12, 12)
         drawer_layout.setSpacing(10)
 
@@ -3344,6 +4247,20 @@ class MainWindow(QMainWindow):
         drawer_hdr.addStretch(1)
         drawer_hdr.addWidget(close_drawer_btn)
         drawer_layout.addLayout(drawer_hdr)
+
+        # Project save/open buttons (placed inside Gelişmiş Ayarlar to keep main panel clean)
+        proj_row_widget = QWidget()
+        proj_row = QHBoxLayout(proj_row_widget)
+        proj_row.setContentsMargins(0, 0, 0, 0)
+        proj_row.setSpacing(6)
+        self.btn_save_project = QPushButton("Projeyi Kaydet (.geoair)")
+        self.btn_save_project.setToolTip("Tüm sayfaları düzenlenebilir proje dosyası olarak kaydet (Ctrl+Shift+S)")
+        self.btn_save_project.clicked.connect(self._save_project_dialog)
+        self.btn_open_project = QPushButton("Proje Aç")
+        self.btn_open_project.setToolTip("Kaydedilmiş .geoair projesini aç (Ctrl+O)")
+        self.btn_open_project.clicked.connect(self._open_project_dialog)
+        proj_row.addWidget(self.btn_save_project, 3)
+        proj_row.addWidget(self.btn_open_project, 2)
 
         # --- Card 0: Hazır Kullanım Modu (Öğretmen / Çocuk) ---
         preset_card = QGroupBox("Hazır Kullanım Modu")
@@ -3362,6 +4279,7 @@ class MainWindow(QMainWindow):
         preset_lay.addLayout(preset_row)
         theme_lbl = QLabel("Tema")
         theme_lbl.setObjectName("MutedLabel")
+        theme_lbl.hide()
         preset_lay.addWidget(theme_lbl)
         theme_col = QVBoxLayout()
         theme_col.setSpacing(5)
@@ -3375,6 +4293,7 @@ class MainWindow(QMainWindow):
             _tbtn.setIconSize(QSize(30, 20))
             _tbtn.setToolTip(UI_THEME_DESCRIPTIONS[_tkey])
             _tbtn.clicked.connect(lambda _=False, tk=_tkey: self._set_ui_theme(tk))
+            _tbtn.hide()
             self.theme_choice_btns[_tkey] = _tbtn
             theme_col.addWidget(_tbtn)
         self.btn_theme_apple_dark = self.theme_choice_btns["apple_dark"]
@@ -3404,28 +4323,82 @@ class MainWindow(QMainWindow):
         self.gesture_mode_select.hide()
 
         mode_row = QHBoxLayout()
-        mode_row.setSpacing(6)
-        self.btn_mode_pinch = QPushButton("Çimdik (Önerilen)")
-        self.btn_mode_index = QPushButton("Tek Parmak")
-        for b in (self.btn_mode_pinch, self.btn_mode_index):
-            b.setCheckable(True)
-            b.setMinimumHeight(34)
+        mode_row.setSpacing(8)
+        self.btn_mode_pinch = _GestureModeCardButton(
+            "pinch",
+            "Çimdik",
+            "İki parmağı birleştir",
+            badge="Önerilen",
+        )
+        self.btn_mode_index = _GestureModeCardButton(
+            "index",
+            "Tek Parmak",
+            "İşaret parmağını kaldır",
+        )
         self.btn_mode_pinch.setChecked(self.gesture.mode == "pinch")
         self.btn_mode_index.setChecked(self.gesture.mode == "index")
         self.btn_mode_pinch.clicked.connect(lambda: self._select_gesture_mode_btn("pinch"))
         self.btn_mode_index.clicked.connect(lambda: self._select_gesture_mode_btn("index"))
-        mode_row.addWidget(self.btn_mode_pinch)
-        mode_row.addWidget(self.btn_mode_index)
+        mode_row.addWidget(self.btn_mode_pinch, 1)
+        mode_row.addWidget(self.btn_mode_index, 1)
         write_lay.addLayout(mode_row)
 
-        self.mode_hint_label = QLabel(
-            "Başparmağınla işaret parmağını birleştirince yazar, ayırınca durur."
+        self.mode_guide_strip = QFrame()
+        self.mode_guide_strip.setObjectName("ModeGuideStrip")
+        guide_lay = QHBoxLayout(self.mode_guide_strip)
+        guide_lay.setContentsMargins(10, 8, 10, 8)
+        guide_lay.setSpacing(8)
+
+        def _make_guide_dot(hex_color: str) -> QLabel:
+            dot = QLabel()
+            dot.setFixedSize(9, 14)
+            dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            pm = QPixmap(18, 28)
+            pm.setDevicePixelRatio(2.0)
+            pm.fill(Qt.GlobalColor.transparent)
+            dp = QPainter(pm)
+            dp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            dp.setPen(Qt.PenStyle.NoPen)
+            dp.setBrush(QColor(hex_color))
+            dp.drawEllipse(QRectF(1.5, 4.0, 6.0, 6.0))
+            dp.end()
+            dot.setPixmap(pm)
+            return dot
+
+        w_col = QHBoxLayout()
+        w_col.setContentsMargins(0, 0, 0, 0)
+        w_col.setSpacing(5)
+        self.mode_write_label = QLabel(
+            "YAZ: Başparmak + işaret birleşik"
             if self.gesture.mode == "pinch"
-            else "Sadece işaret parmağını kaldırınca yazar, diğer parmakları açınca durur."
+            else "YAZ: Yalnızca işaret parmağı açık"
         )
-        self.mode_hint_label.setWordWrap(True)
-        self.mode_hint_label.setObjectName("MutedLabel")
-        write_lay.addWidget(self.mode_hint_label)
+        self.mode_write_label.setObjectName("ModeGuideText")
+        self.mode_write_label.setWordWrap(True)
+        w_col.addWidget(_make_guide_dot("#22c55e"), 0, Qt.AlignmentFlag.AlignTop)
+        w_col.addWidget(self.mode_write_label, 1)
+
+        guide_sep = QFrame()
+        guide_sep.setObjectName("ModeGuideSep")
+        guide_sep.setFixedWidth(1)
+
+        s_col = QHBoxLayout()
+        s_col.setContentsMargins(0, 0, 0, 0)
+        s_col.setSpacing(5)
+        self.mode_stop_label = QLabel(
+            "DUR: Parmakları birbirinden ayır"
+            if self.gesture.mode == "pinch"
+            else "DUR: Diğer parmakları aç (V / avuç)"
+        )
+        self.mode_stop_label.setObjectName("ModeGuideText")
+        self.mode_stop_label.setWordWrap(True)
+        s_col.addWidget(_make_guide_dot("#f59e0b"), 0, Qt.AlignmentFlag.AlignTop)
+        s_col.addWidget(self.mode_stop_label, 1)
+
+        guide_lay.addLayout(w_col, 1)
+        guide_lay.addWidget(guide_sep)
+        guide_lay.addLayout(s_col, 1)
+        write_lay.addWidget(self.mode_guide_strip)
 
         # Dominant Hand lock (Otomatik / Sağ El / Sol El)
         dom_lbl = QLabel("Baskın El")
@@ -3475,31 +4448,49 @@ class MainWindow(QMainWindow):
         sm_ends.addWidget(sm_r)
         write_lay.addLayout(sm_ends)
 
-        # Pinch Sensitivity Slider (16..45 -> 0.16..0.45)
+        self.bottom_reach_crop_check = QCheckBox("Alt Kısımda Kolay Yazım")
+        self.bottom_reach_crop_check.setToolTip(
+            "Kamerayı %10 yukarı çerçeveler; sabit kameralarda alt menüye erişimi kolaylaştırır."
+        )
+        self.bottom_reach_crop_check.setChecked(self.gesture.bottom_reach_crop)
+        self.bottom_reach_crop_check.toggled.connect(self._gesture_settings)
+        write_lay.addWidget(self.bottom_reach_crop_check)
+        br_hint = QLabel(
+            "Ekranın en altına yazarken çizgi kesiliyorsa aç; alttaki düğmelere yakınken elini daha rahat görür."
+        )
+        br_hint.setWordWrap(True)
+        br_hint.setObjectName("MutedLabel")
+        write_lay.addWidget(br_hint)
+        drawer_layout.addWidget(write_card)
+
+        # Pinch Sensitivity & Calibration controls (placed inside Gelişmiş Ayarlar)
+        pinch_adv_widget = QWidget()
+        pinch_adv_lay = QVBoxLayout(pinch_adv_widget)
+        pinch_adv_lay.setContentsMargins(0, 0, 0, 0)
+        pinch_adv_lay.setSpacing(6)
         pt_hdr = QHBoxLayout()
         pt_hdr.addWidget(QLabel("Tutma Hassasiyeti"))
         pt_hdr.addStretch(1)
         self.pinch_slider_label = QLabel(self._friendly_pinch_label(self.gesture.pinch_start))
         self.pinch_slider_label.setObjectName("MutedLabel")
         pt_hdr.addWidget(self.pinch_slider_label)
-        write_lay.addLayout(pt_hdr)
+        pinch_adv_lay.addLayout(pt_hdr)
 
         self.pinch_slider = QSlider(Qt.Orientation.Horizontal)
         self.pinch_slider.setRange(16, 45)
         self.pinch_slider.setValue(int(round(self.gesture.pinch_start * 100)))
         self.pinch_slider.valueChanged.connect(self._pinch_slider_changed)
-        write_lay.addWidget(self.pinch_slider)
+        pinch_adv_lay.addWidget(self.pinch_slider)
 
         self.calibrate_btn = QPushButton("Elimi Tanı (Otomatik Ayar)")
         self.calibrate_btn.setMinimumHeight(34)
         self.calibrate_btn.clicked.connect(self._start_pinch_calibration)
-        write_lay.addWidget(self.calibrate_btn)
-        drawer_layout.addWidget(write_card)
+        pinch_adv_lay.addWidget(self.calibrate_btn)
 
-        # --- Card 2: Tahta Zemini (Visual Preview Cards) ---
-        bg_card = QGroupBox("Tahta Zemini")
+        # --- Card 2: Ortam (Compact Visual Preview Cards) ---
+        bg_card = QGroupBox("Ortam")
         bg_lay = QVBoxLayout(bg_card)
-        bg_lay.setSpacing(8)
+        bg_lay.setSpacing(6)
         bm_grid = QGridLayout()
         bm_grid.setSpacing(6)
         self.quick_board_btns: dict[str, QToolButton] = {}
@@ -3511,36 +4502,50 @@ class MainWindow(QMainWindow):
         )):
             btn = QToolButton()
             btn.setObjectName("SurfaceCardBtn")
-            btn.setText(bm_lbl)
+            btn.setText(f" {bm_lbl}")
             btn.setIcon(self._make_surface_preview_icon(bm_key, light=False))
-            btn.setIconSize(QSize(68, 36))
-            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            btn.setIconSize(QSize(34, 22))
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             btn.setCheckable(True)
-            btn.setFixedHeight(66)
+            btn.setFixedHeight(40)
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.clicked.connect(lambda _, m=bm_key: self._select_quick_board_mode(m))
             self.quick_board_btns[bm_key] = btn
             bm_grid.addWidget(btn, idx // 2, idx % 2)
         bg_lay.addLayout(bm_grid)
+        bg_lay.addSpacing(5)
+        guide_sub_lbl = QLabel("Zemin Kılavuzu")
+        guide_sub_lbl.setObjectName("MutedLabel")
+        bg_lay.addWidget(guide_sub_lbl)
 
         gd_grid_set = QGridLayout()
         gd_grid_set.setSpacing(6)
         self.quick_guide_btns: dict[str, QToolButton] = {}
-        for idx, (g_key, g_lbl) in enumerate((("none", "Düz"), ("grid", "Kareli"), ("ruled", "Çizgili"), ("axes", "Koordinat"))):
+        for idx, (g_key, g_lbl) in enumerate((("none", "Düz"), ("grid", "Kareli"), ("ruled", "Çizgili"), ("dots", "Noktalı"), ("axes", "Koordinat"), ("isometric", "İzometrik 3B"), ("unit_circle", "Birim Çember"))):
             btn = QToolButton()
             btn.setObjectName("SurfaceCardBtn")
-            btn.setText(g_lbl)
+            btn.setText(f" {g_lbl}")
             btn.setIcon(self._make_surface_preview_icon(g_key, light=False))
-            btn.setIconSize(QSize(68, 36))
-            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            btn.setIconSize(QSize(34, 22))
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             btn.setCheckable(True)
-            btn.setFixedHeight(66)
+            btn.setFixedHeight(40)
             btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.clicked.connect(lambda _, g=g_key: self._select_quick_guide(g))
             self.quick_guide_btns[g_key] = btn
             gd_grid_set.addWidget(btn, idx // 2, idx % 2)
         bg_lay.addLayout(gd_grid_set)
-        zoom_row = QHBoxLayout()
+        self.settings_uc_angles_check = QCheckBox("Birim çember açılarını göster")
+        self.settings_uc_angles_check.setChecked(True)
+        self.settings_uc_angles_check.toggled.connect(self._toggle_unit_circle_angles)
+        self.settings_uc_angles_check.setVisible(False)
+        bg_lay.addWidget(self.settings_uc_angles_check)
+        drawer_layout.addWidget(bg_card)
+
+        # Guide scale row (placed inside Gelişmiş Ayarlar)
+        zoom_row_widget = QWidget()
+        zoom_row = QHBoxLayout(zoom_row_widget)
+        zoom_row.setContentsMargins(0, 0, 0, 0)
         zoom_row.setSpacing(6)
         zoom_lbl = QLabel("Kılavuz / Koordinat Ölçeği")
         zoom_lbl.setObjectName("MutedLabel")
@@ -3558,8 +4563,34 @@ class MainWindow(QMainWindow):
         zoom_row.addWidget(self.btn_guide_zoom_out)
         zoom_row.addWidget(self.guide_zoom_readout)
         zoom_row.addWidget(self.btn_guide_zoom_in)
-        bg_lay.addLayout(zoom_row)
-        drawer_layout.addWidget(bg_card)
+
+        # --- Card 2b: Görünüm (Single-row Theme dropdown + Aero + Labels) ---
+        appearance_card = QGroupBox("Görünüm")
+        app_lay = QVBoxLayout(appearance_card)
+        app_lay.setSpacing(6)
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(8)
+        theme_row.addWidget(QLabel("Tema"))
+        self.drawer_theme_combo = QComboBox()
+        for _tkey in UI_THEME_ORDER:
+            self.drawer_theme_combo.addItem(UI_THEME_LABELS[_tkey], _tkey)
+        _cur_idx = self.drawer_theme_combo.findData(_normalize_ui_theme(self.ui_theme))
+        if _cur_idx >= 0:
+            self.drawer_theme_combo.setCurrentIndex(_cur_idx)
+        self.drawer_theme_combo.currentIndexChanged.connect(self._drawer_theme_combo_changed)
+        theme_row.addWidget(self.drawer_theme_combo, 1)
+        app_lay.addLayout(theme_row)
+
+        self.drawer_aero_check = QCheckBox("Cam Görünümü (Aero)")
+        self.drawer_aero_check.setChecked(self.aero_glass)
+        self.drawer_aero_check.toggled.connect(self._set_aero_glass)
+        app_lay.addWidget(self.drawer_aero_check)
+
+        self.drawer_labels_check = QCheckBox("Düğme Etiketlerini Göster")
+        self.drawer_labels_check.setChecked(self._dock_show_labels)
+        self.drawer_labels_check.toggled.connect(self._set_dock_show_labels)
+        app_lay.addWidget(self.drawer_labels_check)
+        drawer_layout.addWidget(appearance_card)
 
         # --- Card 3: Kolay Özellikler ---
         toggles_card = QGroupBox("Kolay Özellikler")
@@ -3581,9 +4612,16 @@ class MainWindow(QMainWindow):
         toggles_lay.addWidget(self.show_status_badge_check)
         drawer_layout.addWidget(toggles_card)
 
-        # --- Card 4: Arka Plan Resmi ---
-        img_card = QGroupBox("Belge / Görsel")
-        img_lay = QVBoxLayout(img_card)
+        # --- Collapsible Advanced Section (Hidden by Default for Simplicity) ---
+        self.advanced_toggle = QPushButton("Gelişmiş Ayarlar ▾")
+        self.advanced_toggle.setCheckable(True)
+        self.advanced_toggle.setMinimumHeight(32)
+        self.advanced_toggle.toggled.connect(self._advanced_settings_toggled)
+        drawer_layout.addWidget(self.advanced_toggle)
+
+        # --- Card 4 (Advanced): Belge / Görsel ---
+        self.img_card = QGroupBox("Belge / Görsel")
+        img_lay = QVBoxLayout(self.img_card)
         img_lay.setSpacing(6)
         img_btn_row = QHBoxLayout()
         self.btn_open_bg_image = QPushButton("Belge Ekle...")
@@ -3638,14 +4676,8 @@ class MainWindow(QMainWindow):
         self.bg_opacity_slider.setEnabled(False)
         self.bg_opacity_slider.valueChanged.connect(self._bg_image_opacity_changed)
         img_lay.addWidget(self.bg_opacity_slider)
-        drawer_layout.addWidget(img_card)
-
-        # --- Collapsible Advanced Section (Hidden by Default for Simplicity) ---
-        self.advanced_toggle = QPushButton("Gelişmiş Ayarlar ▾")
-        self.advanced_toggle.setCheckable(True)
-        self.advanced_toggle.setMinimumHeight(32)
-        self.advanced_toggle.toggled.connect(self._advanced_settings_toggled)
-        drawer_layout.addWidget(self.advanced_toggle)
+        drawer_layout.addWidget(self.img_card)
+        self.img_card.hide()
 
         # --- Card 5 (Advanced): Tahta ve Kamera ---
         self.controls = QGroupBox("Kamera ve Detaylı Ayarlar")
@@ -3709,6 +4741,9 @@ class MainWindow(QMainWindow):
         self.developer_toggle = developer
 
         rows = (
+            ("", proj_row_widget),
+            ("", pinch_adv_widget),
+            ("", zoom_row_widget),
             ("Ortam (B)", self.board_mode_select),
             ("Kılavuz (K)", self.guide_select),
             ("Tema (T)", self.theme_select),
@@ -3844,6 +4879,11 @@ class MainWindow(QMainWindow):
             self._pop_uc_angles_check.blockSignals(True)
             self._pop_uc_angles_check.setChecked(init_uc_angles)
             self._pop_uc_angles_check.blockSignals(False)
+        if hasattr(self, 'settings_uc_angles_check'):
+            self.settings_uc_angles_check.setVisible(self.board.guide == 'unit_circle')
+            self.settings_uc_angles_check.blockSignals(True)
+            self.settings_uc_angles_check.setChecked(bool(self.board.show_unit_circle_angles))
+            self.settings_uc_angles_check.blockSignals(False)
             self._pop_uc_angles_check.setVisible(self.board.guide == 'unit_circle')
         self.ders_bar.dock_edge = init_dock_edge
         if init_dock_edge in ("left", "right"):
@@ -3923,14 +4963,18 @@ class MainWindow(QMainWindow):
 
         active_theme = _normalize_ui_theme(self.ui_theme if self.ui_theme is not None else ("goodnotes_light" if mode == "ders" else DEFAULT_UI_THEME))
         light = _is_light_ui_theme(active_theme)
+        _CrispCheckBoxStyle.theme_key = active_theme
         self.board.ui_theme = active_theme
-        self.setStyleSheet(_build_qss(active_theme))
+        self.board.aero_glass = bool(getattr(self, "aero_glass", DEFAULT_AERO_GLASS))
+        self.setStyleSheet(_build_qss(active_theme, aero_glass=self.board.aero_glass))
         self._refresh_icons(light)
         self._sync_ui_theme_buttons(light)
 
         self.studio_rail.setVisible(mode == "studio")
         self.studio_inspector.setVisible(mode == "studio")
         self.ders_bar.setVisible(mode == "ders" and not self._dock_collapsed)
+        if hasattr(self, "top_tools_bar"):
+            self.top_tools_bar.setVisible(mode == "ders" and not self._dock_collapsed)
         if hasattr(self, "dock_restore_btn"):
             self.dock_restore_btn.setVisible(mode == "ders" and self._dock_collapsed)
         self.statusBar().setVisible(mode != "odak" and not self.isFullScreen())
@@ -3963,11 +5007,57 @@ class MainWindow(QMainWindow):
         self._position_equation_panel()
         self._position_floating_settings()
         self.board.update()
+        self._refresh_aero_glass_panels()
+
+    def _glass_state(self) -> tuple[bool, str, QWidget | None]:
+        return (
+            bool(getattr(self, "aero_glass", False)),
+            _normalize_ui_theme(getattr(self, "ui_theme", DEFAULT_UI_THEME)),
+            getattr(self, "board", None),
+        )
+
+    def _refresh_aero_glass_panels(self, *, throttled: bool = False):
+        if throttled:
+            now = perf_counter_ns()
+            if now - getattr(self, "_last_glass_refresh_ns", 0) < 50_000_000:
+                return
+            self._last_glass_refresh_ns = now
+        for panel in getattr(self, "_glass_panels", ()):
+            if panel is not None and panel.isVisible():
+                panel.update()
+        if hasattr(self, "_appearance_popover") and self._appearance_popover.isVisible():
+            self._appearance_popover.update()
+
+    def _set_aero_glass(self, enabled: bool):
+        self.aero_glass = bool(enabled)
+        if hasattr(self, "board"):
+            self.board.aero_glass = self.aero_glass
+            self.board._frosted_pixmap = None
+            self.board._frosted_key = None
+        if hasattr(self, "_appearance_popover"):
+            self._appearance_popover.set_aero_glass(self.aero_glass)
+        if hasattr(self, "drawer_aero_check"):
+            self.drawer_aero_check.blockSignals(True)
+            self.drawer_aero_check.setChecked(self.aero_glass)
+            self.drawer_aero_check.blockSignals(False)
+        self.setStyleSheet(_build_qss(_normalize_ui_theme(self.ui_theme), aero_glass=self.aero_glass))
+        self._refresh_aero_glass_panels()
+        if hasattr(self, "board"):
+            self.board.update()
+        self._save_user_settings()
 
     def _sync_ui_theme_buttons(self, light: bool):
         active_theme = _normalize_ui_theme(self.ui_theme if self.ui_theme is not None else ("goodnotes_light" if light else DEFAULT_UI_THEME))
         if hasattr(self, "ui_theme_toggle"):
-            self.ui_theme_toggle.setText(UI_THEME_LABELS.get(active_theme, "Procreate Koyu"))
+            self.ui_theme_toggle.setText("Temalar")
+            self.ui_theme_toggle.setIcon(self._make_contrast_theme_icon(active_theme, 16))
+            self.ui_theme_toggle.setToolTip(
+                f"Temalar ve Görünüm · Aktif: {UI_THEME_LABELS.get(active_theme, active_theme)}"
+            )
+        if hasattr(self, "_appearance_popover"):
+            self._appearance_popover.set_theme(active_theme)
+            self._appearance_popover.set_aero_glass(getattr(self, "aero_glass", DEFAULT_AERO_GLASS))
+            self._appearance_popover.set_show_labels(getattr(self, "_dock_show_labels", True))
         if hasattr(self, "theme_choice_btns"):
             for tk, btn in self.theme_choice_btns.items():
                 btn.blockSignals(True)
@@ -3979,6 +5069,27 @@ class MainWindow(QMainWindow):
                 self.theme_select.blockSignals(True)
                 self.theme_select.setCurrentIndex(idx)
                 self.theme_select.blockSignals(False)
+        if hasattr(self, "drawer_theme_combo"):
+            idx = self.drawer_theme_combo.findData(active_theme)
+            if idx >= 0:
+                self.drawer_theme_combo.blockSignals(True)
+                self.drawer_theme_combo.setCurrentIndex(idx)
+                self.drawer_theme_combo.blockSignals(False)
+        if hasattr(self, "drawer_aero_check"):
+            self.drawer_aero_check.blockSignals(True)
+            self.drawer_aero_check.setChecked(bool(getattr(self, "aero_glass", DEFAULT_AERO_GLASS)))
+            self.drawer_aero_check.blockSignals(False)
+        if hasattr(self, "drawer_labels_check"):
+            self.drawer_labels_check.blockSignals(True)
+            self.drawer_labels_check.setChecked(bool(getattr(self, "_dock_show_labels", True)))
+            self.drawer_labels_check.blockSignals(False)
+
+    def _drawer_theme_combo_changed(self, *_):
+        if not hasattr(self, "drawer_theme_combo"):
+            return
+        tk = self.drawer_theme_combo.currentData()
+        if tk:
+            self._set_ui_theme(tk)
 
     def _set_ui_theme(self, theme: str, *, mark_chosen: bool = True):
         norm = _normalize_ui_theme(theme)
@@ -4000,6 +5111,110 @@ class MainWindow(QMainWindow):
         self._select_preset_color(self._primary_ink_color())
 
     @staticmethod
+    def _make_contrast_theme_icon(theme_key: str, size: int = 16) -> QIcon:
+        norm = _normalize_ui_theme(theme_key)
+        col_hex = "#1D1D1F" if norm == "goodnotes_light" else ("#EBEBEA" if norm == "notion_dark" else "#F5F5F7")
+        col = QColor(col_hex)
+        dpr = 3.0
+        px = int(round(size * dpr))
+        pm = QPixmap(px, px)
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        # Optical vertical alignment for Windows Segoe UI: shift +1.2 logical px down (cy=9.2, r=5.2).
+        cx = float(size) * 0.5
+        cy = float(size) * 0.5 + 1.2
+        radius = 5.2
+        rect = QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawChord(rect, 90 * 16, 180 * 16)
+        p.setPen(QPen(col, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(rect)
+        p.end()
+        return QIcon(pm)
+
+    @staticmethod
+    def _make_mode_check_pixmap(
+        checked: bool,
+        accent_hex: str,
+        tick_hex: str,
+        ring_rgba: QColor,
+        size: int = 16,
+    ) -> QPixmap:
+        dpr = 3.0
+        px = int(round(size * dpr))
+        pm = QPixmap(px, px)
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        rect = QRectF(1.5, 1.5, float(size) - 3.0, float(size) - 3.0)
+        if checked:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(accent_hex))
+            p.drawEllipse(rect)
+            tick = QPainterPath()
+            tick.moveTo(4.6, 8.2)
+            tick.lineTo(7.0, 10.6)
+            tick.lineTo(11.4, 5.7)
+            p.setPen(QPen(QColor(tick_hex), 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(tick)
+        else:
+            p.setPen(QPen(ring_rgba, 1.25))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(rect)
+        p.end()
+        return pm
+
+    def _sync_gesture_mode_cards(self):
+        if not hasattr(self, "btn_mode_pinch") or not hasattr(self, "btn_mode_index"):
+            return
+        mode = self.gesture.mode
+        active_theme = _normalize_ui_theme(self.ui_theme)
+        if active_theme == "goodnotes_light":
+            stroke_hex, dot_blue = "#1D1D1F", "#007AFF"
+            acc_hex, tick_hex = "#007AFF", "#FFFFFF"
+            ring_col = QColor(29, 29, 31, 68)
+        elif active_theme == "notion_dark":
+            stroke_hex, dot_blue = "#D4D3CE", "#529CCA"
+            acc_hex, tick_hex = "#D4D3CE", "#191919"
+            ring_col = QColor(255, 255, 255, 64)
+        else:
+            stroke_hex, dot_blue = "#E5E5EA", "#0A84FF"
+            acc_hex, tick_hex = "#0A84FF", "#FFFFFF"
+            ring_col = QColor(255, 255, 255, 68)
+
+        for card_btn, card_mode in ((self.btn_mode_pinch, "pinch"), (self.btn_mode_index, "index")):
+            selected = mode == card_mode
+            card_btn.blockSignals(True)
+            card_btn.setChecked(selected)
+            card_btn.blockSignals(False)
+            if isinstance(card_btn, _GestureModeCardButton):
+                card_btn.hand_icon_lbl.setPixmap(
+                    _render_onboarding_hand_pixmap(card_mode, stroke_hex, dot_blue, 42, dpr=3)
+                )
+                card_btn.check_dot.setPixmap(
+                    self._make_mode_check_pixmap(selected, acc_hex, tick_hex, ring_col, 16)
+                )
+                card_btn.icon_box.setProperty("active", selected)
+                card_btn.icon_box.style().unpolish(card_btn.icon_box)
+                card_btn.icon_box.style().polish(card_btn.icon_box)
+
+        if hasattr(self, "mode_write_label") and hasattr(self, "mode_stop_label"):
+            if mode == "pinch":
+                self.mode_write_label.setText("YAZ: Başparmak + işaret birleşik")
+                self.mode_stop_label.setText("DUR: Parmakları birbirinden ayır")
+            else:
+                self.mode_write_label.setText("YAZ: Yalnızca işaret parmağı açık")
+                self.mode_stop_label.setText("DUR: Diğer parmakları aç (V / avuç)")
+
+    @staticmethod
     def _make_color_dot_icon(hex_color: str, size: int = 10) -> QIcon:
         pm = QPixmap(size * 2, size * 2)
         pm.setDevicePixelRatio(2.0)
@@ -4017,6 +5232,38 @@ class MainWindow(QMainWindow):
         idx = (UI_THEME_ORDER.index(cur) + 1) % len(UI_THEME_ORDER)
         self._set_ui_theme(UI_THEME_ORDER[idx])
 
+    def _toggle_appearance_popover(self):
+        if not hasattr(self, "_appearance_popover"):
+            self._toggle_ui_theme()
+            return
+        pop = self._appearance_popover
+        if pop.isVisible():
+            pop.hide()
+            return
+        pop.set_theme(_normalize_ui_theme(self.ui_theme))
+        pop.set_aero_glass(self.aero_glass)
+        pop.set_show_labels(self._dock_show_labels)
+        pop.show_below(self.ui_theme_toggle)
+
+    def _select_theme_from_appearance_popover(self, theme_key: str):
+        self._set_ui_theme(theme_key)
+        if hasattr(self, "_appearance_popover"):
+            self._appearance_popover.set_theme(_normalize_ui_theme(self.ui_theme))
+
+    def _set_dock_show_labels(self, show: bool):
+        self._dock_show_labels = bool(show)
+        if hasattr(self, "_appearance_popover"):
+            self._appearance_popover.set_show_labels(self._dock_show_labels)
+        if hasattr(self, "drawer_labels_check"):
+            self.drawer_labels_check.blockSignals(True)
+            self.drawer_labels_check.setChecked(self._dock_show_labels)
+            self.drawer_labels_check.blockSignals(False)
+        if hasattr(self, "ders_bar"):
+            self._on_dock_orientation_changed(self.ders_bar.orientation)
+        self._sync_dock_thickness_controls()
+        self._position_floating_settings()
+        self._save_user_settings()
+
     def _cycle_layout_mode(self):
         idx = (LAYOUT_ORDER.index(self.layout_mode) + 1) % len(LAYOUT_ORDER)
         self.set_layout_mode(LAYOUT_ORDER[idx])
@@ -4032,8 +5279,6 @@ class MainWindow(QMainWindow):
             icon_color, accent, danger, dot_color = "#B0B0B5", "#0A84FF", "#FF453A", "#F5F5F7"
         self.settings_toggle.setIcon(tool_icon("settings", icon_color, 15))
         self._refresh_mic_icon()
-        if hasattr(self, "_mic_toast") and self._mic_toast.isVisible():
-            self._mic_toast.apply_theme(active_theme)
         self.wave_label.setPixmap(tool_icon("wave", "#94a3b8" if light else "#71717a", 20).pixmap(20, 20))
         for bid, btn in self.rail_buttons.items():
             col = accent if btn.isChecked() else icon_color
@@ -4062,7 +5307,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "ders_image_btn"):
             self.ders_image_btn.setIcon(tool_icon("image", "#2563eb" if light else "#60a5fa", 20))
         if hasattr(self, "ders_fx_btn"):
-            self.ders_fx_btn.setIcon(tool_icon("fx", "#4f46e5" if light else "#a78bfa", 20))
+            self.ders_fx_btn.setIcon(tool_icon("fx", icon_color, 20))
         if hasattr(self, "ders_symmetry_btn"):
             sym_on = getattr(self.drawing, "symmetry", False)
             self.ders_symmetry_btn.setIcon(tool_icon("symmetry", "#a855f7" if sym_on else icon_color, 20))
@@ -4076,7 +5321,18 @@ class MainWindow(QMainWindow):
             self.ders_guide_btn.setIcon(tool_icon("guide", icon_color, 20))
         if hasattr(self, "ders_air_btn"):
             air_on = getattr(self, "_air_control_enabled", True)
-            self.ders_air_btn.setIcon(tool_icon("hand_on" if air_on else "hand_off", accent if air_on else "#f59e0b", 20))
+            base_ico = tool_icon("hand_on" if air_on else "hand_off", accent if air_on else "#f59e0b", 20)
+            if air_on:
+                pm = base_ico.pixmap(QSize(20, 20), 2.0)
+                p_dot = QPainter(pm)
+                p_dot.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                p_dot.setPen(QPen(QColor("#ffffff" if light else "#1c1c20"), 1.2))
+                p_dot.setBrush(QColor("#22c55e"))
+                p_dot.drawEllipse(QPointF(16.2, 3.8), 2.8, 2.8)
+                p_dot.end()
+                self.ders_air_btn.setIcon(QIcon(pm))
+            else:
+                self.ders_air_btn.setIcon(base_ico)
         if hasattr(self, "_pop_eraser_buttons"):
             for em_k, eb in self._pop_eraser_buttons.items():
                 col = accent if eb.isChecked() else icon_color
@@ -4114,9 +5370,14 @@ class MainWindow(QMainWindow):
         )
 
     def _build_dock_popovers(self):
+        def _new_dock_pop() -> _AeroGlassFrame:
+            pop = _AeroGlassFrame(self._root, radius=18.0, glass_provider=self._glass_state)
+            pop.setObjectName("DockPopover")
+            self._glass_panels.append(pop)
+            return pop
+
         # 1. Pen Popover (matches concept image: 3 nibs, 10 colors, 6 thickness dots)
-        pen_pop = QFrame(self._root)
-        pen_pop.setObjectName("DockPopover")
+        pen_pop = _new_dock_pop()
         pen_lay = QVBoxLayout(pen_pop)
         pen_lay.setContentsMargins(14, 12, 14, 12)
         pen_lay.setSpacing(10)
@@ -4193,8 +5454,7 @@ class MainWindow(QMainWindow):
         self._popovers["pen"] = pen_pop
 
         # 1b. Eraser Popover (Alan Silgisi / Çizgi Silgisi + Silgi Boyutu slider)
-        eraser_pop = QFrame(self._root)
-        eraser_pop.setObjectName("DockPopover")
+        eraser_pop = _new_dock_pop()
         er_lay = QVBoxLayout(eraser_pop)
         er_lay.setContentsMargins(14, 12, 14, 12)
         er_lay.setSpacing(8)
@@ -4256,9 +5516,103 @@ class MainWindow(QMainWindow):
         eraser_pop.installEventFilter(self)
         self._popovers["eraser"] = eraser_pop
 
+        # 1c. Dock Thickness Popover (px-free visual presets + 'İnce — Kalın' slider)
+        thick_pop = _new_dock_pop()
+        th_lay = QVBoxLayout(thick_pop)
+        th_lay.setContentsMargins(14, 12, 14, 12)
+        th_lay.setSpacing(10)
+
+        th_head = QHBoxLayout()
+        th_head.setContentsMargins(0, 0, 0, 0)
+        th_head.setSpacing(8)
+        self._dock_thick_pop_title = QLabel("Kalınlık", thick_pop)
+        self._dock_thick_pop_title.setStyleSheet("font-size: 12.5px; font-weight: 600; background: transparent;")
+        self._dock_thick_pop_level = QLabel("Orta", thick_pop)
+        self._dock_thick_pop_level.setObjectName("MutedLabel")
+        self._dock_thick_pop_level.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        th_head.addWidget(self._dock_thick_pop_title)
+        th_head.addStretch(1)
+        th_head.addWidget(self._dock_thick_pop_level)
+        th_lay.addLayout(th_head)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(8)
+        self.dock_thickness_preset_buttons: list[QToolButton] = []
+        for slot, (_val, lbl) in enumerate(DOCK_PEN_WIDTH_PRESETS):
+            pb = QToolButton(thick_pop)
+            pb.setObjectName("ThickPresetBtn")
+            pb.setCheckable(True)
+            pb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            pb.setIconSize(QSize(46, 22))
+            pb.setFixedSize(68, 52)
+            pb.setText(lbl)
+            pb.setCursor(Qt.CursorShape.PointingHandCursor)
+            pb.clicked.connect(lambda _=False, s=slot: self._select_dock_thickness_slot(s))
+            self.dock_thickness_preset_buttons.append(pb)
+            preset_row.addWidget(pb)
+        th_lay.addLayout(preset_row)
+
+        sl_row = QHBoxLayout()
+        sl_row.setContentsMargins(2, 0, 2, 0)
+        sl_row.setSpacing(8)
+        self._dock_thick_min_lbl = QLabel("İnce", thick_pop)
+        self._dock_thick_min_lbl.setObjectName("MutedLabel")
+        self.dock_thickness_slider = ThicknessSlider(Qt.Orientation.Horizontal, thick_pop)
+        self.dock_thickness_slider.setObjectName("ThicknessSlider")
+        self.dock_thickness_slider.setRange(2, 24)
+        self.dock_thickness_slider.setValue(max(2, min(24, self.drawing.width)))
+        self.dock_thickness_slider.setMinimumWidth(132)
+        self.dock_thickness_slider.setToolTip("Kalınlığı sürükleyerek veya tıklayarak ayarla")
+        self.dock_thickness_slider.valueChanged.connect(self._on_dock_thickness_slider_changed)
+        self._dock_thick_max_lbl = QLabel("Kalın", thick_pop)
+        self._dock_thick_max_lbl.setObjectName("MutedLabel")
+        sl_row.addWidget(self._dock_thick_min_lbl)
+        sl_row.addWidget(self.dock_thickness_slider, 1)
+        sl_row.addWidget(self._dock_thick_max_lbl)
+        th_lay.addLayout(sl_row)
+
+        thick_pop.hide()
+        self._popovers["thickness"] = thick_pop
+
+        # 1d. Color Palette Popover (opened from 4th color-wheel circle)
+        color_pop = _new_dock_pop()
+        cp_lay = QVBoxLayout(color_pop)
+        cp_lay.setContentsMargins(14, 12, 14, 12)
+        cp_lay.setSpacing(10)
+        cp_title = QLabel("Renkler", color_pop)
+        cp_title.setObjectName("MutedLabel")
+        cp_lay.addWidget(cp_title)
+
+        cp_grid = QGridLayout()
+        cp_grid.setSpacing(8)
+        self._color_pop_buttons: dict[str, ColorSwatchButton] = {}
+        for idx, (hex_c, tip_c) in enumerate(COLOR_POPOVER_PRESETS):
+            cb = ColorSwatchButton(hex_c, is_rainbow=(hex_c == "rainbow"), parent=color_pop)
+            cb.setFixedSize(32, 32)
+            cb.setToolTip(tip_c)
+            cb.clicked.connect(lambda _=False, c=hex_c: self._select_color_from_popover(c))
+            self._color_pop_buttons[hex_c] = cb
+            cp_grid.addWidget(cb, idx // 5, idx % 5)
+        cp_lay.addLayout(cp_grid)
+
+        cp_sep = QFrame(color_pop)
+        cp_sep.setObjectName("DockSep")
+        cp_sep.setFixedHeight(1)
+        cp_lay.addWidget(cp_sep)
+
+        self._color_popover_custom_btn = QPushButton("Özel Renk Seç…", color_pop)
+        self._color_popover_custom_btn.setObjectName("PopBtn")
+        self._color_popover_custom_btn.setFixedHeight(32)
+        self._color_popover_custom_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._color_popover_custom_btn.clicked.connect(self._choose_color_from_popover)
+        cp_lay.addWidget(self._color_popover_custom_btn)
+
+        color_pop.hide()
+        color_pop.installEventFilter(self)
+        self._popovers["color"] = color_pop
+
         # 2. Shape Popover
-        shape_pop = QFrame(self._root)
-        shape_pop.setObjectName("DockPopover")
+        shape_pop = _new_dock_pop()
         sh_lay = QVBoxLayout(shape_pop)
         sh_lay.setContentsMargins(12, 12, 12, 12)
         sh_lay.setSpacing(8)
@@ -4295,8 +5649,7 @@ class MainWindow(QMainWindow):
         self._popovers["shape"] = shape_pop
 
         # 3. Board Environment Popover (Option A: 2x2 Core + Studio & Broadcast Strip + Hint)
-        env_pop = QFrame(self._root)
-        env_pop.setObjectName("DockPopover")
+        env_pop = _new_dock_pop()
         env_lay = QVBoxLayout(env_pop)
         env_lay.setContentsMargins(12, 12, 12, 12)
         env_lay.setSpacing(8)
@@ -4354,8 +5707,7 @@ class MainWindow(QMainWindow):
         self._popovers["env"] = env_pop
 
         # 4. Guide & Coordinate System Popover (with Zoom In/Out)
-        guide_pop = QFrame(self._root)
-        guide_pop.setObjectName("DockPopover")
+        guide_pop = _new_dock_pop()
         gd_lay = QVBoxLayout(guide_pop)
         gd_lay.setContentsMargins(12, 12, 12, 12)
         gd_lay.setSpacing(8)
@@ -4381,7 +5733,7 @@ class MainWindow(QMainWindow):
             gb.setIconSize(QSize(64, 34))
             gb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
             gb.setCheckable(True)
-            gb.setFixedSize(88, 62)
+            gb.setFixedSize(106, 62)
             gb.clicked.connect(lambda _, g=gk: self._select_quick_guide(g))
             self._pop_guide_buttons[gk] = gb
             gd_grid.addWidget(gb, idx // 3, idx % 3)
@@ -4445,11 +5797,213 @@ class MainWindow(QMainWindow):
 
     def _set_eraser_radius(self, radius: int):
         self.drawing.eraser_radius = max(10, min(56, int(radius)))
+        if hasattr(self, "eraser_size_slider"):
+            self.eraser_size_slider.blockSignals(True)
+            self.eraser_size_slider.setValue(self.drawing.eraser_radius)
+            self.eraser_size_slider.blockSignals(False)
         if hasattr(self, "_eraser_size_val"):
             self._eraser_size_val.setText(f"{self.drawing.eraser_radius}px")
         if self._palm_erasing_now or self.board.palm_erasing:
             self.board.effective_eraser_radius = float(self.drawing.eraser_radius)
+        self._sync_dock_thickness_controls()
         self.board.update()
+
+    def _select_dock_thickness_slot(self, slot: int):
+        if self.drawing.tool == "eraser":
+            presets = DOCK_ERASER_SIZE_PRESETS
+            idx = max(0, min(len(presets) - 1, int(slot)))
+            self._set_eraser_radius(presets[idx][0])
+        else:
+            presets = DOCK_PEN_WIDTH_PRESETS
+            idx = max(0, min(len(presets) - 1, int(slot)))
+            self._set_width(presets[idx][0])
+
+    def _select_color_from_popover(self, color_hex: str):
+        self._select_preset_color(color_hex)
+        self._close_all_popovers()
+
+    def _choose_color_from_popover(self):
+        self._close_all_popovers()
+        self._choose_color()
+
+    def _on_dock_thickness_slider_changed(self, value: int):
+        if self.drawing.tool == "eraser":
+            self._set_eraser_radius(value)
+        else:
+            self._set_width(value)
+
+    @staticmethod
+    def _make_thickness_dot_pixmap(
+        radius_px: float,
+        color_spec: str,
+        *,
+        canvas_px: int = 20,
+        is_eraser: bool = False,
+        light: bool = False,
+    ) -> QPixmap:
+        dpr = 2.0
+        size = int(canvas_px * dpr)
+        pm = QPixmap(size, size)
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx = canvas_px * 0.5
+        cy = canvas_px * 0.5
+        r = max(2.2, min(canvas_px * 0.5 - 1.5, float(radius_px)))
+        if is_eraser:
+            stroke_col = QColor("#475569") if light else QColor("#d4d4d8")
+            fill_col = QColor(71, 85, 105, 42) if light else QColor(244, 244, 245, 48)
+            p.setPen(QPen(stroke_col, 1.5))
+            p.setBrush(fill_col)
+            p.drawEllipse(QPointF(cx, cy), r, r)
+        else:
+            if str(color_spec).lower() == "rainbow":
+                grad = QConicalGradient(QPointF(cx, cy), 0.0)
+                grad.setColorAt(0.00, QColor("#e53935"))
+                grad.setColorAt(0.25, QColor("#fb8c00"))
+                grad.setColorAt(0.50, QColor("#43a047"))
+                grad.setColorAt(0.75, QColor("#1e88e5"))
+                grad.setColorAt(1.00, QColor("#e53935"))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(grad)
+                p.drawEllipse(QPointF(cx, cy), r, r)
+            else:
+                col = QColor(color_spec)
+                if not col.isValid():
+                    col = QColor("#18181b" if light else "#f4f4f5")
+                # Subtle hairline keeps light ink visible on light dock and dark ink visible on dark dock
+                lum = 0.299 * col.red() + 0.587 * col.green() + 0.114 * col.blue()
+                if (light and lum > 220) or (not light and lum < 45):
+                    outline = QColor(15, 23, 42, 100) if light else QColor(255, 255, 255, 110)
+                    p.setPen(QPen(outline, 1.0))
+                else:
+                    p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(col)
+                p.drawEllipse(QPointF(cx, cy), r, r)
+        p.end()
+        return pm
+
+    @staticmethod
+    def _thickness_level_label(value: int, *, is_eraser: bool = False) -> str:
+        if is_eraser:
+            if value <= 18:
+                return "Küçük"
+            if value <= 34:
+                return "Orta"
+            return "Büyük"
+        if value <= 4:
+            return "İnce"
+        if value <= 8:
+            return "Orta"
+        if value <= 15:
+            return "Kalın"
+        return "Çok Kalın"
+
+    @staticmethod
+    def _make_thickness_wave_pixmap(
+        stroke_px: float,
+        color_spec: str,
+        *,
+        is_eraser: bool = False,
+        light: bool = False,
+    ) -> QPixmap:
+        w, h, dpr = 46, 22, 2.0
+        pm = QPixmap(int(w * dpr), int(h * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if is_eraser:
+            r = max(3.5, min(9.0, stroke_px))
+            stroke_col = QColor("#475569") if light else QColor("#d4d4d8")
+            fill_col = QColor(71, 85, 105, 42) if light else QColor(244, 244, 245, 48)
+            p.setPen(QPen(stroke_col, 1.5))
+            p.setBrush(fill_col)
+            p.drawEllipse(QPointF(w * 0.5, h * 0.5), r, r)
+        else:
+            path = QPainterPath()
+            path.moveTo(6.0, 14.0)
+            path.cubicTo(15.0, 5.0, 31.0, 17.0, 40.0, 8.0)
+            if str(color_spec).lower() == "rainbow":
+                grad = QLinearGradient(6.0, 0.0, 40.0, 0.0)
+                grad.setColorAt(0.0, QColor("#e53935"))
+                grad.setColorAt(0.35, QColor("#fb8c00"))
+                grad.setColorAt(0.68, QColor("#43a047"))
+                grad.setColorAt(1.0, QColor("#1e88e5"))
+                pen = QPen(QBrush(grad), max(1.8, min(7.5, stroke_px)))
+            else:
+                col = QColor(color_spec)
+                if not col.isValid():
+                    col = QColor("#18181b" if light else "#f4f4f5")
+                pen = QPen(col, max(1.8, min(7.5, stroke_px)))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+        p.end()
+        return pm
+
+    def _sync_dock_thickness_controls(self):
+        if not hasattr(self, "dock_thickness_btn"):
+            return
+        is_eraser = self.drawing.tool == "eraser"
+        light = self._is_light_ui()
+        show_labels = getattr(self, "_dock_show_labels", True)
+        presets = DOCK_ERASER_SIZE_PRESETS if is_eraser else DOCK_PEN_WIDTH_PRESETS
+        cur_val = self.drawing.eraser_radius if is_eraser else self.drawing.width
+        lo, hi = (10, 56) if is_eraser else (2, 24)
+        clamped = max(lo, min(hi, int(cur_val)))
+        norm = (clamped - lo) / max(1, hi - lo)
+        ink_col = self.drawing.color or ("#18181b" if light else "#f4f4f5")
+        level_lbl = self._thickness_level_label(clamped, is_eraser=is_eraser)
+
+        # Live growing dot icon on the single dock pill (with tiny chevron in pure-icon mode)
+        live_r = 3.2 + norm * 5.6
+        pm = self._make_thickness_dot_pixmap(live_r, ink_col, canvas_px=22, is_eraser=is_eraser, light=light)
+        pop_open = (
+            self._active_popover_name == "thickness"
+            and "thickness" in self._popovers
+            and self._popovers["thickness"].isVisible()
+        )
+        self.dock_thickness_btn.blockSignals(True)
+        self.dock_thickness_btn.setIcon(QIcon(pm))
+        if show_labels:
+            self.dock_thickness_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            self.dock_thickness_btn.setText("Boyut" if is_eraser else "Kalınlık")
+        else:
+            self.dock_thickness_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            self.dock_thickness_btn.setText("▾")
+        self.dock_thickness_btn.setChecked(pop_open)
+        self.dock_thickness_btn.setToolTip(
+            f"Silgi Boyutu: {level_lbl}" if is_eraser else f"Kalem Kalınlığı: {level_lbl}"
+        )
+        self.dock_thickness_btn.blockSignals(False)
+
+        if hasattr(self, "dock_thickness_preset_buttons"):
+            closest_idx = min(range(len(presets)), key=lambda i: abs(presets[i][0] - clamped))
+            wave_strokes = (4.2, 6.4, 8.6) if is_eraser else (2.0, 4.2, 7.0)
+            for idx, pb in enumerate(self.dock_thickness_preset_buttons):
+                _pval, plbl = presets[idx]
+                wpm = self._make_thickness_wave_pixmap(
+                    wave_strokes[idx], ink_col, is_eraser=is_eraser, light=light
+                )
+                pb.blockSignals(True)
+                pb.setIcon(QIcon(wpm))
+                pb.setText(plbl)
+                pb.setToolTip(plbl)
+                pb.setChecked(idx == closest_idx)
+                pb.blockSignals(False)
+
+        if hasattr(self, "dock_thickness_slider"):
+            self.dock_thickness_slider.blockSignals(True)
+            self.dock_thickness_slider.setRange(lo, hi)
+            self.dock_thickness_slider.setValue(clamped)
+            self.dock_thickness_slider.blockSignals(False)
+            self._dock_thick_pop_title.setText("Silgi Boyutu" if is_eraser else "Kalınlık")
+            self._dock_thick_pop_level.setText(level_lbl)
+            self._dock_thick_min_lbl.setText("Küçük" if is_eraser else "İnce")
+            self._dock_thick_max_lbl.setText("Büyük" if is_eraser else "Kalın")
 
     def _toggle_air_control(self, enabled: bool):
         self._air_control_enabled = bool(enabled)
@@ -4549,10 +6103,16 @@ class MainWindow(QMainWindow):
                 pop.hide()
         self._active_popover_name = name
         pop = self._popovers[name]
+        if name == "thickness":
+            self._sync_dock_thickness_controls()
         pop.adjustSize()
         self._position_active_popover()
         pop.show()
         pop.raise_()
+        if name == "thickness":
+            self._sync_dock_thickness_controls()
+        if name in ("thickness", "color"):
+            self._sync_outside_click_filter()
         if hasattr(self, "air_cursor_overlay") and self.air_cursor_overlay.isVisible():
             self.air_cursor_overlay.raise_()
 
@@ -4564,30 +6124,65 @@ class MainWindow(QMainWindow):
 
     def _close_all_popovers(self):
         self._popover_close_timer.stop()
+        was_thickness = self._active_popover_name == "thickness"
         self._active_popover_name = None
         for pop in self._popovers.values():
             if pop.isVisible():
                 pop.hide()
+        if was_thickness or hasattr(self, "dock_thickness_btn"):
+            if hasattr(self, "dock_thickness_btn"):
+                self.dock_thickness_btn.blockSignals(True)
+                self.dock_thickness_btn.setChecked(False)
+                self.dock_thickness_btn.blockSignals(False)
+            self._sync_outside_click_filter()
+
+    def _close_dock_popover_on_hover_timeout(self):
+        name = self._active_popover_name
+        if not name or name not in self._popovers:
+            return
+        pop = self._popovers[name]
+        trig = self._popover_triggers.get(name)
+        if not pop.isVisible():
+            return
+        cursor_local = self._root.mapFromGlobal(QCursor.pos())
+        if trig is not None and trig.isVisible():
+            t_pos = trig.mapTo(self._root, QPoint(0, 0))
+            trig_geo = QRect(t_pos, trig.size())
+            bridge = trig_geo.united(pop.geometry()).adjusted(-8, -4, 8, 4)
+            if bridge.contains(cursor_local):
+                return
+        elif pop.geometry().adjusted(-8, -4, 8, 4).contains(cursor_local):
+            return
+        self._close_all_popovers()
 
     def _position_active_popover(self):
         name = self._active_popover_name
-        if not name or name not in self._popovers or not self.ders_bar.isVisible():
+        if not name or name not in self._popovers:
             return
         pop = self._popovers[name]
         trig = self._popover_triggers[name]
+        in_top_bar = hasattr(self, "top_tools_bar") and self.top_tools_bar.isAncestorOf(trig)
+        if not in_top_bar and not self.ders_bar.isVisible():
+            return
+        if in_top_bar and not self.top_tools_bar.isVisible():
+            return
         w = max(320, self._root.width())
         h = max(240, self._root.height())
         top_y = (self.header_bar.height() if self.header_bar.isVisible() else 0) + 8
         pw, ph = pop.sizeHint().width(), pop.sizeHint().height()
         t_pos = trig.mapTo(self._root, QPoint(0, 0))
-        dock_geo = self.ders_bar.geometry()
-        if self.ders_bar.orientation == "vertical":
+        if in_top_bar:
+            px = t_pos.x() + trig.width() // 2 - pw // 2
+            py = self.top_tools_bar.geometry().bottom() + 2
+        elif self.ders_bar.orientation == "vertical":
+            dock_geo = self.ders_bar.geometry()
             if self.ders_bar.dock_edge == "left":
                 px = dock_geo.right() + 10
             else:
                 px = dock_geo.left() - pw - 10
             py = t_pos.y() + trig.height() // 2 - ph // 2
         else:
+            dock_geo = self.ders_bar.geometry()
             px = t_pos.x() + trig.width() // 2 - pw // 2
             if dock_geo.top() - ph - 10 >= top_y:
                 py = dock_geo.top() - ph - 10
@@ -4602,6 +6197,8 @@ class MainWindow(QMainWindow):
         if collapsed:
             self._close_all_popovers()
             self.ders_bar.hide()
+            if hasattr(self, "top_tools_bar"):
+                self.top_tools_bar.hide()
             edge = getattr(self.ders_bar, "dock_edge", "bottom")
             labels = {
                 "left": "▶ Araçları Aç",
@@ -4616,6 +6213,9 @@ class MainWindow(QMainWindow):
             if self.layout_mode == "ders":
                 self.ders_bar.show()
                 self.ders_bar.raise_()
+                if hasattr(self, "top_tools_bar"):
+                    self.top_tools_bar.show()
+                    self.top_tools_bar.raise_()
         self._position_floating_settings()
         self._save_user_settings()
 
@@ -4630,30 +6230,47 @@ class MainWindow(QMainWindow):
             app.removeEventFilter(self)
             self._settings_outside_filter_installed = False
 
+    def _sync_outside_click_filter(self):
+        drawer_open = bool(hasattr(self, "settings_drawer") and self.settings_drawer.isVisible())
+        pop_open = bool(
+            self._active_popover_name in ("thickness", "color")
+            and self._active_popover_name in getattr(self, "_popovers", {})
+            and self._popovers[self._active_popover_name].isVisible()
+        )
+        self._set_settings_outside_filter(drawer_open or pop_open)
+
     def eventFilter(self, obj, event):
         etype = event.type()
-        if etype == QEvent.Type.MouseButtonPress and hasattr(self, "settings_drawer") and self.settings_drawer.isVisible():
-            if isinstance(obj, QWidget):
-                top = obj.window()
-                if top is self:
-                    inside_drawer = obj is self.settings_drawer or self.settings_drawer.isAncestorOf(obj)
-                    inside_toggle = obj is self.settings_toggle or self.settings_toggle.isAncestorOf(obj)
-                    if not inside_drawer and not inside_toggle:
-                        self.settings_toggle.setChecked(False)
-                        if obj is self.board or self.board.isAncestorOf(obj):
-                            event.accept()
-                            return True
+        if etype == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget) and obj.window() is self:
+            if hasattr(self, "settings_drawer") and self.settings_drawer.isVisible():
+                inside_drawer = obj is self.settings_drawer or self.settings_drawer.isAncestorOf(obj)
+                inside_toggle = obj is self.settings_toggle or self.settings_toggle.isAncestorOf(obj)
+                if not inside_drawer and not inside_toggle:
+                    self.settings_toggle.setChecked(False)
+                    if obj is self.board or self.board.isAncestorOf(obj):
+                        event.accept()
+                        return True
+            if self._active_popover_name in ("thickness", "color") and self._active_popover_name in self._popovers:
+                tpop = self._popovers[self._active_popover_name]
+                ttrig = self._popover_triggers.get(self._active_popover_name)
+                if tpop.isVisible():
+                    inside_pop = obj is tpop or tpop.isAncestorOf(obj)
+                    inside_trig = ttrig is not None and (obj is ttrig or ttrig.isAncestorOf(obj))
+                    if not inside_pop and not inside_trig:
+                        self._close_all_popovers()
         if etype == QEvent.Type.Enter:
             for name, trig in self._popover_triggers.items():
-                if obj is trig:
+                if name != "thickness" and obj is trig:
                     self._open_dock_popover(name)
                     break
             for name, pop in self._popovers.items():
-                if obj is pop:
+                if name != "thickness" and obj is pop:
                     self._popover_close_timer.stop()
                     break
         elif etype == QEvent.Type.Leave:
-            if obj in self._popover_triggers.values() or obj in self._popovers.values():
+            hover_trigs = [t for n, t in self._popover_triggers.items() if n != "thickness"]
+            hover_pops = [p for n, p in self._popovers.items() if n != "thickness"]
+            if obj in hover_trigs or obj in hover_pops:
                 self._popover_close_timer.start()
         return super().eventFilter(obj, event)
 
@@ -4671,22 +6288,56 @@ class MainWindow(QMainWindow):
 
     def _on_dock_orientation_changed(self, orientation: str):
         vertical = orientation == "vertical"
-        # Flip dividers between vertical | and horizontal —
-        for sep in self._dock_seps:
-            sep.setFixedSize(116, 1) if vertical else sep.setFixedSize(1, 34)
+        show_labels = getattr(self, "_dock_show_labels", True)
+        dock_style = (
+            Qt.ToolButtonStyle.ToolButtonTextUnderIcon
+            if show_labels
+            else Qt.ToolButtonStyle.ToolButtonIconOnly
+        )
+        top_style = (
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+            if show_labels
+            else Qt.ToolButtonStyle.ToolButtonIconOnly
+        )
 
-        # Re-pack only visible action buttons: 2 columns vertically vs 1 row horizontally
+        # Top Board Tools Island label / pure-icon style
+        if hasattr(self, "_top_tool_btns"):
+            for tbtn in self._top_tool_btns:
+                tbtn.setToolButtonStyle(top_style)
+                if show_labels:
+                    tbtn.setMinimumWidth(0)
+                    tbtn.setMaximumWidth(16777215)
+                    tbtn.setFixedHeight(32)
+                else:
+                    tbtn.setFixedSize(34, 34)
+            if hasattr(self, "top_tools_bar"):
+                self.top_tools_bar.adjustSize()
+
+        # Flip island layouts & dividers between horizontal and vertical
+        if hasattr(self, "_dock_left_layout"):
+            direction = QBoxLayout.Direction.TopToBottom if vertical else QBoxLayout.Direction.LeftToRight
+            self._dock_left_layout.setDirection(direction)
+            self._dock_right_layout.setDirection(direction)
+        for sep in self._dock_seps:
+            sep.setFixedSize(108 if show_labels else 68, 1) if vertical else sep.setFixedSize(1, 30 if show_labels else 24)
+
+        # Re-pack right-island action buttons
         while self._dock_action_grid.count():
             self._dock_action_grid.takeAt(0)
         vis_actions = [b for b in self._dock_action_btns if not b.isHidden()]
         for idx, abtn in enumerate(vis_actions):
-            if vertical:
-                abtn.setFixedSize(62, 52)
+            abtn.setToolButtonStyle(dock_style)
+            if not show_labels:
+                abtn.setFixedSize(38, 38)
+                self._dock_action_grid.addWidget(abtn, idx // 2 if vertical else 0, idx % 2 if vertical else idx)
+            elif vertical:
+                abtn.setFixedSize(60, 50)
                 self._dock_action_grid.addWidget(abtn, idx // 2, idx % 2)
             else:
-                abtn.setFixedSize(52 if len(abtn.text()) >= 6 else 44, 48)
+                abtn.setFixedSize(52 if len(abtn.text()) >= 6 else 46, 48)
                 self._dock_action_grid.addWidget(abtn, 0, idx)
 
+        # Re-pack left-island draw buttons
         while self._dock_draw_grid.count():
             self._dock_draw_grid.takeAt(0)
         vis_draw = [
@@ -4695,37 +6346,50 @@ class MainWindow(QMainWindow):
             if bid in self.ders_tool_buttons and not self.ders_tool_buttons[bid].isHidden()
         ]
         for idx, btn in enumerate(vis_draw):
-            btn.setFixedSize(60, 52) if vertical else btn.setFixedSize(48, 48)
-            if vertical:
+            btn.setToolButtonStyle(dock_style)
+            if not show_labels:
+                btn.setFixedSize(38, 38)
+                self._dock_draw_grid.addWidget(btn, idx // 2 if vertical else 0, idx % 2 if vertical else idx)
+            elif vertical:
+                btn.setFixedSize(60, 50)
                 self._dock_draw_grid.addWidget(btn, idx // 2, idx % 2)
             else:
+                btn.setFixedSize(48, 48)
                 self._dock_draw_grid.addWidget(btn, 0, idx)
+
+        # Size the single live thickness pill cleanly in both labeled and pure-icon modes
+        if hasattr(self, "dock_thickness_btn"):
+            if show_labels:
+                self.dock_thickness_btn.setFixedSize(58 if vertical else 52, 48)
+            else:
+                self.dock_thickness_btn.setFixedSize(44, 38)
 
         # Re-pack only visible color swatches: 3 columns vertically vs 1 row horizontally
         while self._dock_color_grid.count():
             self._dock_color_grid.takeAt(0)
         vis_swatches = [sw for sw in self._dock_all_swatches if not sw.isHidden()]
-        sw_sz = 30 if vertical else (24 if len(vis_swatches) > 5 else 28)
+        sw_sz = 28 if vertical else (24 if len(vis_swatches) > 5 else 26)
+        cols = 2 if (vertical and not show_labels) else 3
         for idx, sw in enumerate(vis_swatches):
             sw.setFixedSize(sw_sz, sw_sz)
             if vertical:
-                self._dock_color_grid.addWidget(sw, idx // 3, idx % 3)
+                self._dock_color_grid.addWidget(sw, idx // cols, idx % cols)
             else:
                 self._dock_color_grid.addWidget(sw, 0, idx)
 
         if vertical:
-            self.ders_bar.box_layout.setContentsMargins(10, 12, 10, 12)
-            self.ders_bar.box_layout.setSpacing(10)
-            self.ders_bar.setFixedWidth(148)
+            self.ders_bar.box_layout.setContentsMargins(0, 0, 0, 0)
+            self.ders_bar.box_layout.setSpacing(8)
+            self.ders_bar.setFixedWidth(148 if show_labels else 96)
             self.ders_bar.setMinimumHeight(0)
             self.ders_bar.setMaximumHeight(16777215)
             self.ders_bar.adjustSize()
         else:
-            self.ders_bar.box_layout.setContentsMargins(10, 6, 10, 6)
-            self.ders_bar.box_layout.setSpacing(5)
+            self.ders_bar.box_layout.setContentsMargins(0, 0, 0, 0)
+            self.ders_bar.box_layout.setSpacing(10)
             self.ders_bar.setMinimumWidth(0)
             self.ders_bar.setMaximumWidth(16777215)
-            self.ders_bar.setFixedHeight(68)
+            self.ders_bar.setFixedHeight(64 if show_labels else 52)
             self.ders_bar.adjustSize()
         self._update_color()
 
@@ -4743,12 +6407,24 @@ class MainWindow(QMainWindow):
         if hasattr(self, "air_cursor_overlay"):
             self.air_cursor_overlay.setGeometry(0, 0, w, h)
 
+        # Position Top Board Tools Island centered cleanly below header_bar
+        if hasattr(self, "top_tools_bar") and self.top_tools_bar.isVisible():
+            self.top_tools_bar.adjustSize()
+            tb_hint = self.top_tools_bar.sizeHint()
+            tb_w = min(w - 32, max(160, tb_hint.width() + 4))
+            tb_h = max(40, tb_hint.height())
+            tb_x = max(14, (w - tb_w) // 2)
+            tb_y = top_y + 2
+            self.top_tools_bar.setGeometry(tb_x, tb_y, tb_w, tb_h)
+            self.top_tools_bar.raise_()
+
         # Position draggable floating dock respecting user's chosen edge/orientation
         bottom_clear = 16
         right_clear = 14
         if self.ders_bar.isVisible():
+            show_labels = getattr(self, "_dock_show_labels", True)
             if self.ders_bar.orientation == "vertical":
-                dock_w = 148
+                dock_w = 148 if show_labels else 96
                 usable_h = max(360, h - top_y - 24)
                 hint_h = self.ders_bar.sizeHint().height()
                 dock_h = min(usable_h, max(hint_h + 12, int(usable_h * 0.84)))
@@ -4759,11 +6435,11 @@ class MainWindow(QMainWindow):
                     right_clear = dock_w + 24
             else:
                 hint_w = self.ders_bar.sizeHint().width()
-                dock_w = min(w - 28, max(680, hint_w + 10))
-                dock_h = 68
+                dock_w = min(w - 28, max(440 if not show_labels else 620, hint_w + 8))
+                dock_h = 64 if show_labels else 52
                 if self.ders_bar.dock_edge == "top":
                     dock_x = max(14, (w - dock_w) // 2)
-                    dock_y = top_y + 4
+                    dock_y = top_y + (50 if (hasattr(self, "top_tools_bar") and self.top_tools_bar.isVisible()) else 4)
                 elif self.ders_bar.dock_edge == "free":
                     rx, ry = self.ders_bar.free_ratio
                     dock_x = max(14, min(w - dock_w - 14, int(round(rx * w - dock_w * 0.5))))
@@ -4862,10 +6538,6 @@ class MainWindow(QMainWindow):
             self.fullscreen_esc_toast.setGeometry(max(12, (w - tw) // 2), 18, tw, th)
             self.fullscreen_esc_toast.raise_()
 
-        if hasattr(self, "_mic_toast") and self._mic_toast.isVisible():
-            self._position_mic_toast()
-            self._mic_toast.raise_()
-
         if self._active_popover_name:
             self._position_active_popover()
             pop = self._popovers.get(self._active_popover_name)
@@ -4877,7 +6549,7 @@ class MainWindow(QMainWindow):
 
     def _settings_drawer_toggled(self, checked: bool):
         self.settings_drawer.setVisible(checked)
-        self._set_settings_outside_filter(checked)
+        self._sync_outside_click_filter()
         self._position_floating_settings()
 
     def _select_tool(self, tool_name: str):
@@ -5065,7 +6737,10 @@ class MainWindow(QMainWindow):
             self.onboarding_tips_arrow.setPixmap(
                 _render_onboarding_tip_icon("chevron_up" if expanded else "chevron_down", arrow_hex, 11)
             )
+        if hasattr(self, "onboarding_card"):
+            self.onboarding_card.adjustSize()
         self._position_onboarding_card()
+        QTimer.singleShot(0, self, self._position_onboarding_card)
 
     def _update_onboarding_card_theme(self):
         if not hasattr(self, "onboarding_pinch_icon"):
@@ -5093,6 +6768,7 @@ class MainWindow(QMainWindow):
                 _render_onboarding_tip_icon("chevron_up" if expanded else "chevron_down", arrow_hex, 11)
             )
         self._update_calibration_card_theme()
+        self._sync_gesture_mode_cards()
 
     def _update_calibration_card_theme(self):
         if not hasattr(self, "calibration_hand_preview"):
@@ -5134,17 +6810,18 @@ class MainWindow(QMainWindow):
         ox = max(8, (bw - card_w) // 2)
         if bw > card_w + 16:
             ox = min(ox, bw - card_w - 8)
-        top_clearance = 14
+        top_bound = 16
+        if hasattr(self, "top_tools_bar") and self.top_tools_bar.isVisible():
+            top_bound = max(top_bound, self.top_tools_bar.y() + self.top_tools_bar.height() + 16)
         if (
             hasattr(self, "ders_bar")
             and self.ders_bar.isVisible()
             and self.ders_bar.orientation == "horizontal"
             and self.ders_bar.dock_edge == "top"
         ):
-            top_clearance = max(top_clearance, self.ders_bar.height() + 18)
-        oy = max(top_clearance, min(max(top_clearance, 28), (bh - card_h - 84) // 3))
-        if bh > card_h + 16:
-            oy = min(oy, bh - card_h - 8)
+            top_bound = max(top_bound, self.ders_bar.y() + self.ders_bar.height() + 16)
+
+        oy = max(12, min(top_bound, max(12, bh - card_h - 14)))
         self.calibration_card.move(ox, oy)
         if not self.calibration_card.isHidden():
             self.calibration_card.raise_()
@@ -5285,6 +6962,7 @@ class MainWindow(QMainWindow):
             self.calibration_hint.style().unpolish(self.calibration_hint)
             self.calibration_hint.style().polish(self.calibration_hint)
         self._update_calibration_card_theme()
+        self._sync_gesture_mode_cards()
         self.calibration_card.show()
         self.calibration_hand_preview.set_mode(preview_mode)
         self._position_calibration_card()
@@ -5294,8 +6972,6 @@ class MainWindow(QMainWindow):
             self._calibration_done_timer.stop()
         if hasattr(self, "calibration_hand_preview"):
             self.calibration_hand_preview.stop()
-        if hasattr(self, "_mic_toast"):
-            self._mic_toast.stop()
         if hasattr(self, "calibration_card"):
             self.calibration_card.hide()
 
@@ -5306,8 +6982,6 @@ class MainWindow(QMainWindow):
             self._calibration_done_timer.stop()
         if hasattr(self, "calibration_hand_preview"):
             self.calibration_hand_preview.stop()
-        if hasattr(self, "_mic_toast"):
-            self._mic_toast.stop()
         was_active = (
             self._calibrator is not None
             or getattr(self, "_calibration_countdown_sec", 0) > 0
@@ -5336,31 +7010,93 @@ class MainWindow(QMainWindow):
             card_w = bw - 16
         self.onboarding_card.setFixedWidth(card_w)
         self.onboarding_card.ensurePolished()
-        if self.onboarding_card.layout() is not None:
-            self.onboarding_card.layout().activate()
-        self.onboarding_card.adjustSize()
-        card_h = max(self.onboarding_card.height(), self.onboarding_card.sizeHint().height())
-        if card_h > 0 and self.onboarding_card.height() != card_h:
-            self.onboarding_card.resize(card_w, card_h)
+        if hasattr(self, "onboarding_tips_box") and self.onboarding_tips_box.layout() is not None:
+            self.onboarding_tips_box.layout().invalidate()
+            self.onboarding_tips_box.layout().activate()
+        lay = self.onboarding_card.layout()
+        if lay is not None:
+            lay.invalidate()
+            lay.activate()
+        if lay is not None and lay.hasHeightForWidth():
+            card_h = lay.heightForWidth(card_w)
+        else:
+            card_h = self.onboarding_card.sizeHint().height()
+        card_h = max(120, int(card_h))
         ox = max(8, (bw - card_w) // 2)
         if bw > card_w + 16:
             ox = min(ox, bw - card_w - 8)
-        top_clearance = 14
+        top_bound = 16
+        if hasattr(self, "top_tools_bar") and self.top_tools_bar.isVisible():
+            top_bound = max(top_bound, self.top_tools_bar.y() + self.top_tools_bar.height() + 16)
         if (
             hasattr(self, "ders_bar")
             and self.ders_bar.isVisible()
             and self.ders_bar.orientation == "horizontal"
             and self.ders_bar.dock_edge == "top"
         ):
-            top_clearance = max(top_clearance, self.ders_bar.height() + 18)
-        oy = max(top_clearance, min(max(top_clearance, 28), (bh - card_h - 84) // 3))
-        if bh > card_h + 16:
-            oy = min(oy, bh - card_h - 8)
-        self.onboarding_card.move(ox, oy)
+            top_bound = max(top_bound, self.ders_bar.y() + self.ders_bar.height() + 16)
+
+        oy = max(12, min(top_bound, max(12, bh - card_h - 14)))
+        self.onboarding_card.setGeometry(ox, oy, card_w, card_h)
         if not self.onboarding_card.isHidden():
             self.onboarding_card.raise_()
         if hasattr(self, "equation_panel") and self.equation_panel.isVisible():
             self.equation_panel.raise_()
+
+    def _position_bottom_reach_prompt_card(self):
+        if not hasattr(self, "bottom_reach_prompt_card") or not hasattr(self, "_root"):
+            return
+        w = max(320, self._root.width())
+        h = max(240, self._root.height())
+        card_w = min(420, max(280, w - 32))
+        self.bottom_reach_prompt_card.setFixedWidth(card_w)
+        lay = self.bottom_reach_prompt_card.layout()
+        if lay is not None:
+            lay.invalidate()
+            lay.activate()
+        card_h = (
+            lay.heightForWidth(card_w)
+            if (lay is not None and lay.hasHeightForWidth())
+            else self.bottom_reach_prompt_card.sizeHint().height()
+        )
+        card_h = max(100, int(card_h))
+        ox = max(12, (w - card_w) // 2)
+        if hasattr(self, "top_tools_bar") and self.top_tools_bar.isVisible():
+            oy = self.top_tools_bar.y() + self.top_tools_bar.height() + 14
+        else:
+            oy = (self.header_bar.height() if hasattr(self, "header_bar") and self.header_bar.isVisible() else 0) + 14
+        oy = max(12, min(oy, max(12, h - card_h - 14)))
+        self.bottom_reach_prompt_card.setGeometry(ox, oy, card_w, card_h)
+        if self.bottom_reach_prompt_card.isVisible():
+            self.bottom_reach_prompt_card.raise_()
+
+    def _maybe_show_bottom_reach_prompt(self):
+        if (
+            getattr(self, "closing", False)
+            or not hasattr(self, "bottom_reach_prompt_card")
+            or getattr(self, "_bottom_reach_prompt_seen", False)
+            or not bool(getattr(self.gesture, "bottom_reach_crop", False))
+            or getattr(self.board, "board_mode", None) != "camera"
+            or (hasattr(self, "onboarding_card") and self.onboarding_card.isVisible())
+        ):
+            return
+        self._position_bottom_reach_prompt_card()
+        self.bottom_reach_prompt_card.show()
+        self.bottom_reach_prompt_card.raise_()
+
+    def _accept_bottom_reach_prompt(self):
+        self._bottom_reach_prompt_seen = True
+        self._save_user_settings()
+        if hasattr(self, "bottom_reach_prompt_card"):
+            self.bottom_reach_prompt_card.hide()
+
+    def _dismiss_bottom_reach_prompt(self):
+        self._bottom_reach_prompt_seen = True
+        if hasattr(self, "bottom_reach_crop_check"):
+            self.bottom_reach_crop_check.setChecked(False)
+        self._save_user_settings()
+        if hasattr(self, "bottom_reach_prompt_card"):
+            self.bottom_reach_prompt_card.hide()
 
     def _sync_onboarding_card_visibility(self):
         if not hasattr(self, "onboarding_card"):
@@ -5383,6 +7119,41 @@ class MainWindow(QMainWindow):
         self.board.show_onboarding_hint = False
         if hasattr(self, "onboarding_card"):
             self.onboarding_card.hide()
+
+        # One-time gentle camera-mode prompt card for bottom-reach crop
+        self.bottom_reach_prompt_card = _AeroGlassFrame(self._root, radius=16.0, glass_provider=self._glass_state)
+        self.bottom_reach_prompt_card.setObjectName("OnboardingCard")
+        self.bottom_reach_prompt_card.setMaximumWidth(420)
+        self._glass_panels.append(self.bottom_reach_prompt_card)
+        br_lay = QVBoxLayout(self.bottom_reach_prompt_card)
+        br_lay.setContentsMargins(16, 14, 16, 14)
+        br_lay.setSpacing(8)
+        br_title = QLabel("Ekranın Altında Kolay Yazım Açık")
+        br_title.setObjectName("OnboardingTitle")
+        br_title.setWordWrap(True)
+        br_desc = QLabel(
+            "Ekranın en altına rahatça yazabilmen için kamera görüntüsü hafifçe yukarı odaklandı. "
+            "İstersen Ayarlar'dan kapatabilirsin."
+        )
+        br_desc.setObjectName("OnboardingSubtitle")
+        br_desc.setWordWrap(True)
+        br_btns = QHBoxLayout()
+        br_btns.setSpacing(8)
+        br_btns.addStretch(1)
+        self.bottom_reach_prompt_no_btn = QPushButton("Kırpmayı Kapat")
+        self.bottom_reach_prompt_no_btn.setObjectName("OnboardingSecondaryBtn")
+        self.bottom_reach_prompt_no_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bottom_reach_prompt_no_btn.clicked.connect(self._dismiss_bottom_reach_prompt)
+        self.bottom_reach_prompt_yes_btn = QPushButton("Tamam")
+        self.bottom_reach_prompt_yes_btn.setObjectName("OnboardingPrimaryBtn")
+        self.bottom_reach_prompt_yes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.bottom_reach_prompt_yes_btn.clicked.connect(self._accept_bottom_reach_prompt)
+        self.bottom_reach_prompt_no_btn.hide()
+        br_btns.addWidget(self.bottom_reach_prompt_yes_btn)
+        br_lay.addWidget(br_title)
+        br_lay.addWidget(br_desc)
+        br_lay.addLayout(br_btns)
+        self.bottom_reach_prompt_card.hide()
 
     def _onboarding_primary_clicked(self):
         self._dismiss_onboarding_card()
@@ -5439,6 +7210,8 @@ class MainWindow(QMainWindow):
                                              self.model_path, self.metrics)
         if hasattr(self.session, "set_dominant_hand"):
             self.session.set_dominant_hand(self.dominant_hand, mirror_handedness=self.gesture.mirror)
+        if hasattr(self.session, "set_tracking_mode"):
+            self.session.set_tracking_mode(self.gesture.mode)
         self.session.start()
         self.display_timer.start()
         self.refresh.setEnabled(False)
@@ -5881,6 +7654,8 @@ class MainWindow(QMainWindow):
     def _air_button_at_board_point(
         self, board_point: tuple[float, float] | None
     ) -> tuple[QAbstractButton | None, bool, QPoint | None]:
+        if getattr(self.drawing, 'has_active', False):
+            return None, False, None
         root_pt = self._board_to_root(board_point)
         if root_pt is None:
             return None, False, None
@@ -5890,13 +7665,29 @@ class MainWindow(QMainWindow):
             pop = self._popovers.get(self._active_popover_name)
             if pop is not None and pop.isVisible():
                 containers.append(pop)
-        for name in ("onboarding_card", "settings_drawer", "ders_bar", "dock_restore_btn", "page_bar", "page_drawer", "fullscreen_fab", "header_bar"):
+        drawing_busy = bool(getattr(self.drawing, "has_active", False))
+        dock_names = (
+            ("onboarding_card", "settings_drawer", "dock_restore_btn", "page_drawer", "header_bar")
+            if drawing_busy
+            else (
+                "onboarding_card",
+                "settings_drawer",
+                "top_tools_bar",
+                "ders_bar",
+                "dock_restore_btn",
+                "page_bar",
+                "page_drawer",
+                "fullscreen_fab",
+                "header_bar",
+            )
+        )
+        for name in dock_names:
             w = getattr(self, name, None)
             if w is not None and w.isVisible():
                 containers.append(w)
         for container in containers:
             origin = container.mapTo(self._root, QPoint(0, 0)) if container.parentWidget() is not self._root else container.pos()
-            rect = QRectF(origin.x() - 8, origin.y() - 8, container.width() + 16, container.height() + 16)
+            rect = QRectF(origin.x() - 2, origin.y() - 2, container.width() + 4, container.height() + 4)
             if rect.contains(QPointF(root_pt)):
                 btn = self._find_button_near(container, root_pt)
                 return btn, True, root_pt
@@ -5975,8 +7766,16 @@ class MainWindow(QMainWindow):
             "show_unit_circle_angles": bool(getattr(self.board, "show_unit_circle_angles", True)),
             "dock_edge": getattr(self.ders_bar, "dock_edge", "bottom"),
             "dock_collapsed": bool(self._dock_collapsed),
+            "dock_show_labels": bool(getattr(self, "_dock_show_labels", True)),
+            "aero_glass": bool(getattr(self, "aero_glass", DEFAULT_AERO_GLASS)),
+            "bottom_reach_crop": bool(self.bottom_reach_crop_check.isChecked()),
+            "bottom_reach_prompt_seen": bool(getattr(self, "_bottom_reach_prompt_seen", DEFAULT_BOTTOM_REACH_PROMPT_SEEN)),
             "live_status_dismissed": bool(self.board.live_status_dismissed),
             "record_mic": bool(getattr(self, "_record_mic_enabled", False)),
+            "record_quality": sanitize_record_quality(getattr(self, "_record_quality", None)),
+            "record_clean_audio": bool(getattr(self, "_record_clean_audio", True)),
+            "record_mic_device": sanitize_record_mic_device(getattr(self, "_record_mic_device", "")),
+            "record_keep_mp3": bool(getattr(self, "_record_keep_mp3", False)),
             "custom_preset": dict(getattr(self, "_custom_preset", self._snapshot_custom_preset())),
             "profile": self.profile.name,
             "camera_index": (self.camera_select.currentData().index if self.camera_select.currentData() is not None else self._saved_camera_index),
@@ -6016,13 +7815,9 @@ class MainWindow(QMainWindow):
         if self.session is not None:
             self.session.output.drain()
         self.gesture.mode = mode
-        self.btn_mode_pinch.setChecked(mode == "pinch")
-        self.btn_mode_index.setChecked(mode == "index")
-        self.mode_hint_label.setText(
-            "Başparmak + işaret parmağını birleştirince yazar, ayırınca durur."
-            if mode == "pinch"
-            else "Sadece işaret parmağını kaldırınca yazar, diğer parmaklar açılınca durur."
-        )
+        if self.session is not None and hasattr(self.session, "set_tracking_mode"):
+            self.session.set_tracking_mode(mode)
+        self._sync_gesture_mode_cards()
         self._save_user_settings()
         if mode == "index":
             self.statusBar().showMessage(
@@ -6067,11 +7862,14 @@ class MainWindow(QMainWindow):
         self.board.active_margin = self.gesture.active_margin
         self.gesture.z_weight = self.z_weight_spin.value()
         self.gesture.palm_eraser = bool(self.palm_eraser_check.isChecked())
+        self.gesture.bottom_reach_crop = bool(self.bottom_reach_crop_check.isChecked())
+        self.board.bottom_reach_crop = self.gesture.bottom_reach_crop
+        self.board.update()
         sender_widget = self.sender()
         if (
             not getattr(self, "_applying_preset", False)
             and not getattr(self, "_loading_settings", False)
-            and sender_widget not in (self.mirror, self.palm_eraser_check)
+            and sender_widget not in (self.mirror, self.palm_eraser_check, self.bottom_reach_crop_check)
         ):
             self._custom_preset = self._snapshot_custom_preset()
         self._sync_simple_gesture_controls()
@@ -6276,6 +8074,8 @@ class MainWindow(QMainWindow):
         self.settings_drawer.setUpdatesEnabled(False)
         try:
             self.controls.setVisible(checked)
+            if hasattr(self, "img_card"):
+                self.img_card.setVisible(checked)
             self.advanced_toggle.setText("Gelişmiş Ayarlar ▴" if checked else "Gelişmiş Ayarlar ▾")
             if not checked and self.developer_toggle.isChecked():
                 self.developer_toggle.setChecked(False)
@@ -6295,9 +8095,16 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self.board_mode_select.setCurrentIndex(idx)
         self._sync_quick_surface_buttons()
+        QTimer.singleShot(250, self, self._maybe_show_bottom_reach_prompt)
 
     def _toggle_unit_circle_angles(self, checked: bool):
         self.board.set_unit_circle_angles(checked)
+        for _cb_name in ('_pop_uc_angles_check', 'settings_uc_angles_check'):
+            _cb = getattr(self, _cb_name, None)
+            if _cb is not None and _cb.isChecked() != bool(checked):
+                _cb.blockSignals(True)
+                _cb.setChecked(bool(checked))
+                _cb.blockSignals(False)
         self._save_user_settings()
         self.statusBar().showMessage(
             "Birim çember açıları gösteriliyor." if checked else "Birim çember açıları gizlendi."
@@ -7534,6 +9341,7 @@ class MainWindow(QMainWindow):
             self._dock_width_val.setText(f"{self.drawing.width}px")
             is_light = self._is_light_ui()
             self._update_dock_width_dot("#0f172a" if is_light else "#f4f4f5")
+        self._sync_dock_thickness_controls()
 
         for ptype, btn in self.nib_buttons.items():
             btn.blockSignals(True)
@@ -7622,6 +9430,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Tahta ortamı: {BOARD_MODE_LABELS[mode]}")
         self._sync_quick_surface_buttons()
         self._save_user_settings()
+        QTimer.singleShot(250, self, self._maybe_show_bottom_reach_prompt)
 
     def _cycle_board_mode(self):
         idx = (BOARD_MODES.index(self.board.board_mode) + 1) % len(BOARD_MODES)
@@ -7640,6 +9449,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Tahta kılavuzu: {GUIDE_LABELS[guide]}")
         self._sync_quick_surface_buttons()
         self._save_user_settings()
+        QTimer.singleShot(250, self, self._maybe_show_bottom_reach_prompt)
 
     def _cycle_guide(self):
         idx = (GUIDE_ORDER.index(self.board.guide) + 1) % len(GUIDE_ORDER)
@@ -7968,7 +9778,7 @@ class MainWindow(QMainWindow):
                             continue
                         if in_floating_ui and root_pt is not None:
                             hit_sl = False
-                            for sl_attr in ("dock_width_slider", "eraser_size_slider"):
+                            for sl_attr in ("dock_width_slider", "dock_thickness_slider", "eraser_size_slider"):
                                 sl = getattr(self, sl_attr, None)
                                 if sl is not None and sl.isVisible():
                                     sl_local = sl.mapFrom(self._root, root_pt)
@@ -8008,7 +9818,20 @@ class MainWindow(QMainWindow):
                         self.board.set_background_image_selected(False)
                     self._handle_drawing_event(event)
                 elif event.kind == "point":
-                    if event.eraser or not self._toolbar_captured:
+                    if event.eraser:
+                        self._handle_drawing_event(event)
+                    elif not self._toolbar_captured:
+                        if (
+                            self.gesture.active
+                            and self.drawing.tool == "pen"
+                            and self.drawing.active is None
+                            and event.point is not None
+                        ):
+                            _air_b, in_ui, _rpt = self._air_button_at_board_point(event.point)
+                            if not in_ui:
+                                self._handle_drawing_event(
+                                    PenEvent("begin", event.time_ns, event.point, event.ratio)
+                                )
                         self._handle_drawing_event(event)
                 elif event.kind == "end":
                     if event.eraser:
@@ -8091,15 +9914,7 @@ class MainWindow(QMainWindow):
             self.board.effective_eraser_radius = (
                 float(self._palm_eraser_radius()) if palm_active else None
             )
-            self.board.drawing_active = bool(
-                self.drawing.has_active
-                or palm_active
-                or (
-                    self.gesture.active
-                    and not self._toolbar_captured
-                    and self.drawing.tool != "pointer"
-                )
-            )
+            self.board.drawing_active = bool(self.drawing.has_active or palm_active)
             stroke_locked = bool(
                 (
                     self.drawing.active is not None
@@ -8111,6 +9926,8 @@ class MainWindow(QMainWindow):
             )
             if hasattr(session, "set_stroke_lock"):
                 session.set_stroke_lock(stroke_locked)
+            if hasattr(session, "set_tracking_mode"):
+                session.set_tracking_mode(self.gesture.mode)
             self._update_live_status_badge(observation)
             self._update_live_ratio_label()
             render = True
@@ -8177,6 +9994,8 @@ class MainWindow(QMainWindow):
                 render = True
         if render:
             self.board.update()
+            if getattr(self, "aero_glass", False):
+                self._refresh_aero_glass_panels(throttled=True)
 
     def _set_width(self, width):
         self.drawing.width = width
@@ -8227,6 +10046,25 @@ class MainWindow(QMainWindow):
                 sel = cur_col_l == hex_c.lower()
             if isinstance(sw, ColorSwatchButton):
                 sw.set_swatch(display_hex, selected=sel, ring_color=sel_ring, idle_ring_color=idle_ring)
+        if hasattr(self, "dock_color_picker_btn") and isinstance(self.dock_color_picker_btn, ColorSwatchButton):
+            is_primary = (
+                (cur_col_l in ("#0f172a", "#000000", "#1d1d1f") if light_ui else cur_col_l in ("#ffffff", "#fafafa"))
+                or cur_col_l in ("#e53935", "#1d4ed8")
+            )
+            self.dock_color_picker_btn.set_swatch(
+                selected=not is_primary,
+                ring_color=sel_ring,
+                idle_ring_color=idle_ring,
+                center_color=(self.drawing.color if not is_primary else None),
+            )
+        if hasattr(self, "_color_pop_buttons"):
+            for hex_c, cb in self._color_pop_buttons.items():
+                cb.set_swatch(
+                    hex_c,
+                    selected=(cur_col_l == hex_c.lower()),
+                    ring_color=sel_ring,
+                    idle_ring_color=idle_ring,
+                )
         if hasattr(self, "ders_rainbow_btn") and isinstance(self.ders_rainbow_btn, ColorSwatchButton):
             self.ders_rainbow_btn.set_swatch(
                 selected=(cur_col_l == "rainbow"),
@@ -8245,6 +10083,7 @@ class MainWindow(QMainWindow):
                 idle_ring_color=idle_ring,
                 plus_fg="#1D1D1F" if light_ui else "#F5F5F7",
             )
+        self._sync_dock_thickness_controls()
 
     def _choose_color(self):
         self._reset_gesture()
@@ -8538,6 +10377,8 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._position_floating_settings()
+        if hasattr(self, "bottom_reach_prompt_card") and self.bottom_reach_prompt_card.isVisible():
+            self._position_bottom_reach_prompt_card()
         if hasattr(self, "equation_panel") and self.equation_panel.isVisible():
             self._position_equation_panel()
             self.equation_panel.raise_()
@@ -8546,6 +10387,9 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "record_mic_btn"):
             return
         active_theme = _normalize_ui_theme(self.ui_theme)
+        if hasattr(self, "_record_popover"):
+            self._record_popover.apply_theme(active_theme)
+            self._record_popover.set_mic_state(self._record_mic_enabled)
         if active_theme == "goodnotes_light":
             on_col, off_base, off_slash = "#007AFF", "#6E6E73", "#D70015"
         elif active_theme == "notion_dark":
@@ -8565,43 +10409,82 @@ class MainWindow(QMainWindow):
             else "Video kaydında mikrofon sesini aç / kapat (Şu an: Kapalı)"
         )
 
-    def _position_mic_toast(self):
-        if getattr(self, "closing", False) or not hasattr(self, "_mic_toast") or not hasattr(self, "_root"):
-            return
-        w = max(320, self._root.width())
-        h = max(240, self._root.height())
-        top_y = (self.header_bar.height() if self.header_bar.isVisible() else 0) + 10
-        self._mic_toast.adjustSize()
-        hint = self._mic_toast.sizeHint()
-        tw = max(148, hint.width())
-        th = max(38, hint.height())
-        tx = max(16, w - tw - 18)
-        ty = max(12, min(h - th - 12, top_y))
-        self._mic_toast.setGeometry(tx, ty, tw, th)
-
-    def _show_mic_toast(self, mic_on: bool):
-        if getattr(self, "closing", False) or not hasattr(self, "_mic_toast"):
-            return
-        self._mic_toast.show_state(mic_on, _normalize_ui_theme(self.ui_theme))
-        self._position_mic_toast()
-        self._mic_toast.raise_()
-
     def _record_mic_toggled(self, checked: bool):
         self._record_mic_enabled = bool(checked)
+        if self._record_mic_enabled:
+            self._refresh_record_mic_devices()
         self._refresh_mic_icon()
         self._save_user_settings()
-        if not getattr(self, "_loading_settings", False):
-            self._show_mic_toast(self._record_mic_enabled)
         self.statusBar().showMessage(
             "Video kaydı mikrofonu açık (sesli kayıt)."
             if self._record_mic_enabled
             else "Video kaydı mikrofonu kapalı (sessiz kayıt)."
         )
 
+    def _refresh_record_mic_devices(self):
+        if hasattr(self, "_record_popover"):
+            self._record_popover.refresh_audio_devices(
+                list_audio_input_devices(),
+                self._record_mic_device,
+            )
+
+    def _record_mic_device_changed(self, _index: int):
+        if not hasattr(self, "record_mic_device_combo"):
+            return
+        self._record_mic_device = sanitize_record_mic_device(
+            self.record_mic_device_combo.currentData()
+        )
+        self._save_user_settings()
+
+    def _record_keep_mp3_toggled(self, checked: bool):
+        self._record_keep_mp3 = bool(checked)
+        self._save_user_settings()
+
+    def _record_clean_audio_toggled(self, checked: bool):
+        self._record_clean_audio = bool(checked)
+        self._save_user_settings()
+
+    def _record_quality_toggled(self, button, checked: bool):
+        if not checked:
+            return
+        self._record_quality = sanitize_record_quality(button.property("quality"))
+        self._save_user_settings()
+
     def _toggle_recording(self):
+        """Header record button: open the options popover, or stop an active recording."""
         if self._recorder.active:
             self._stop_recording()
             return
+        popover = self._record_popover
+        if popover.isVisible():
+            popover.hide()
+            return
+        self._refresh_record_mic_devices()
+        popover.apply_theme(_normalize_ui_theme(self.ui_theme))
+        popover.set_mic_state(self._record_mic_enabled)
+        popover.show_below(self.record_btn)
+
+    def _start_recording_from_popover(self):
+        self._record_popover.hide()
+        self._begin_recording()
+
+    def _begin_recording(self):
+        if self._recorder.active:
+            return
+        quality = sanitize_record_quality(self._record_quality)
+        _label, rec_size, fps = RECORDING_QUALITY_PRESETS[quality]
+        target_h = max(16, int(rec_size[1]) & ~1)
+        bw, bh = 0, 0
+        if hasattr(self, "board") and self.board is not None:
+            board_sz = self.board.size()
+            bw, bh = board_sz.width(), board_sz.height()
+            if bw <= 0 or bh <= 0:
+                board_qimg = self.board.grab().toImage()
+                if not board_qimg.isNull():
+                    bw, bh = board_qimg.width(), board_qimg.height()
+        if bw > 0 and bh > 0:
+            rec_w = max(16, int(round(target_h * (bw / bh))) & ~1)
+            rec_size = (rec_w, target_h)
         self._reset_gesture()
         self._dialog_open = True
         try:
@@ -8623,20 +10506,28 @@ class MainWindow(QMainWindow):
         try:
             saved = self._recorder.start(
                 path,
-                BOARD_SIZE,
-                fps=15.0,
+                rec_size,
+                fps=fps,
                 record_audio=self._record_mic_enabled,
+                clean_audio=self._record_clean_audio,
+                audio_device=self._record_mic_device,
+                keep_separate_mp3=self._record_keep_mp3,
             )
+            self._record_timer.setInterval(max(16, int(round(1000 / fps))))
             self._record_timer.start()
             if hasattr(self, "record_mic_btn"):
                 self.record_mic_btn.setEnabled(False)
             self.record_btn.setIcon(
-                tool_icon("mic_on", "#ffffff", 15) if self._recorder.audio_active else QIcon()
+                tool_icon("mic_on", "#ffffff", 15)
+                if self._recorder.audio_active
+                else tool_icon("mic_off", "#ffffff", 15, accent_color="#fecaca")
             )
             self.record_btn.setIconSize(QSize(15, 15))
-            self.record_btn.setText("⏹ 00:00")
+            self.record_btn.setText("00:00")
+            self.record_btn.setToolTip("Kaydı durdur ve kaydet")
             self.record_btn.setStyleSheet(
-                "QPushButton { background: #dc2626; color: #ffffff; border: 1px solid #f87171; border-radius: 10px; padding: 0 12px; font-weight: 700; }"
+                "QPushButton { background: #dc2626; color: #ffffff; border: 1px solid rgba(255,255,255,46); border-radius: 12px; padding: 0 12px; font-weight: 600; }"
+                "QPushButton:hover { background: #ef4444; }"
             )
             if self._recorder.audio_active:
                 self.statusBar().showMessage(f"Sesli video kaydı başladı (Mikrofon açık): {saved.name}")
@@ -8655,7 +10546,7 @@ class MainWindow(QMainWindow):
             qimg = self.board.grab().toImage()
             self._recorder.write_qimage(qimg)
             sec = int(self._recorder.elapsed_seconds)
-            self.record_btn.setText(f"⏹ {sec // 60:02d}:{sec % 60:02d}")
+            self.record_btn.setText(f"{sec // 60:02d}:{sec % 60:02d}")
         except Exception:
             self._stop_recording()
 
@@ -8665,12 +10556,19 @@ class MainWindow(QMainWindow):
         if hasattr(self, "record_btn"):
             self.record_btn.setIcon(QIcon())
             self.record_btn.setText("⏺ Kayıt")
+            self.record_btn.setToolTip("Kayıt seçeneklerini aç (Mikrofon · Kalite · Temiz ses)")
             self.record_btn.setStyleSheet("")
         if hasattr(self, "record_mic_btn"):
             self.record_mic_btn.setEnabled(True)
         if out_path is not None:
             if self._recorder.audio_merged:
-                msg = f"Sesli video kaydedildi ({elapsed:.1f} sn, {frames} kare): {out_path.name}"
+                if self._recorder.separate_mp3_path is not None:
+                    msg = (
+                        f"Sesli video ve MP3 kaydedildi ({elapsed:.1f} sn, {frames} kare): "
+                        f"{out_path.name} + {self._recorder.separate_mp3_path.name}"
+                    )
+                else:
+                    msg = f"Sesli video kaydedildi ({elapsed:.1f} sn, {frames} kare): {out_path.name}"
             elif self._recorder.sidecar_audio_path is not None:
                 msg = f"Video kaydedildi ({elapsed:.1f} sn, {frames} kare): {out_path.name} · {self._recorder.last_stop_note}"
             elif self._recorder.audio_warning:
@@ -8698,8 +10596,6 @@ class MainWindow(QMainWindow):
             panel._validate_timer.stop()
         if hasattr(self, "calibration_hand_preview"):
             self.calibration_hand_preview.stop()
-        if hasattr(self, "_mic_toast"):
-            self._mic_toast.stop()
 
     def _stop_all_timers(self):
         self._stop_auxiliary_timers()

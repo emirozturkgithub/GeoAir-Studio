@@ -471,8 +471,9 @@ class DominantHandAndWorldLandmarkTests(unittest.TestCase):
                         obs, _ = tracker.detect(frame, (step + 1) * 33_000_000, 480)
                         outputs.append(obs)
 
-        self.assertGreaterEqual(captured_opts["min_hand_detection_confidence"], 0.65)
-        self.assertAlmostEqual(captured_opts["min_hand_detection_confidence"], 0.66, places=4)
+        self.assertAlmostEqual(captured_opts["min_hand_detection_confidence"], 0.48, places=4)
+        self.assertAlmostEqual(captured_opts["min_hand_presence_confidence"], 0.40, places=4)
+        self.assertAlmostEqual(captured_opts["min_tracking_confidence"], 0.26, places=4)
         # Frames 1-6 (including single-frame ghost & inconsistent jump & first onset frame) are suppressed
         for k in range(6):
             self.assertFalse(outputs[k].detected, f"Expected frame {k + 1} suppressed")
@@ -634,19 +635,19 @@ class FastWritingDropoutPredictionTests(unittest.TestCase):
                 strokes.handle(ev, engine.thresholds[0])
         self.assertTrue(engine.active)
 
-        # Plunge to y=0.96 (rapid downward exit off camera bottom)
-        exit_evs = engine.update(_pinch_obs_2d_3d(130, 0.18, x=0.50, y=0.96))
+        # Plunge to y=0.985 (rapid downward exit off camera bottom >= 0.975)
+        exit_evs = engine.update(_pinch_obs_2d_3d(130, 0.18, x=0.50, y=0.985))
         self.assertEqual([e.kind for e in exit_evs], ["end"])
         self.assertFalse(engine.active)
         for ev in exit_evs:
             strokes.handle(ev, engine.thresholds[0])
         self.assertEqual(len(strokes.strokes), 1)
-        # No sample should have been pulled down near the bottom (0.96 * 720 = 691 px)
+        # No sample should have been pulled down near the bottom (0.985 * 720 = 709 px)
         self.assertTrue(all(s.point[1] < 560.0 for s in strokes.strokes[0].samples))
 
-        # 2) Hand disappearing near bottom edge immediately ends cleanly without emitting any predicted point
+        # 2) Hand disappearing right at bottom edge (y=0.98 >= 0.975) immediately ends cleanly without predicting
         engine2 = GestureEngine(mirror=False)
-        for ms, y, ratio in ((0, 0.80, 0.70), (10, 0.88, 0.18), (40, 0.90, 0.18), (70, 0.93, 0.18)):
+        for ms, y, ratio in ((0, 0.80, 0.70), (10, 0.88, 0.18), (40, 0.93, 0.18), (70, 0.98, 0.18)):
             engine2.update(_pinch_obs_2d_3d(ms, ratio, x=0.50, y=y))
         self.assertTrue(engine2.active)
         miss_evs = engine2.update(HandObservation(100_000_000, BOARD_SIZE))
@@ -660,11 +661,156 @@ class FastWritingDropoutPredictionTests(unittest.TestCase):
             engine3.update(_pinch_obs_2d_3d(ms, ratio, x=0.50, y=y))
         self.assertTrue(engine3.active)
         loss_events = []
-        for ms in (100, 130, 160, 190):
+        for ms in (100, 130, 160, 190, 220):
             loss_events.extend(engine3.update(HandObservation(ms * 1_000_000, BOARD_SIZE)))
         self.assertEqual([e.kind for e in loss_events], ["end"])
         self.assertFalse(any(e.kind == "point" for e in loss_events))
         self.assertFalse(engine3.active)
+
+    def test_bottom_edge_optical_flow_fallback_only_active_in_index_mode_while_stroke_locked(self):
+        import cv2
+        from geoair.tracking import OPTICAL_FLOW_MAX_FRAMES
+
+        def make_textured_frame(tip_nx: float, tip_ny: float, w: int = 640, h: int = 360):
+            img = np.full((h, w, 3), 24, dtype=np.uint8)
+            cx = int(round(tip_nx * w))
+            cy = int(round(tip_ny * h))
+            # Draw a high-contrast textured fingertip circle so PyrLK tracks its shift accurately
+            cv2.circle(img, (cx, cy), 18, (215, 190, 170), -1)
+            cv2.circle(img, (cx - 5, cy - 4), 5, (45, 45, 45), -1)
+            cv2.circle(img, (cx + 6, cy + 5), 4, (255, 255, 255), -1)
+            cv2.line(img, (cx - 10, cy + 6), (cx + 10, cy - 6), (80, 90, 240), 2)
+            return img
+
+        def make_hand_at(tip_nx: float, tip_ny: float):
+            pts = _make_hand_pts(tip_nx, tip_ny + 0.08)
+            pts[8] = SimpleNamespace(x=tip_nx, y=tip_ny, z=-0.02)
+            return pts
+
+        # 1) Index mode + stroke_locked + bottom region (y=0.78 >= 0.68): PyrLK bridges MediaPipe miss & recovers
+        mp_queue = [
+            SimpleNamespace(hand_landmarks=[make_hand_at(0.45, 0.78)]),  # Frame 1: MediaPipe hit
+            SimpleNamespace(hand_landmarks=[]),                           # Frame 2: MediaPipe lost -> LK tracks shift
+            SimpleNamespace(hand_landmarks=[]),                           # Frame 3: MediaPipe lost -> LK tracks shift
+            SimpleNamespace(hand_landmarks=[make_hand_at(0.51, 0.78)]),  # Frame 4: MediaPipe recovers immediately
+        ]
+        idx = {"i": 0}
+
+        def detect_fn(image, ts):
+            res = mp_queue[idx["i"]] if idx["i"] < len(mp_queue) else SimpleNamespace(hand_landmarks=[])
+            idx["i"] += 1
+            return res
+
+        fake_mp = _fake_mediapipe(detect_fn)
+        f1 = make_textured_frame(0.45, 0.78)
+        f2 = make_textured_frame(0.47, 0.78)
+        f3 = make_textured_frame(0.49, 0.78)
+        f4 = make_textured_frame(0.51, 0.78)
+
+        with TemporaryDirectory() as directory:
+            model = Path(directory) / "hand_landmarker.task"
+            model.write_bytes(b"mock")
+            with patch.dict(sys.modules, {"cv2": cv2, "mediapipe": fake_mp}):
+                with HandTrackingEngine(
+                    model,
+                    enable_dynamic_roi=False,
+                    enable_low_light=False,
+                    onset_confirm_frames=1,
+                    tracking_mode="index",
+                ) as tracker:
+                    obs1, _ = tracker.detect(f1, 10_000_000, 480)
+                    self.assertTrue(obs1.detected)
+                    self.assertFalse(tracker.last_optical_flow_used)
+
+                    tracker.set_stroke_lock(True)
+                    obs2, _ = tracker.detect(f2, 40_000_000, 480)
+                    self.assertTrue(obs2.detected)
+                    self.assertTrue(tracker.last_optical_flow_used)
+                    self.assertGreater(obs2.landmarks[8][0], obs1.landmarks[8][0] + 0.01)
+
+                    obs3, _ = tracker.detect(f3, 70_000_000, 480)
+                    self.assertTrue(obs3.detected)
+                    self.assertTrue(tracker.last_optical_flow_used)
+                    self.assertGreater(obs3.landmarks[8][0], obs2.landmarks[8][0] + 0.01)
+
+                    # MediaPipe recovery resets optical flow cleanly
+                    obs4, _ = tracker.detect(f4, 100_000_000, 480)
+                    self.assertTrue(obs4.detected)
+                    self.assertFalse(tracker.last_optical_flow_used)
+                    self.assertAlmostEqual(obs4.landmarks[8][0], 0.51, places=4)
+
+                    # Exceeding OPTICAL_FLOW_MAX_FRAMES (36) stops fallback cleanly
+                    last_of_obs = None
+                    for step in range(OPTICAL_FLOW_MAX_FRAMES + 1):
+                        last_of_obs, _ = tracker.detect(f4, (130 + step * 30) * 1_000_000, 480)
+                    self.assertFalse(last_of_obs.detected)
+                    self.assertFalse(tracker.last_optical_flow_used)
+
+        # 2) Pinch mode (even with stroke_locked=True at y=0.78) MUST NEVER activate optical flow fallback
+        idx["i"] = 0
+        with TemporaryDirectory() as directory:
+            model = Path(directory) / "hand_landmarker.task"
+            model.write_bytes(b"mock")
+            with patch.dict(sys.modules, {"cv2": cv2, "mediapipe": fake_mp}):
+                with HandTrackingEngine(
+                    model,
+                    enable_dynamic_roi=False,
+                    enable_low_light=False,
+                    onset_confirm_frames=1,
+                    tracking_mode="pinch",
+                ) as tracker:
+                    obs1, _ = tracker.detect(f1, 10_000_000, 480)
+                    self.assertTrue(obs1.detected)
+                    tracker.set_stroke_lock(True)
+                    obs2, _ = tracker.detect(f2, 40_000_000, 480)
+                    self.assertFalse(obs2.detected)
+                    self.assertFalse(tracker.last_optical_flow_used)
+
+        # 3) Index mode while NOT stroke_locked (passive) or above y=0.68 MUST NOT activate fallback
+        idx["i"] = 0
+        with TemporaryDirectory() as directory:
+            model = Path(directory) / "hand_landmarker.task"
+            model.write_bytes(b"mock")
+            with patch.dict(sys.modules, {"cv2": cv2, "mediapipe": fake_mp}):
+                with HandTrackingEngine(
+                    model,
+                    enable_dynamic_roi=False,
+                    enable_low_light=False,
+                    onset_confirm_frames=1,
+                    tracking_mode="index",
+                ) as tracker:
+                    obs1, _ = tracker.detect(f1, 10_000_000, 480)
+                    self.assertTrue(obs1.detected)
+                    tracker.set_stroke_lock(False)
+                    obs2, _ = tracker.detect(f2, 40_000_000, 480)
+                    self.assertFalse(obs2.detected)
+                    self.assertFalse(tracker.last_optical_flow_used)
+
+        mp_upper = [
+            SimpleNamespace(hand_landmarks=[make_hand_at(0.45, 0.40)]),
+            SimpleNamespace(hand_landmarks=[]),
+        ]
+        upper_i = {"i": 0}
+        fake_mp_upper = _fake_mediapipe(lambda _img, _ts: mp_upper[upper_i.__setitem__("i", upper_i["i"] + 1) or upper_i["i"] - 1])
+        fu1 = make_textured_frame(0.45, 0.40)
+        fu2 = make_textured_frame(0.47, 0.40)
+        with TemporaryDirectory() as directory:
+            model = Path(directory) / "hand_landmarker.task"
+            model.write_bytes(b"mock")
+            with patch.dict(sys.modules, {"cv2": cv2, "mediapipe": fake_mp_upper}):
+                with HandTrackingEngine(
+                    model,
+                    enable_dynamic_roi=False,
+                    enable_low_light=False,
+                    onset_confirm_frames=1,
+                    tracking_mode="index",
+                ) as tracker:
+                    obs1, _ = tracker.detect(fu1, 10_000_000, 480)
+                    self.assertTrue(obs1.detected)
+                    tracker.set_stroke_lock(True)
+                    obs2, _ = tracker.detect(fu2, 40_000_000, 480)
+                    self.assertFalse(obs2.detected)
+                    self.assertFalse(tracker.last_optical_flow_used)
 
     def test_pinch_to_open_palm_transition_blocks_accidental_begin(self):
         engine = GestureEngine(mirror=False, palm_eraser=True)

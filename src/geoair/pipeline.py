@@ -31,6 +31,7 @@ class CameraPipeline:
         self._mirror_handedness = bool(mirror_handedness)
         self._pending_dominant_hand = None
         self._stroke_locked = False
+        self._tracking_mode = "pinch"
         self._tracker = None
         self._tracked_frames = deque(maxlen=8)
         self._threads = (
@@ -48,6 +49,10 @@ class CameraPipeline:
     def set_stroke_lock(self, locked: bool):
         with self._lock:
             self._stroke_locked = bool(locked)
+
+    def set_tracking_mode(self, mode: str):
+        with self._lock:
+            self._tracking_mode = "index" if str(mode).strip().lower() == "index" else "pinch"
 
     def start(self):
         for thread in self._threads:
@@ -114,9 +119,12 @@ class CameraPipeline:
                     self._tracker = tracker
                     dom = self._dominant_hand
                     mirror = self._mirror_handedness
+                    tracking_mode = self._tracking_mode
                     self._pending_dominant_hand = None
                 if hasattr(tracker, "set_dominant_hand"):
                     tracker.set_dominant_hand(dom, mirror_handedness=mirror)
+                if hasattr(tracker, "set_tracking_mode"):
+                    tracker.set_tracking_mode(tracking_mode)
                 try:
                     while not self.stop.is_set():
                         frame = self.frames.claim(sequence)
@@ -126,8 +134,11 @@ class CameraPipeline:
                             pending = self._pending_dominant_hand
                             self._pending_dominant_hand = None
                             stroke_locked = self._stroke_locked
+                            tracking_mode = self._tracking_mode
                         if pending is not None and hasattr(tracker, "set_dominant_hand"):
                             tracker.set_dominant_hand(pending[0], mirror_handedness=pending[1])
+                        if hasattr(tracker, "set_tracking_mode"):
+                            tracker.set_tracking_mode(tracking_mode)
                         if hasattr(tracker, "set_stroke_lock"):
                             tracker.set_stroke_lock(stroke_locked)
                         started = perf_counter_ns()

@@ -12,6 +12,7 @@ from .shapes import RecognizedShape, recognize_shape
 TAIL_NS = 55_000_000
 TAIL_POINTS = 6
 RELEASE_TRIM_NS = 140_000_000
+MIN_POINT_STEP = 1.8
 MAX_STROKE_POINTS = 4096
 MAX_DOCUMENT_POINTS = 40_000
 MAX_HISTORY_POINTS = 40_000
@@ -192,7 +193,7 @@ class ActiveStroke:
         ):
             self.stable.append(self.tail.popleft())
         last = self.tail[-1] if self.tail else self.stable[-1] if self.stable else None
-        if last is None or distance(last.point, sample.point) >= 0.65:
+        if last is None or distance(last.point, sample.point) >= MIN_POINT_STEP:
             self.tail.append(sample)
 
     def finalized(self, opening: bool, start_ratio: float, end_time_ns: int | None = None) -> list[Sample]:
@@ -296,8 +297,33 @@ class ActiveStroke:
                     if (total_len <= 45.0 and all_reversing) or is_opening_surge:
                         best_trim = k
         if best_trim:
-            return points[:-best_trim]
-        return points
+            points = points[:-best_trim]
+        return self._smooth_samples(points)
+
+    @staticmethod
+    def _smooth_samples(points: list[Sample]) -> list[Sample]:
+        """Single-pass 3-point smoothing on 5+ point freehand strokes, preserving endpoints & sharp corners."""
+        if len(points) < 5:
+            return points
+        smoothed: list[Sample] = [points[0]]
+        for i in range(1, len(points) - 1):
+            prev_pt = points[i - 1].point
+            cur_pt = points[i].point
+            next_pt = points[i + 1].point
+            v1x, v1y = cur_pt[0] - prev_pt[0], cur_pt[1] - prev_pt[1]
+            v2x, v2y = next_pt[0] - cur_pt[0], next_pt[1] - cur_pt[1]
+            n1 = hypot(v1x, v1y)
+            n2 = hypot(v2x, v2y)
+            if n1 > 1e-6 and n2 > 1e-6:
+                cos_angle = (v1x * v2x + v1y * v2y) / (n1 * n2)
+                if cos_angle < 0.2:
+                    smoothed.append(points[i])
+                    continue
+            sx = 0.20 * prev_pt[0] + 0.60 * cur_pt[0] + 0.20 * next_pt[0]
+            sy = 0.20 * prev_pt[1] + 0.60 * cur_pt[1] + 0.20 * next_pt[1]
+            smoothed.append(replace(points[i], point=(sx, sy)))
+        smoothed.append(points[-1])
+        return smoothed
 
 
 @dataclass

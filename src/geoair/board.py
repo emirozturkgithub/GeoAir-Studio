@@ -3,7 +3,7 @@ from typing import Literal
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPointingDevice
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPointingDevice
 from PySide6.QtWidgets import QWidget
 
 from .config import BOARD_SIZE, Point
@@ -224,6 +224,10 @@ class Board(QWidget):
         self.air_dwell_progress: float = 0.0
         self.show_onboarding_hint: bool = True
         self.ui_theme: str | None = None
+        self.aero_glass: bool = False
+        self.bottom_reach_crop: bool = False
+        self._frosted_pixmap: QPixmap | None = None
+        self._frosted_key: tuple | None = None
         self.board_mode: BoardMode = "pip_board"
         self.board_opacity: float = 0.75
         self.guide: GuideKind = "none"
@@ -253,6 +257,212 @@ class Board(QWidget):
         if self.ui_theme is not None:
             return str(self.ui_theme).strip().lower() in ("goodnotes_light", "light", "goodnotes")
         return self.toolbar is not None and self.toolbar.theme == "nordic"
+
+    def _hud_palette(self) -> dict:
+        """Theme-matched palette shared by every HUD pill / badge painted on the board."""
+        key = str(self.ui_theme or "").strip().lower()
+        if key == "notion_dark":
+            return {
+                "bg": QColor(37, 37, 37, 240),
+                "border": QColor(255, 255, 255, 24),
+                "shadow": QColor(0, 0, 0, 80),
+                "text": QColor("#ebebea"),
+                "muted": QColor("#9b9a97"),
+                "accent": QColor("#529cca"),
+                "accent_bg": QColor(82, 156, 202, 36),
+                "warn_dot": QColor("#dfab01"),
+            }
+        if key == "apple_dark" or not self._is_light_theme():
+            return {
+                "bg": QColor(30, 30, 35, 228),
+                "border": QColor(255, 255, 255, 28),
+                "shadow": QColor(0, 0, 0, 95),
+                "text": QColor("#f4f4f5"),
+                "muted": QColor("#a1a1aa"),
+                "accent": QColor("#38bdf8"),
+                "accent_bg": QColor(56, 189, 248, 36),
+                "warn_dot": QColor("#fbbf24"),
+            }
+        return {
+            "bg": QColor(255, 255, 255, 238),
+            "border": QColor(15, 23, 42, 26),
+            "shadow": QColor(15, 23, 42, 22),
+            "text": QColor("#18181b"),
+            "muted": QColor("#64748b"),
+            "accent": QColor("#2563eb"),
+            "accent_bg": QColor(37, 99, 235, 26),
+            "warn_dot": QColor("#d97706"),
+        }
+
+    def _aero_glass_palette(self) -> dict:
+        key = str(self.ui_theme or "").strip().lower()
+        if key == "notion_dark":
+            return {
+                "fill": QColor(38, 38, 37, 145),
+                "border": QColor(255, 255, 255, 46),
+                "highlight": QColor(255, 255, 255, 76),
+                "shadow": QColor(0, 0, 0, 82),
+            }
+        if key == "apple_dark" or not self._is_light_theme():
+            return {
+                "fill": QColor(34, 38, 48, 140),
+                "border": QColor(255, 255, 255, 56),
+                "highlight": QColor(255, 255, 255, 85),
+                "shadow": QColor(0, 0, 0, 95),
+            }
+        return {
+            "fill": QColor(252, 253, 255, 172),
+            "border": QColor(255, 255, 255, 220),
+            "highlight": QColor(255, 255, 255, 245),
+            "shadow": QColor(15, 23, 42, 24),
+        }
+
+    def get_frosted_backdrop(self) -> QPixmap | None:
+        """Return a fast 1/8-scale smooth frosted backdrop pixmap of the board + camera."""
+        if not self.aero_glass:
+            return None
+        bw, bh = self.width(), self.height()
+        if bw < 32 or bh < 32:
+            return None
+        frame_seq = getattr(self.frame, "sequence", None) if self.frame is not None else None
+        key = (
+            bw,
+            bh,
+            self.board_mode,
+            self.ui_theme,
+            self.mirror,
+            frame_seq,
+            id(self.image) if self.image is not None else 0,
+            id(self.bg_image) if self.bg_image is not None else 0,
+            getattr(self.drawing, "version", 0),
+        )
+        if self._frosted_pixmap is not None and self._frosted_key == key:
+            return self._frosted_pixmap
+
+        sw = max(48, bw // 4)
+        sh = max(32, bh // 4)
+        tiny = QImage(sw, sh, QImage.Format.Format_RGB32)
+        is_light = self._is_light_theme()
+        light_bg = (
+            (self.board_mode == "pip_board" and is_light)
+            or (self.board_mode == "camera" and self.image is None and is_light)
+        )
+        if self.board_mode == "pip_board":
+            board_bg = QColor("#ffffff") if is_light else QColor("#0d0f13")
+        elif self.board_mode == "chalkboard_green":
+            board_bg = QColor("#162B22")
+        elif self.board_mode == "chalkboard_dark":
+            board_bg = QColor("#141416")
+        elif light_bg:
+            board_bg = QColor("#E2E8F0")
+        else:
+            board_bg = QColor("#111113")
+        tiny.fill(board_bg)
+
+        p = QPainter(tiny)
+        try:
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            if (
+                self.board_mode != "pip_board"
+                and self.image is not None
+                and self.image.width() > 0
+                and self.image.height() > 0
+            ):
+                p.save()
+                if self.mirror:
+                    p.translate(float(sw), 0.0)
+                    p.scale(-1.0, 1.0)
+                p.drawImage(QRectF(0.0, 0.0, float(sw), float(sh)), self.image)
+                p.restore()
+                if self.board_mode == "chalkboard_green":
+                    p.fillRect(tiny.rect(), QColor(22, 43, 34, round(255 * self.board_opacity)))
+                elif self.board_mode == "chalkboard_dark":
+                    p.fillRect(tiny.rect(), QColor(20, 20, 22, round(255 * self.board_opacity)))
+            if self.bg_image is not None and not self.bg_image.isNull():
+                p.save()
+                p.setOpacity(self.bg_image_opacity)
+                p.drawImage(QRectF(0.0, 0.0, float(sw), float(sh)), self.bg_image)
+                p.restore()
+            cache_pm = getattr(self.cache, "pixmap", None)
+            if cache_pm is not None and not cache_pm.isNull():
+                p.drawPixmap(QRectF(0.0, 0.0, float(sw), float(sh)), cache_pm, QRectF(cache_pm.rect()))
+        finally:
+            p.end()
+
+        try:
+            import cv2
+
+            ptr = tiny.constBits()
+            arr = np.frombuffer(ptr, dtype=np.uint8, count=tiny.sizeInBytes()).reshape((sh, tiny.bytesPerLine() // 4, 4))
+            blurred = cv2.GaussianBlur(arr[:, :sw, :3], (11, 11), 0)
+            arr[:, :sw, :3] = blurred
+        except Exception:
+            tiny = tiny.scaled(
+                max(24, sw // 2),
+                max(16, sh // 2),
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            ).scaled(
+                sw,
+                sh,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+
+        self._frosted_pixmap = QPixmap.fromImage(tiny)
+        self._frosted_key = key
+        return self._frosted_pixmap
+
+    def _draw_hud_pill(self, painter, rect: QRectF, radius: float = 12.0):
+        """Soft shadow + themed fill (or Aero frosted glass) + hairline (1px) border."""
+        pal = self._hud_palette()
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        if self.aero_glass:
+            gpal = self._aero_glass_palette()
+            for dy, expand, alpha_mul in ((2.5, 1.2, 0.45), (1.2, 0.4, 0.85)):
+                sc = QColor(gpal["shadow"])
+                sc.setAlpha(max(4, min(255, int(round(sc.alpha() * alpha_mul)))))
+                painter.setBrush(sc)
+                painter.drawRoundedRect(rect.adjusted(-expand, dy - expand, expand, dy + expand), radius, radius)
+            clip_path = QPainterPath()
+            clip_path.addRoundedRect(rect, radius, radius)
+            painter.save()
+            painter.setClipPath(clip_path)
+            frosted = self.get_frosted_backdrop()
+            if frosted is not None and not frosted.isNull():
+                sx = max(0.0, rect.x() * frosted.width() / max(1.0, float(BOARD_SIZE[0])))
+                sy = max(0.0, rect.y() * frosted.height() / max(1.0, float(BOARD_SIZE[1])))
+                sw = max(1.0, rect.width() * frosted.width() / max(1.0, float(BOARD_SIZE[0])))
+                sh = max(1.0, rect.height() * frosted.height() / max(1.0, float(BOARD_SIZE[1])))
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                painter.drawPixmap(rect, frosted, QRectF(sx, sy, sw, sh))
+            painter.fillPath(clip_path, gpal["fill"])
+            sheen = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.top())
+            hi = QColor(gpal["highlight"])
+            hi_edge = QColor(hi)
+            hi_edge.setAlpha(0)
+            sheen.setColorAt(0.0, hi_edge)
+            sheen.setColorAt(0.2, hi)
+            sheen.setColorAt(0.8, hi)
+            sheen.setColorAt(1.0, hi_edge)
+            painter.setPen(QPen(sheen, 1.1))
+            painter.drawLine(QPointF(rect.left() + radius * 0.5, rect.top() + 0.9), QPointF(rect.right() - radius * 0.5, rect.top() + 0.9))
+            painter.restore()
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(gpal["border"], 1.0))
+            painter.drawRoundedRect(rect, radius, radius)
+        else:
+            for dy, expand, alpha_mul in ((2.5, 1.2, 0.45), (1.2, 0.4, 0.85)):
+                sc = QColor(pal["shadow"])
+                sc.setAlpha(max(4, min(255, int(round(sc.alpha() * alpha_mul)))))
+                painter.setBrush(sc)
+                painter.drawRoundedRect(rect.adjusted(-expand, dy - expand, expand, dy + expand), radius, radius)
+            painter.setBrush(pal["bg"])
+            painter.setPen(QPen(pal["border"], 1.0))
+            painter.drawRoundedRect(rect, radius, radius)
+        painter.restore()
 
     def set_board_mode(self, mode: BoardMode):
         if mode in BOARD_MODES and mode != self.board_mode:
@@ -680,7 +890,13 @@ class Board(QWidget):
         if self.mirror:
             painter.translate(BOARD_SIZE[0], 0)
             painter.scale(-1, 1)
-        painter.drawImage(QRectF(fit.x, fit.y, fit.width, fit.height), self.image)
+        target_rect = QRectF(fit.x, fit.y, fit.width, fit.height)
+        if getattr(self, "bottom_reach_crop", False):
+            iw, ih = float(self.image.width()), float(self.image.height())
+            src = QRectF(iw * 0.05, 0.0, iw * 0.90, ih * 0.90)
+            painter.drawImage(target_rect, self.image, src)
+        else:
+            painter.drawImage(target_rect, self.image)
         painter.restore()
 
     def _paint_pip_camera(self, painter):
@@ -965,7 +1181,7 @@ class Board(QWidget):
         count = len(self.drawing.selected_uids)
         badge_txt = f"Seçili ({count}) • Sürükle veya Sil (Del)"
         font = QFont("Segoe UI", 8)
-        font.setBold(True)
+        font.setWeight(QFont.Weight.Medium)
         painter.setFont(font)
         fm = painter.fontMetrics()
         bw = fm.horizontalAdvance(badge_txt) + 22.0
@@ -973,36 +1189,69 @@ class Board(QWidget):
         bx = max(8.0, min(BOARD_SIZE[0] - bw - 8.0, rect.center().x() - bw * 0.5))
         by = rect.top() - bh - 6.0 if rect.top() >= bh + 12.0 else min(BOARD_SIZE[1] - bh - 8.0, rect.bottom() + 6.0)
         brect = QRectF(bx, by, bw, bh)
-        painter.setPen(QPen(QColor("#38bdf8"), 1.1))
-        painter.setBrush(QColor(15, 23, 42, 224))
-        painter.drawRoundedRect(brect, 11.0, 11.0)
-        painter.setPen(QColor("#f8fafc"))
+        self._draw_hud_pill(painter, brect, 11.0)
+        painter.setPen(self._hud_palette()["text"])
         painter.drawText(brect, Qt.AlignmentFlag.AlignCenter, badge_txt)
         painter.restore()
 
     def _paint_environment_badges(self, painter):
+        pal = self._hud_palette()
         if self.two_hand_zoom_text:
             painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            raw = self.two_hand_zoom_text
+            value = ""
+            if "•" in raw:
+                value = raw.rsplit("•", 1)[1].strip()
+            label = "Ölçek"
+            if "(" in raw and ")" in raw:
+                label += " " + raw[raw.index("("):raw.index(")") + 1]
+            elif not value:
+                label = raw
             font = QFont("Segoe UI", 9)
-            font.setBold(True)
+            font.setWeight(QFont.Weight.Medium)
             painter.setFont(font)
             fm = painter.fontMetrics()
-            tw = fm.horizontalAdvance(self.two_hand_zoom_text) + 28.0
-            rect = QRectF((BOARD_SIZE[0] - tw) * 0.5, 16.0, tw, 28.0)
-            painter.setPen(QPen(QColor("#38bdf8"), 1.3))
-            painter.setBrush(QColor(15, 23, 42, 232))
-            painter.drawRoundedRect(rect, 14.0, 14.0)
-            painter.setPen(QColor("#f8fafc"))
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.two_hand_zoom_text)
+            label_w = fm.horizontalAdvance(label)
+            val_font = QFont("Segoe UI", 8)
+            val_font.setWeight(QFont.Weight.DemiBold)
+            val_w = QFontMetricsF(val_font).horizontalAdvance(value) + 14.0 if value else 0.0
+            th = 30.0
+            tw = 14.0 + 16.0 + 8.0 + label_w + (10.0 + val_w if value else 0.0) + 12.0
+            rect = QRectF((BOARD_SIZE[0] - tw) * 0.5, 16.0, tw, th)
+            self._draw_hud_pill(painter, rect, 12.0)
+            # Vector magnifier icon
+            cx, cy = rect.left() + 14.0 + 6.0, rect.center().y() - 1.0
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(pal["muted"], 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawEllipse(QPointF(cx, cy), 5.0, 5.0)
+            painter.drawLine(QPointF(cx + 3.6, cy + 3.6), QPointF(cx + 7.4, cy + 7.4))
+            text_x = rect.left() + 14.0 + 16.0 + 8.0
+            painter.setFont(font)
+            painter.setPen(pal["text"])
+            painter.drawText(
+                QRectF(text_x, rect.top(), label_w + 2.0, th),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                label,
+            )
+            if value:
+                vrect = QRectF(text_x + label_w + 10.0, rect.center().y() - 9.0, val_w, 18.0)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(pal["accent_bg"])
+                painter.drawRoundedRect(vrect, 9.0, 9.0)
+                painter.setFont(val_font)
+                painter.setPen(pal["accent"])
+                painter.drawText(vrect, Qt.AlignmentFlag.AlignCenter, value)
             painter.restore()
         if self.env_warning_text and self.env_warning_level != "ok":
             painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             font = QFont("Segoe UI", 8)
-            font.setBold(True)
+            font.setWeight(QFont.Weight.Medium)
             painter.setFont(font)
             fm = painter.fontMetrics()
-            tw = max(172.0, min(260.0, fm.horizontalAdvance(self.env_warning_text) + 24.0))
-            th = 24.0
+            tw = max(172.0, min(260.0, fm.horizontalAdvance(self.env_warning_text) + 40.0))
+            th = 26.0
             if self.board_mode == "pip_board":
                 bx = BOARD_SIZE[0] - tw - 16.0
                 by = BOARD_SIZE[1] - 114.0 - 68.0 - th - 8.0
@@ -1010,17 +1259,17 @@ class Board(QWidget):
                 bx = BOARD_SIZE[0] - tw - 16.0
                 by = 16.0
             rect = QRectF(bx, by, tw, th)
-            if self.env_warning_level == "alert":
-                bg = QColor(127, 29, 29, 228)
-                border = QColor("#f87171")
-            else:
-                bg = QColor(120, 53, 15, 226)
-                border = QColor("#fbbf24")
-            painter.setPen(QPen(border, 1.2))
-            painter.setBrush(bg)
-            painter.drawRoundedRect(rect, 12.0, 12.0)
-            painter.setPen(QColor("#fefce8"))
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.env_warning_text)
+            self._draw_hud_pill(painter, rect, 12.0)
+            dot = QColor("#ef4444") if self.env_warning_level == "alert" else QColor(pal["warn_dot"])
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(dot)
+            painter.drawEllipse(QPointF(rect.left() + 14.0, rect.center().y()), 3.5, 3.5)
+            painter.setPen(pal["text"] if self.env_warning_level == "alert" else pal["muted"])
+            painter.drawText(
+                QRectF(rect.left() + 26.0, rect.top(), rect.width() - 34.0, th),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                self.env_warning_text,
+            )
             painter.restore()
 
     def _paint_symmetry_overlay(self, painter):
@@ -1114,17 +1363,20 @@ class Board(QWidget):
         if (self.board_mode == "pip_board" or self.show_landmarks) and observation and observation.detected:
             fit = Fit.cover(observation.frame_size, BOARD_SIZE)
             margin = max(0.0, min(0.25, float(getattr(self, "active_margin", 0.0))))
-            if margin > 0.0:
-                span = max(1.0 - 2.0 * margin, 1e-6)
-                points = [
-                    QPointF(*fit.project((
-                        max(0.0, min(1.0, (point[0] - margin) / span)),
-                        max(0.0, min(1.0, (point[1] - margin) / span)),
-                    ), self.mirror))
-                    for point in observation.landmarks
-                ]
-            else:
-                points = [QPointF(*fit.project(point, self.mirror)) for point in observation.landmarks]
+            crop = bool(getattr(self, "bottom_reach_crop", False))
+            span = max(1.0 - 2.0 * margin, 1e-6)
+
+            def _map_lm(pt: tuple[float, float]) -> tuple[float, float]:
+                lx, ly = pt
+                if crop:
+                    lx = max(0.0, min(1.0, (lx - 0.05) / 0.90))
+                    ly = max(0.0, min(1.0, ly / 0.90))
+                if margin > 0.0:
+                    lx = max(0.0, min(1.0, (lx - margin) / span))
+                    ly = max(0.0, min(1.0, (ly - margin) / span))
+                return lx, ly
+
+            points = [QPointF(*fit.project(_map_lm(point), self.mirror)) for point in observation.landmarks]
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             if self.board_mode == "pip_board":
@@ -1226,9 +1478,11 @@ class Board(QWidget):
             if self.show_debug_cursors and self.raw_cursor is not None:
                 draw_debug_cursors(painter, self.raw_cursor, self.cursor)
         if self.live_status_text and not self.live_status_dismissed and not self.roi_mode and self.roi_rect is None:
+            pal = self._hud_palette()
             painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             font = QFont("Segoe UI", 9)
-            font.setWeight(QFont.Weight.DemiBold)
+            font.setWeight(QFont.Weight.Medium)
             painter.setFont(font)
             fm = painter.fontMetrics()
             text_w = fm.horizontalAdvance(self.live_status_text)
@@ -1236,13 +1490,20 @@ class Board(QWidget):
             pill_h = 28.0
             px = BOARD_SIZE[0] - pill_w - 16.0
             py = 14.0
-            painter.setPen(QPen(QColor(255, 255, 255, 38), 1.0))
-            painter.setBrush(QColor(15, 23, 42, 218))
-            painter.drawRoundedRect(QRectF(px, py, pill_w, pill_h), 14, 14)
+            self._draw_hud_pill(painter, QRectF(px, py, pill_w, pill_h), 14.0)
+            status_key = str(self.live_status_color or "").lower()
+            if status_key in ("", "#94a3b8"):
+                dot_col = QColor(pal["muted"])
+            elif status_key == "#38bdf8":
+                dot_col = QColor(pal["accent"])
+            elif status_key == "#22c55e":
+                dot_col = QColor("#34d399")
+            else:
+                dot_col = QColor(self.live_status_color)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(self.live_status_color))
-            painter.drawEllipse(QPointF(px + 14.0, py + pill_h * 0.5), 3.8, 3.8)
-            painter.setPen(QColor("#f8fafc"))
+            painter.setBrush(dot_col)
+            painter.drawEllipse(QPointF(px + 14.0, py + pill_h * 0.5), 3.5, 3.5)
+            painter.setPen(pal["text"])
             painter.drawText(
                 QRectF(px + 25.0, py, pill_w - 52.0, pill_h),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
@@ -1250,11 +1511,11 @@ class Board(QWidget):
             )
             close_rect = QRectF(px + pill_w - 26.0, py + 2.0, 24.0, pill_h - 4.0)
             self._status_close_rect = close_rect
-            painter.setPen(QColor("#94a3b8"))
-            close_font = QFont("Segoe UI", 9)
-            close_font.setBold(True)
+            painter.setPen(pal["muted"])
+            close_font = QFont("Segoe UI", 11)
+            close_font.setWeight(QFont.Weight.Normal)
             painter.setFont(close_font)
-            painter.drawText(close_rect, Qt.AlignmentFlag.AlignCenter, "✕")
+            painter.drawText(close_rect, Qt.AlignmentFlag.AlignCenter, "×")
             painter.restore()
         else:
             self._status_close_rect = None
@@ -1263,18 +1524,18 @@ class Board(QWidget):
             pill_w, pill_h = 132.0, 30.0
             px = area.x + area.width - pill_w - 14.0
             py = area.y + 14.0
+            pal = self._hud_palette()
             painter.save()
-            painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
-            painter.setBrush(QColor(14, 14, 16, 224))
-            painter.drawRoundedRect(QRectF(px, py, pill_w, pill_h), 15, 15)
-            dot_color = QColor("#22c55e") if self.camera_pill_active else QColor("#94a3b8")
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            self._draw_hud_pill(painter, QRectF(px, py, pill_w, pill_h), 15.0)
+            dot_color = QColor("#34d399") if self.camera_pill_active else QColor(pal["muted"])
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(dot_color)
-            painter.drawEllipse(QPointF(px + 15, py + pill_h / 2), 4.0, 4.0)
+            painter.drawEllipse(QPointF(px + 15, py + pill_h / 2), 3.5, 3.5)
             font = QFont("Segoe UI", 9)
-            font.setBold(True)
+            font.setWeight(QFont.Weight.Medium)
             painter.setFont(font)
-            painter.setPen(QColor("#F8FAFC"))
+            painter.setPen(pal["text"])
             painter.drawText(
                 QRectF(px + 24, py, pill_w - 30, pill_h),
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,

@@ -553,7 +553,7 @@ def draw_samples(
     if pen is None:
         pen = pen_for(color, width)
 
-    if pen_type == "marker" and color != "rainbow":
+    if pen_type in ("marker", "pen") and color != "rainbow":
         pts = [previous.point] if previous is not None else []
         pts.extend(sample.point for sample in samples)
         painter.setPen(pen)
@@ -1016,7 +1016,7 @@ class RasterCache:
             start = self.active_count
             painter = self._painter(self.active)
             try:
-                if active.pen_type == "marker" and active.color != "rainbow":
+                if active.pen_type in ("marker", "pen") and active.color != "rainbow":
                     painter.setPen(pen_for(active.color, active.width))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     stable = active.stable
@@ -1070,7 +1070,7 @@ class RasterCache:
                     width=active.width,
                     pen_type=active.pen_type,
                 )
-            elif active.pen_type == "marker" and active.color != "rainbow":
+            elif active.pen_type in ("marker", "pen") and active.color != "rainbow":
                 painter.drawImage(target, self.active)
                 stable = active.stable
                 tail_pts = [s.point for s in active.tail]

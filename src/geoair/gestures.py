@@ -25,14 +25,18 @@ GESTURE_MODE_LABELS: dict[GestureMode, str] = {
 
 CLOSE_CONFIRM_NS = 24_000_000
 CLOSE_MARGINAL_CONFIRM_NS = 55_000_000
+INDEX_CLOSE_CONFIRM_NS = 30_000_000
+INDEX_MAX_START_DRIFT = 140.0
+INDEX_RELEASE_CONFIRM_FRAMES = 4
+INDEX_CLEAR_RELEASE_CONFIRM_FRAMES = 2
 MAX_START_DRIFT = 75.0
 MAX_MARGINAL_START_DRIFT = 42.0
-BRIEF_LOSS_NS = 95_000_000
-MAX_BRIEF_LOSS_FRAMES = 2
+BRIEF_LOSS_NS = 135_000_000
+MAX_BRIEF_LOSS_FRAMES = 4
 JUMP_LIMIT = 0.12 * max(BOARD_SIZE)
-HARD_JUMP_LIMIT = 0.18 * max(BOARD_SIZE)
+HARD_JUMP_LIMIT = 0.15 * max(BOARD_SIZE)
 REAPPEAR_RESET_LIMIT = 0.10 * max(BOARD_SIZE)
-REAPPEAR_MAX_RAW_LIMIT = 0.20 * max(BOARD_SIZE)
+REAPPEAR_MAX_RAW_LIMIT = 0.16 * max(BOARD_SIZE)
 DEFAULT_PINCH_START = 0.25
 DEFAULT_PINCH_END = 0.31
 # A ratio this far above the release threshold is an unambiguous open hand and cuts instantly.
@@ -42,6 +46,7 @@ RELEASE_CLEAR_MARGIN = 0.10
 RELEASE_REARM_COOLDOWN_NS = 65_000_000
 EDGE_EXIT_MARGIN = 0.04
 BOTTOM_EXIT_Y = 0.94
+BOTTOM_EDGE_MARGIN = 0.0
 # A fist seen during an active stroke only ends it once it persists this long (and for at least
 # FIST_END_FRAMES frames); shorter fist readings are usually landmark collapses during fast motion.
 FIST_END_FRAMES = 3
@@ -73,8 +78,10 @@ class GestureEngine:
         pinch_start: float = DEFAULT_PINCH_START,
         pinch_end: float = DEFAULT_PINCH_END,
         active_margin: float = 0.0,
+        bottom_margin: float = 0.0,
         z_weight: float = 0.00,
         palm_eraser: bool = False,
+        bottom_reach_crop: bool = False,
     ):
         self.filter = OneEuroFilter(min_cutoff, beta)
         self._palm_filter = OneEuroFilter(min_cutoff, beta)
@@ -83,12 +90,17 @@ class GestureEngine:
         self.pinch_start = pinch_start
         self.pinch_end = pinch_end
         self.active_margin = max(0.0, min(0.20, float(active_margin)))
+        self.bottom_margin = max(0.0, min(0.25, float(bottom_margin)))
         self.z_weight = max(0.0, min(1.0, float(z_weight)))
         self.palm_eraser = bool(palm_eraser)
+        self.bottom_reach_crop = bool(bottom_reach_crop)
         self.mode: GestureMode = mode if mode in GESTURE_MODES else "pinch"
         self.active = False
         self.palm_erasing = False
         self._sustained_open_frames: int = 0
+        self._index_release_frames: int = 0
+        self._index_clear_release_frames: int = 0
+        self._index_release_pending: bool = False
         self.reset()
 
     @property
@@ -144,7 +156,11 @@ class GestureEngine:
         self._fist_since = None
         self._pending_release_frames = 0
         self._sustained_open_frames = 0
+        self._index_release_frames = 0
+        self._index_clear_release_frames = 0
+        self._index_release_pending = False
         self._active_palm: float | None = None
+        self._stroke_palm_ref: float | None = None
         self.filter.reset()
         self._palm_filter.reset()
         return events
@@ -158,7 +174,7 @@ class GestureEngine:
             nx <= EDGE_EXIT_MARGIN
             or nx >= 1.0 - EDGE_EXIT_MARGIN
             or ny <= EDGE_EXIT_MARGIN
-            or ny >= BOTTOM_EXIT_Y - 0.02
+            or ny >= 0.975
         )
 
     def _handle_missing(self, time_ns: int, events: tuple[PenEvent, ...]) -> tuple[PenEvent, ...]:
@@ -172,6 +188,9 @@ class GestureEngine:
         self._fist_since = None
         self._pending_release_frames = 0
         self._sustained_open_frames = 0
+        self._index_release_frames = 0
+        self._index_clear_release_frames = 0
+        self._index_release_pending = False
         self.last_ratio = None
         self.last_fist = False
         self._palm_filter.reset()
@@ -222,14 +241,37 @@ class GestureEngine:
             )
             if metrics is None:
                 return self._handle_missing(time_ns, events)
-            tip_ratio = metrics.tip_distance / metrics.palm
             start_ratio = metrics.hold_distance / metrics.palm
+            wrist_near_bottom = (
+                observation.landmarks[0][1] > 0.80
+                or observation.landmarks[8][1] > 0.74
+            )
             if self.active:
                 # Active release uses direct uninflated tip distance / palm so slowly
                 # separating fingertips never remain stuck via DIP hold_distance or palm inflation.
-                self._active_palm = metrics.palm
+                # Near/past the bottom frame border, floor palm against active baseline so
+                # wrist clipping does not artificially spike tip_ratio above pinch_end.
+                if wrist_near_bottom and self._active_palm is not None:
+                    effective_palm = max(metrics.palm, self._active_palm * 0.92)
+                    if metrics.palm > self._active_palm:
+                        self._active_palm = metrics.palm
+                    self._stroke_palm_ref = metrics.palm
+                else:
+                    effective_palm = metrics.palm
+                    self._active_palm = metrics.palm
+                    self._stroke_palm_ref = metrics.palm
+                tip_ratio = metrics.tip_distance / effective_palm
+                if (
+                    self.mode == "pinch"
+                    and self.active
+                    and observation.landmarks[8][1] > 0.78
+                    and self._stroke_palm_ref is not None
+                    and metrics.palm < self._stroke_palm_ref * 0.85
+                ):
+                    tip_ratio = min(tip_ratio, metrics.tip_distance / (self._stroke_palm_ref * 0.85))
                 ratio = tip_ratio
             else:
+                tip_ratio = metrics.tip_distance / metrics.palm
                 self._active_palm = metrics.palm
                 ratio = start_ratio
             posture = None
@@ -251,8 +293,8 @@ class GestureEngine:
             )
             fast_bottom_drop = (
                 self._last_norm_index is not None
-                and raw_norm_index[1] >= BOTTOM_EXIT_Y
-                and (raw_norm_index[1] - self._last_norm_index[1]) >= 0.035
+                and raw_norm_index[1] >= 0.975
+                and (raw_norm_index[1] - self._last_norm_index[1]) >= 0.055
             )
             if out_of_frame or fast_bottom_drop:
                 self.active = False
@@ -263,26 +305,33 @@ class GestureEngine:
                 return events
 
         index = raw_norm_index
-        if self.mode == "pinch" and ratio is not None:
-            start_th, end_th = self.thresholds
-            span = max(end_th - start_th, 1e-6)
-            blend = max(0.0, min(1.0, (end_th - ratio) / span)) * 0.25
-            if blend > 0.0:
-                thumb = observation.landmarks[4]
-                index = (
-                    index[0] * (1.0 - blend) + thumb[0] * blend,
-                    index[1] * (1.0 - blend) + thumb[1] * blend,
-                )
-        fit = Fit.cover(observation.frame_size, BOARD_SIZE)
-        margin = max(0.0, min(0.20, self.active_margin))
-        if margin > 0.0:
-            span = max(1.0 - 2.0 * margin, 1e-6)
+        if self.mode == "pinch" and self.active:
+            blend = 0.20
+            thumb = observation.landmarks[4]
             index = (
-                max(0.0, min(1.0, (index[0] - margin) / span)),
-                max(0.0, min(1.0, (index[1] - margin) / span)),
+                index[0] * (1.0 - blend) + thumb[0] * blend,
+                index[1] * (1.0 - blend) + thumb[1] * blend,
             )
+        fit = Fit.cover(observation.frame_size, BOARD_SIZE)
+        if self.bottom_reach_crop:
+            index = (
+                max(0.0, min(1.0, (index[0] - 0.05) / 0.90)),
+                max(0.0, min(1.0, index[1] / 0.90)),
+            )
+        margin = max(0.0, min(0.20, self.active_margin))
+        top_margin = margin
+        bottom_margin = max(margin, max(0.0, min(0.25, self.bottom_margin)))
+        if margin > 0.0:
+            x_span = max(1.0 - 2.0 * margin, 1e-6)
+            ix = max(0.0, min(1.0, (index[0] - margin) / x_span))
         else:
-            index = (max(0.0, min(1.0, index[0])), max(0.0, min(1.0, index[1])))
+            ix = max(0.0, min(1.0, index[0]))
+        if top_margin > 0.0 or bottom_margin > 0.0:
+            y_span = max(1.0 - top_margin - bottom_margin, 1e-6)
+            iy = max(0.0, min(1.0, (index[1] - top_margin) / y_span))
+        else:
+            iy = max(0.0, min(1.0, index[1]))
+        index = (ix, iy)
         projected = fit.project(index, self.mirror)
         raw_cursor = (
             max(0.0, min(float(BOARD_SIZE[0]), projected[0])),
@@ -290,13 +339,13 @@ class GestureEngine:
         )
         if was_lost and self.active and self.prev_raw_cursor is not None:
             raw_reappear_dist = distance(self.prev_raw_cursor, raw_cursor)
-            reappear_too_far = raw_reappear_dist > REAPPEAR_RESET_LIMIT
             near_edge = (
                 self._is_near_frame_edge(raw_norm_index)
                 or self._is_near_frame_edge(self._last_norm_index)
             )
+            reappear_too_far = near_edge or (raw_reappear_dist > REAPPEAR_RESET_LIMIT)
             if (
-                reappear_too_far
+                raw_reappear_dist > REAPPEAR_RESET_LIMIT
                 and not near_edge
                 and raw_reappear_dist <= REAPPEAR_MAX_RAW_LIMIT
             ):
@@ -326,21 +375,41 @@ class GestureEngine:
                     self.prev_ratio_time_ns = time_ns
                 return events
 
+        prev_vx, prev_vy = self.filter.velocity
         filtered_cursor = self.filter.update(raw_cursor, time_ns)
         jump_dist = max(
             distance(self.prev_raw_cursor, raw_cursor) if self.prev_raw_cursor is not None else 0.0,
             distance(self.prev_cursor, filtered_cursor) if self.prev_cursor is not None else 0.0,
         )
+        jump_near_edge = (
+            self._is_near_frame_edge(raw_norm_index)
+            or self._is_near_frame_edge(self._last_norm_index)
+        )
+        jump_reversed = False
+        if self.prev_raw_cursor is not None and (prev_vx * prev_vx + prev_vy * prev_vy) > 1.0:
+            step_x = raw_cursor[0] - self.prev_raw_cursor[0]
+            step_y = raw_cursor[1] - self.prev_raw_cursor[1]
+            jump_reversed = (step_x * prev_vx + step_y * prev_vy) < 0.0
         self.cursor = filtered_cursor
         self.raw_cursor = raw_cursor
 
         palm_open = is_open_palm(observation.landmarks, aspect, observation.depths, self.z_weight)
+        if self.active:
+            self._last_active_ns = time_ns
+        _la = getattr(self, '_last_active_ns', None); recent_draw = (_la is not None and (time_ns - _la) < 250_000_000)
+        if (self.active or recent_draw) and observation.landmarks[0][1] > 0.85:
+            palm_open = False
         if self.palm_eraser:
             if palm_open:
                 self._palm_streak += 1
                 self._palm_off_streak = 0
                 if self._palm_streak >= PALM_ERASER_FRAMES:
                     palm_pt = observation.landmarks[9]
+                    if self.bottom_reach_crop:
+                        palm_pt = (
+                            max(0.0, min(1.0, (palm_pt[0] - 0.05) / 0.90)),
+                            max(0.0, min(1.0, palm_pt[1] / 0.90)),
+                        )
                     if margin > 0.0:
                         span = max(1.0 - 2.0 * margin, 1e-6)
                         palm_pt = (
@@ -363,6 +432,7 @@ class GestureEngine:
                         self._fist_since = None
                         self._pending_release_frames = 0
                         self._sustained_open_frames = 0
+                        self._index_release_pending = False
                         self._active_palm = None
                         events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
                     jumped = (
@@ -433,11 +503,48 @@ class GestureEngine:
             if not self.armed:
                 self.armed = posture.release_now
             elif self.active:
-                if posture.release_now or (jump_dist > JUMP_LIMIT and posture.opening_tendency):
+                if jump_dist > JUMP_LIMIT and posture.opening_tendency:
                     self.active = False
+                    self._index_release_frames = 0
+                    self._index_clear_release_frames = 0
+                    self._index_release_pending = False
                     events += (PenEvent("end", time_ns, opening=True),)
+                elif posture.clear_release:
+                    self._index_release_frames += 1
+                    self._index_clear_release_frames += 1
+                    self._index_release_pending = True
+                    if (
+                        self._index_clear_release_frames >= INDEX_CLEAR_RELEASE_CONFIRM_FRAMES
+                        or self._index_release_frames >= INDEX_RELEASE_CONFIRM_FRAMES
+                    ):
+                        self.active = False
+                        self._index_release_frames = 0
+                        self._index_clear_release_frames = 0
+                        self._index_release_pending = False
+                        events += (PenEvent("end", time_ns, opening=True),)
+                elif posture.release_now:
+                    self._index_release_frames += 1
+                    self._index_clear_release_frames = 0
+                    self._index_release_pending = True
+                    if self._index_release_frames >= INDEX_RELEASE_CONFIRM_FRAMES:
+                        self.active = False
+                        self._index_release_frames = 0
+                        self._index_clear_release_frames = 0
+                        self._index_release_pending = False
+                        events += (PenEvent("end", time_ns, opening=True),)
                 else:
-                    events += (PenEvent("point", time_ns, self.cursor, None),)
+                    self._index_release_frames = 0
+                    self._index_clear_release_frames = 0
+                    self._index_release_pending = False
+                    if self.prev_cursor is not None and distance(self.prev_cursor, self.cursor) > 380.0:
+                        self.filter.reset()
+                        self.cursor = self.filter.update(raw_cursor, time_ns)
+                        events += (
+                            PenEvent("end", time_ns),
+                            PenEvent("begin", time_ns, self.cursor, None),
+                        )
+                    else:
+                        events += (PenEvent("point", time_ns, self.cursor, None),)
             else:
                 cooldown_active = False
                 if self._palm_cooldown_until_ns:
@@ -446,17 +553,28 @@ class GestureEngine:
                     else:
                         cooldown_active = True
                 if cooldown_active or not posture.only_index_start:
-                    self.close_since = self.close_point = None
+                    self.close_since = self.close_point = self.close_raw_point = None
                 elif self.close_since is None:
                     self.close_since = time_ns
                     self.close_point = self.cursor
-                elif time_ns - self.close_since >= CLOSE_CONFIRM_NS:
+                    self.close_raw_point = raw_cursor
+                elif (
+                    self.close_raw_point is not None
+                    and distance(self.close_raw_point, raw_cursor) > INDEX_MAX_START_DRIFT
+                ):
+                    self.close_since = time_ns
+                    self.close_point = self.cursor
+                    self.close_raw_point = raw_cursor
+                elif time_ns - self.close_since >= INDEX_CLOSE_CONFIRM_NS:
                     self.active = True
+                    self._index_release_frames = 0
+                    self._index_clear_release_frames = 0
+                    self._index_release_pending = False
                     events += (
                         PenEvent("begin", self.close_since, self.close_point, None),
                         PenEvent("point", time_ns, self.cursor, None),
                     )
-                    self.close_since = self.close_point = None
+                    self.close_since = self.close_point = self.close_raw_point = None
             self.prev_cursor = self.cursor
             self.prev_raw_cursor = raw_cursor
             self._last_norm_index = raw_norm_index
@@ -464,7 +582,9 @@ class GestureEngine:
 
         assert ratio is not None
         self.last_ratio = ratio
-        fist = is_fist(observation.landmarks, aspect, observation.depths, self.z_weight)
+        start, end = self.thresholds
+        raw_fist = is_fist(observation.landmarks, aspect, observation.depths, self.z_weight)
+        fist = False if (self.active and ratio <= end) else raw_fist
         self.last_fist = fist
         if fist:
             if self._fist_streak == 0:
@@ -473,7 +593,6 @@ class GestureEngine:
         else:
             self._fist_streak = 0
             self._fist_since = None
-        start, end = self.thresholds
         dr = (ratio - self.prev_ratio) if self.prev_ratio is not None else 0.0
         dt_s = (
             (time_ns - self.prev_ratio_time_ns) * 1e-9
@@ -494,14 +613,15 @@ class GestureEngine:
         if self.active:
             clear_open = ratio >= end + RELEASE_CLEAR_MARGIN
             confirmed_open = ratio >= end and self._pending_release_frames >= 1
-            sustained_threshold = min(end, start + 0.01)
+            sustained_threshold = max(start + 0.01, end - 0.02)
             if not fist and ratio >= sustained_threshold:
                 self._sustained_open_frames += 1
             else:
                 self._sustained_open_frames = 0
-            sustained_open = self._sustained_open_frames >= 4
-            jump_release = (jump_dist > JUMP_LIMIT and opening_tendency) or (
-                jump_dist > HARD_JUMP_LIMIT
+            sustained_open = self._sustained_open_frames >= 6
+            jump_release = (
+                (jump_dist > JUMP_LIMIT and (opening_tendency or jump_near_edge or jump_reversed))
+                or (jump_dist > HARD_JUMP_LIMIT)
             )
             fist_confirmed = (
                 fist
@@ -528,6 +648,7 @@ class GestureEngine:
                 self._pending_release_frames = 0
                 self._sustained_open_frames = 0
                 self._active_palm = None
+                self._stroke_palm_ref = None
                 events += (PenEvent("end", time_ns, ratio=ratio, opening=True),)
             elif ratio >= end:
                 # Borderline opening: freeze the pen (no new point) until subsequent frame confirms it.
@@ -537,7 +658,15 @@ class GestureEngine:
                 self._pending_release_frames = 0
             else:
                 self._pending_release_frames = 0
-                events += (PenEvent("point", time_ns, self.cursor, ratio),)
+                if self.prev_cursor is not None and distance(self.prev_cursor, self.cursor) > 380.0:
+                    self.filter.reset()
+                    self.cursor = self.filter.update(raw_cursor, time_ns)
+                    events += (
+                        PenEvent("end", time_ns, ratio=ratio),
+                        PenEvent("begin", time_ns, self.cursor, ratio),
+                    )
+                else:
+                    events += (PenEvent("point", time_ns, self.cursor, ratio),)
         elif not self.armed:
             assert start_ratio is not None
             if fist:
@@ -615,6 +744,7 @@ class GestureEngine:
                     self._pending_release_frames = 0
                     self._sustained_open_frames = 0
                     self._active_palm = metrics.palm
+                    self._stroke_palm_ref = metrics.palm
                     events += (
                         PenEvent("begin", self.close_since, self.close_point, start_ratio),
                         PenEvent("point", time_ns, self.cursor, start_ratio),

@@ -62,6 +62,7 @@ class FingerPosture:
     opening_tendency: bool
     index_ext: float
     thumb_spread: float
+    clear_release: bool = False
 
 
 def distance(a: Point, b: Point) -> float:
@@ -180,7 +181,8 @@ def pinch_metrics(
             else ()
         )
         palm_w = _iso_distance(landmarks, width_depths, 5, 17, aspect, z_weight)
-        palm = max(palm, palm_w * 1.25)
+        palm_w_scale = 1.35 if landmarks[0][1] > 0.88 else 1.25
+        palm = max(palm, palm_w * palm_w_scale)
     if palm < 0.012:
         return None
 
@@ -264,39 +266,116 @@ def finger_posture(
             else ()
         )
         palm_w = _iso_distance(landmarks, width_depths, 5, 17, aspect, z_weight)
-        palm = max(palm, palm_w * 1.25)
+        palm_w_scale = 1.35 if landmarks[0][1] > 0.88 else 1.25
+        palm = max(palm, palm_w * palm_w_scale)
     if palm < 0.012:
         return None
 
     def d(i: int, j: int) -> float:
         return _iso_distance(landmarks, valid_depths, i, j, aspect, z_weight)
 
-    index_ext = d(0, 8) / max(d(0, 6), 1e-6)
-    middle_ext = d(0, 12) / max(d(0, 10), 1e-6)
-    ring_ext = d(0, 16) / max(d(0, 14), 1e-6)
-    pinky_ext = d(0, 20) / max(d(0, 18), 1e-6)
-    thumb_ext = d(0, 4) / max(d(0, 3), 1e-6)
     thumb_spread = d(4, 5) / palm
-
-    thumb_open = thumb_spread >= 0.72 and thumb_ext >= 1.15
-    thumb_closed_start = not (thumb_spread >= 0.64 and thumb_ext >= 1.12)
-    other_open = any(ext >= 1.18 for ext in (middle_ext, ring_ext, pinky_ext)) or thumb_open
-    other_closed_start = all(ext <= 1.10 for ext in (middle_ext, ring_ext, pinky_ext)) and thumb_closed_start
-
-    only_index_start = (index_ext >= 1.22) and other_closed_start
-    release_now = (index_ext < 1.12) or other_open
-    opening_tendency = (
-        release_now
-        or index_ext < 1.18
-        or any(ext >= 1.12 for ext in (middle_ext, ring_ext, pinky_ext))
-        or (thumb_spread >= 0.64 and thumb_ext >= 1.10)
+    has_mcp_landmarks = all(isfinite(coord) for idx in (2, 13, 17) for coord in landmarks[idx])
+    wrist_cropped = has_mcp_landmarks and (
+        landmarks[0][1] > 0.86
+        or any(landmarks[idx][1] > 0.94 for idx in (9, 13, 17))
     )
+    if wrist_cropped:
+        mcp_depths = (
+            valid_depths
+            if valid_depths and all(isfinite(depths[idx]) for idx in (2, 13, 17))
+            else ()
+        )
+
+        def _joint_cos(mcp: int, pip: int, tip: int) -> float:
+            ax, ay = landmarks[mcp][0] * aspect, landmarks[mcp][1]
+            bx, by = landmarks[pip][0] * aspect, landmarks[pip][1]
+            cx, cy = landmarks[tip][0] * aspect, landmarks[tip][1]
+            if mcp_depths:
+                az = mcp_depths[mcp] * aspect * z_weight
+                bz = mcp_depths[pip] * aspect * z_weight
+                cz = mcp_depths[tip] * aspect * z_weight
+            else:
+                az = bz = cz = 0.0
+            v1x, v1y, v1z = bx - ax, by - ay, bz - az
+            v2x, v2y, v2z = cx - bx, cy - by, cz - bz
+            n1 = hypot(v1x, v1y, v1z)
+            n2 = hypot(v2x, v2y, v2z)
+            return (v1x * v2x + v1y * v2y + v1z * v2z) / max(n1 * n2, 1e-6)
+
+        index_cos = _joint_cos(5, 6, 8)
+        index_open = (index_cos >= 0.35) or (
+            landmarks[8][1] < landmarks[6][1] - 0.025
+            and d(5, 8) >= max(d(5, 6), 1e-6) * 1.45
+        )
+
+        any_other_open = False
+        any_other_clearly_open = False
+        for mcp, pip, tip in ((9, 10, 12), (13, 14, 16), (17, 18, 20)):
+            tip_y = landmarks[tip][1]
+            pip_y = landmarks[pip][1]
+            if tip_y >= 0.93 or (tip_y > landmarks[8][1] + 0.14 and tip_y >= pip_y - 0.01):
+                continue
+            c = _joint_cos(mcp, pip, tip)
+            if c >= 0.45 and tip_y < pip_y - 0.02:
+                any_other_open = True
+                if c >= 0.70 and tip_y < pip_y - 0.03:
+                    any_other_clearly_open = True
+
+        thumb_open = (
+            landmarks[4][1] < 0.93
+            and thumb_spread >= 0.88
+            and (d(4, 9) / palm) >= 0.95
+        )
+        thumb_clearly_open = (
+            landmarks[4][1] < 0.93
+            and thumb_spread >= 0.94
+            and (d(4, 9) / palm) >= 1.05
+        )
+        other_open = any_other_open or thumb_open
+        any_other_clearly_open = any_other_clearly_open or thumb_clearly_open
+
+        only_index_start = index_open and (not other_open)
+        release_now = (not index_open) or other_open
+        clear_release = (not index_open) or any_other_clearly_open
+        opening_tendency = release_now
+        index_ext = (
+            max(1.25, 0.95 + 0.40 * max(0.0, min(1.0, (index_cos - 0.15) / 0.35)))
+            if index_open
+            else 0.95
+        )
+    else:
+        index_ext = d(0, 8) / max(d(0, 6), 1e-6)
+        middle_ext = d(0, 12) / max(d(0, 10), 1e-6)
+        ring_ext = d(0, 16) / max(d(0, 14), 1e-6)
+        pinky_ext = d(0, 20) / max(d(0, 18), 1e-6)
+        thumb_ext = d(0, 4) / max(d(0, 3), 1e-6)
+
+        thumb_open = thumb_spread >= 0.86 and thumb_ext >= 1.22
+        thumb_closed_start = not (thumb_spread >= 0.82 and thumb_ext >= 1.20)
+        other_open = any(ext >= 1.26 for ext in (middle_ext, ring_ext, pinky_ext)) or thumb_open
+        other_closed_start = all(ext <= 1.18 for ext in (middle_ext, ring_ext, pinky_ext)) and thumb_closed_start
+
+        only_index_start = (index_ext >= 1.20) and other_closed_start
+        release_now = (index_ext < 1.08) or other_open
+        clear_release = (
+            (index_ext < 1.02)
+            or any(ext >= 1.31 for ext in (middle_ext, ring_ext, pinky_ext))
+            or (thumb_spread >= 0.90 and thumb_ext >= 1.22)
+        )
+        opening_tendency = (
+            release_now
+            or index_ext < 1.16
+            or any(ext >= 1.20 for ext in (middle_ext, ring_ext, pinky_ext))
+            or (thumb_spread >= 0.78 and thumb_ext >= 1.16)
+        )
     return FingerPosture(
         only_index_start=only_index_start,
         release_now=release_now,
         opening_tendency=opening_tendency,
         index_ext=index_ext,
         thumb_spread=thumb_spread,
+        clear_release=clear_release,
     )
 
 

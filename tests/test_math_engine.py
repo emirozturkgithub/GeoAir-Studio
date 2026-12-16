@@ -153,7 +153,7 @@ class MathAndPointerQtTests(unittest.TestCase):
             window.show()
             self.assertTrue(window.statusBar().isVisible())
             for i in range(4105):
-                window._handle_pointer_event("begin" if i == 0 else "point", (i % 500, 100), False, i)
+                window._handle_pointer_event("begin" if i == 0 else "point", ((i * 2) % 500, 100), False, i)
             window._handle_pointer_event("end", (104, 100), False, 4105)
             self.assertIn("4.096", window.statusBar().currentMessage())
             self.assertEqual(window.drawing.point_count, 4096)

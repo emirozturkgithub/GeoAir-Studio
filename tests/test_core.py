@@ -93,16 +93,16 @@ class GestureTests(unittest.TestCase):
         for ms, ratio in ((0, 0.8), (10, 0.18), (44, 0.18)):
             update(hand(ms, ratio))
         self.assertTrue(strokes.active)
-        self.assertEqual(update(HandObservation(140_000_000, BOARD_SIZE))[0].kind, "end")
+        self.assertEqual(update(HandObservation(190_000_000, BOARD_SIZE))[0].kind, "end")
         self.assertIsNone(engine.filter.time_ns)
         self.assertEqual(len(strokes.strokes), 1)
-        self.assertFalse(update(hand(161, 0.18)))
-        self.assertFalse(update(hand(195, 0.18)))
-        update(hand(220, 0.7))
-        update(hand(255, 0.18, x=0.2))
-        self.assertEqual(update(hand(282, 0.18, x=0.2))[0].kind, "begin")
+        self.assertFalse(update(hand(211, 0.18)))
+        self.assertFalse(update(hand(245, 0.18)))
+        update(hand(270, 0.7))
+        update(hand(305, 0.18, x=0.2))
+        self.assertEqual(update(hand(332, 0.18, x=0.2))[0].kind, "begin")
         self.assertNotEqual(strokes.active.uid, strokes.strokes[0].uid)
-        self.assertEqual(update(hand(600, 0.18))[0].kind, "end")
+        self.assertEqual(update(hand(650, 0.18))[0].kind, "end")
         self.assertIsNone(strokes.active)
 
     def test_model_timestamps_monotonic_and_reset_by_session(self):
@@ -187,11 +187,56 @@ class DrawingTests(unittest.TestCase):
         drawing = StrokeEngine()
         drawing.handle(point("begin", 0, 0), 0.28)
         for i in range(1, 4097):
-            drawing.handle(point("point", i, i), 0.28)
+            drawing.handle(point("point", i, i * 2), 0.28)
             if drawing.active:
                 self.assertLessEqual(len(drawing.active.tail), 6)
         self.assertIsNone(drawing.active)
         self.assertEqual(drawing.point_count, 4096)
+
+    def test_active_stroke_min_step_and_corner_preserving_smoothing(self):
+        from geoair.drawing import ActiveStroke, Sample
+
+        # 1) Minimum step 1.8 px filters micro-jitter while keeping deliberate motion
+        active = ActiveStroke(uid=1, color="#ffffff", width=5)
+        active.append(Sample((100.0, 100.0), 0))
+        active.append(Sample((101.0, 100.5), 10_000_000))  # ~1.12 px < 1.8 -> ignored
+        active.append(Sample((102.5, 100.0), 20_000_000))  # 2.5 px >= 1.8 -> kept
+        self.assertEqual(len(active.stable) + len(active.tail), 2)
+
+        # 2) Single-pass smoothing reduces interior jitter while keeping exact endpoints
+        jitter_pts = [
+            (100.0, 200.0),
+            (112.0, 204.0),
+            (124.0, 196.0),
+            (136.0, 204.0),
+            (148.0, 196.0),
+            (160.0, 200.0),
+        ]
+        s_jitter = ActiveStroke(uid=2, color="#ffffff", width=5)
+        for idx, pt in enumerate(jitter_pts):
+            s_jitter.append(Sample(pt, idx * 20_000_000, 0.18))
+        out_j = s_jitter.finalized(opening=False, start_ratio=0.25)
+        self.assertEqual(out_j[0].point, jitter_pts[0])
+        self.assertEqual(out_j[-1].point, jitter_pts[-1])
+        raw_dev = max(abs(p[1] - 200.0) for p in jitter_pts[1:-1])
+        smooth_dev = max(abs(s.point[1] - 200.0) for s in out_j[1:-1])
+        self.assertLess(smooth_dev, raw_dev * 0.5)
+
+        # 3) Sharp 90-degree corner (cos_angle == 0.0 < 0.2) is preserved untouched
+        corner_pts = [
+            (100.0, 100.0),
+            (120.0, 100.0),
+            (140.0, 100.0),  # sharp 90-degree corner
+            (140.0, 120.0),
+            (140.0, 140.0),
+        ]
+        s_corner = ActiveStroke(uid=3, color="#ffffff", width=5)
+        for idx, pt in enumerate(corner_pts):
+            s_corner.append(Sample(pt, idx * 20_000_000, 0.18))
+        out_c = s_corner.finalized(opening=False, start_ratio=0.25)
+        self.assertEqual(out_c[0].point, corner_pts[0])
+        self.assertEqual(out_c[2].point, (140.0, 100.0))
+        self.assertEqual(out_c[-1].point, corner_pts[-1])
 
     def test_freehand_and_shape_document_limit(self):
         drawing = StrokeEngine()
@@ -310,7 +355,7 @@ class DrawingTests(unittest.TestCase):
             base_ns = s_idx * 10_000_000_000
             drawing.handle(PenEvent("begin", base_ns, (10.0, 20.0), 0.18), 0.30)
             for p_idx in range(1, 4000):
-                drawing.handle(PenEvent("point", base_ns + p_idx * 1000, (10.0 + p_idx * 0.2, 20.0 + (p_idx % 2)), 0.18), 0.30)
+                drawing.handle(PenEvent("point", base_ns + p_idx * 1000, (10.0 + p_idx * 2.0, 20.0 + (p_idx % 2) * 2.0), 0.18), 0.30)
             drawing.finish()
         self.assertEqual(drawing.point_count, 40_000)
         drawing.clear()

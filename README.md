@@ -21,9 +21,21 @@ Python veya herhangi bir ek kütüphane kurmanıza gerek yoktur:
 3. Uygulamayı başlatmak için **`run.bat`** dosyasına çift tıklayın.
 4. İsterseniz kendi bağımsız `.exe` dosyanızı üretmek için **`EXE_OLUSTUR.bat`** dosyasını çalıştırabilirsiniz.
 
-### 3. Linux (Fedora KDE vb.)
+### 3. Linux
+
+**Fedora (KDE vb.):**
 ~~~bash
 sudo dnf install -y python3.12 portaudio mesa-libGL xcb-util-cursor libxkbcommon-x11 v4l-utils
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt imageio-ffmpeg
+QT_QPA_PLATFORM=xcb PYTHONPATH=src python -m geoair
+~~~
+
+**Ubuntu / Debian (24.04 vb.):**
+~~~bash
+sudo apt update
+sudo apt install -y python3.12 python3.12-venv libportaudio2 libgl1 libxcb-cursor0 libxkbcommon-x11-0 v4l-utils
 python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt imageio-ffmpeg
@@ -67,6 +79,30 @@ QT_QPA_PLATFORM=xcb PYTHONPATH=src python -m geoair
 - **Test Altyapısı:** Tam izole **309 otomatik birim ve Qt arayüz testi** (`unittest`).
 
 ---
+
+## Klavye Kısayolları
+
+| Kısayol | İşlev |
+| :--- | :--- |
+| `I` | Giriş modu değiştir (El / Fare / Hibrit) |
+| `A` / `L` / `E` | Seç & Taşı / Lazer / Silgi |
+| `Ctrl + T` | Metin aracı (tahtaya yazı ekle) |
+| `M` / `R` | `f(x)` Grafik paneli / Alan Seç (OCR) |
+| `S` / `G` | Akıllı Şekil aç-kapat / Son çizimi şekle çevir |
+| `V` / `Ctrl + Shift + F` | Ders–Serbest modu / Odak perdesi |
+| `B` / `K` / `T` | Ortam / Kılavuz / Tema değiştir |
+| `Ctrl + Z` / `Ctrl + Y` | Geri Al / İleri Al (`Ctrl + Shift + Z`) |
+| `Delete` / `Backspace` | Seçili çizim veya şekli sil |
+| `Ctrl + Shift + Delete` | Tahtayı temizle |
+| `Ctrl + V` / `Ctrl + Shift + C` | Resim yapıştır / Tahtayı kopyala |
+| `Ctrl + S` | Tahtayı PNG olarak kaydet |
+| `Ctrl + Shift + S` / `Ctrl + O` | `.geoair` proje kaydet / aç |
+| `Ctrl + Shift + P` | Tüm sayfaları PDF defter yap |
+| `PgUp` / `PgDown` | Önceki / Sonraki sayfa |
+| `Ctrl + Shift + N` | Yeni sayfa ekle |
+| `Sağ Tık + Sürükle` / `Shift + Tekerlek` | Seçili şekil veya görseli döndür (10° adımlı) |
+| `F11` / `Esc` | Tam Ekran / Tam ekrandan çık & iptal |
+| `F1` / `F8` | Hızlı Yardım Kartı / Geliştirici paneli |
 
 ## Varsayılan El Takibi Ayarları (Kilitli)
 

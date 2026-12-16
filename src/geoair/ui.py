@@ -2913,6 +2913,8 @@ class _AppearancePopover(QFrame):
         self._theme_key = "apple_dark"
         self._aero_glass = DEFAULT_AERO_GLASS
         self._glass_provider = None
+        self._anchor: QWidget | None = None
+        self._closed_on_anchor_ns: int = 0
         m = self.MARGIN
         root = QVBoxLayout(self)
         root.setContentsMargins(m + 14, m + 12, m + 14, m + 14)
@@ -3029,6 +3031,8 @@ class _AppearancePopover(QFrame):
         self.update()
 
     def show_below(self, anchor: QWidget):
+        self._anchor = anchor
+        self._closed_on_anchor_ns = 0
         self.adjustSize()
         m = self.MARGIN
         anchor_bl = anchor.mapToGlobal(QPoint(anchor.width(), anchor.height()))
@@ -3041,6 +3045,14 @@ class _AppearancePopover(QFrame):
         self.move(x, y)
         self.show()
         self.raise_()
+
+    def hideEvent(self, event):
+        anchor = self._anchor
+        if anchor is not None and anchor.isVisible():
+            local_pos = anchor.mapFromGlobal(QCursor.pos())
+            if anchor.rect().contains(local_pos):
+                self._closed_on_anchor_ns = perf_counter_ns()
+        super().hideEvent(event)
 
     def paintEvent(self, _event):
         p = QPainter(self)
@@ -5571,6 +5583,10 @@ class MainWindow(QMainWindow):
         pop = self._appearance_popover
         if pop.isVisible():
             pop.hide()
+            return
+        closed_ns = getattr(pop, "_closed_on_anchor_ns", 0)
+        if closed_ns and (perf_counter_ns() - closed_ns) < 500_000_000:
+            pop._closed_on_anchor_ns = 0
             return
         pop.set_theme(_normalize_ui_theme(self.ui_theme))
         pop.set_aero_glass(self.aero_glass)
@@ -9542,7 +9558,7 @@ class MainWindow(QMainWindow):
         is_light = self._is_light_ui()
         self._dialog_open = True
         try:
-            dlg = HelpGuideDialog(self, light=is_light)
+            dlg = HelpGuideDialog(self, light=is_light, theme_name=self.ui_theme)
             dlg.exec()
         finally:
             self._dialog_open = False

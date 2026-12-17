@@ -23,8 +23,10 @@ Python veya herhangi bir ek kütüphane kurmanıza gerek yoktur:
 
 ### 3. Linux
 
-**Fedora (KDE vb.):**
+**Fedora (KDE):**
 ~~~bash
+git clone
+cd GeoAir
 sudo dnf install -y python3.12 portaudio mesa-libGL xcb-util-cursor libxkbcommon-x11 v4l-utils
 python3.12 -m venv .venv
 source .venv/bin/activate
@@ -32,8 +34,10 @@ pip install -r requirements.txt imageio-ffmpeg
 QT_QPA_PLATFORM=xcb PYTHONPATH=src python -m geoair
 ~~~
 
-**Ubuntu / Debian (24.04 vb.):**
+**Ubuntu / Debian (24.04):**
 ~~~bash
+git clone
+cd GeoAir
 sudo apt update
 sudo apt install -y python3.12 python3.12-venv libportaudio2 libgl1 libxcb-cursor0 libxkbcommon-x11-0 v4l-utils
 python3.12 -m venv .venv

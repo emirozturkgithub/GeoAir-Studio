@@ -1,0 +1,150 @@
+name: Build & Release GeoAir Studio
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Sürüm numarası (ör. 0.9.0)"
+        required: true
+        default: "0.9.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Eksik offline modelleri indir
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "assets/models" | Out-Null
+          if (!(Test-Path "assets/models/hand_landmarker.task")) {
+            Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" -OutFile "assets/models/hand_landmarker.task"
+          }
+          if (!(Test-Path "assets/models/selfie_segmenter.tflite")) {
+            Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite" -OutFile "assets/models/selfie_segmenter.tflite"
+          }
+
+      - name: Bağımlılıkları ve PyInstaller'ı kur
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Windows .exe derle
+        run: pyinstaller --clean --noconfirm geoair.spec
+
+      - name: Windows çıktısını yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: dist/GeoAirStudio.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Sistem ve paketleme araçlarını kur
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libglib2.0-0 libportaudio2 libxcb-cursor0 ruby-dev rpm
+          sudo gem install --no-document fpm
+
+      - name: Eksik offline modelleri indir
+        run: |
+          mkdir -p assets/models
+          [ -f assets/models/hand_landmarker.task ] || curl -sSL -o assets/models/hand_landmarker.task "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+          [ -f assets/models/selfie_segmenter.tflite ] || curl -sSL -o assets/models/selfie_segmenter.tflite "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite"
+
+      - name: Bağımlılıkları ve PyInstaller'ı kur
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Linux ikili dosyasını derle
+        run: pyinstaller --clean --noconfirm geoair.spec
+
+      - name: .deb (Ubuntu/Debian) ve .rpm (Fedora) paketlerini üret
+        run: |
+          RAW_VER="${GITHUB_REF_NAME:-${{ inputs.version }}}"
+          VER="${RAW_VER#v}"
+          VER="${VER:-0.9.0}"
+
+          mkdir -p pkg_root/opt/geoair-studio pkg_root/usr/bin pkg_root/usr/share/applications
+          if [ -d dist/GeoAirStudio ]; then
+            cp -r dist/GeoAirStudio/* pkg_root/opt/geoair-studio/
+          else
+            cp dist/GeoAirStudio pkg_root/opt/geoair-studio/GeoAirStudio
+          fi
+          chmod +x pkg_root/opt/geoair-studio/GeoAirStudio
+
+          cat << 'EOF' > pkg_root/usr/bin/geoair-studio
+          #!/usr/bin/env bash
+          exec /opt/geoair-studio/GeoAirStudio "$@"
+          EOF
+          chmod +x pkg_root/usr/bin/geoair-studio
+
+          cat << 'EOF' > pkg_root/usr/share/applications/geoair-studio.desktop
+          [Desktop Entry]
+          Name=GeoAir Studio
+          Comment=Web Kamerasiyla Havada Yazi, Geometri ve Matematik Tahtasi
+          Exec=/usr/bin/geoair-studio
+          Terminal=false
+          Type=Application
+          Categories=Education;Science;Math;
+          EOF
+
+          mkdir -p release_linux
+          fpm -s dir -t deb -n geoair-studio -v "$VER" -C pkg_root \
+            --description "GeoAir Studio - Kamera tabanli etkilesimli matematik ve cizim tahtasi" \
+            --url "https://github.com/emirozturkgithub/GeoAir-Studio" \
+            -p "release_linux/geoair-studio_${VER}_amd64.deb" .
+
+          fpm -s dir -t rpm -n geoair-studio -v "$VER" -C pkg_root \
+            --description "GeoAir Studio - Kamera tabanli etkilesimli matematik ve cizim tahtasi" \
+            --url "https://github.com/emirozturkgithub/GeoAir-Studio" \
+            -p "release_linux/geoair-studio-${VER}-1.x86_64.rpm" .
+
+      - name: Linux paketlerini yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: release_linux/*
+
+  publish-release:
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Derlenen paketleri topla
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: GitHub Release'e ekle
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          

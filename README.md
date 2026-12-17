@@ -25,25 +25,24 @@ Python veya herhangi bir ek kütüphane kurmanıza gerek yoktur:
 
 **Fedora (KDE):**
 ~~~bash
-git clone
-cd GeoAir
-sudo dnf install -y python3.12 portaudio mesa-libGL xcb-util-cursor libxkbcommon-x11 v4l-utils
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt imageio-ffmpeg
-QT_QPA_PLATFORM=xcb PYTHONPATH=src python -m geoair
+sudo dnf install -y git python3.12 portaudio mesa-libGL xcb-util-cursor libxkbcommon-x11 v4l-utils && \
+git clone https://github.com/emirozturkgithub/GeoAir-Studio && \
+cd GeoAir-Studio && \
+python3.12 -m venv .venv && \
+.venv/bin/pip install --upgrade pip && \
+.venv/bin/pip install -r requirements.txt imageio-ffmpeg && \
+OPENCV_LOG_LEVEL=SILENT QT_QPA_PLATFORM=xcb PYTHONPATH=src .venv/bin/python -m geoair.main
 ~~~
 
 **Ubuntu / Debian (24.04):**
 ~~~bash
-git clone
-cd GeoAir
-sudo apt update
-sudo apt install -y python3.12 python3.12-venv libportaudio2 libgl1 libxcb-cursor0 libxkbcommon-x11-0 v4l-utils
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt imageio-ffmpeg
-QT_QPA_PLATFORM=xcb PYTHONPATH=src python -m geoair
+sudo apt update && sudo apt install -y git python3 python3-venv libportaudio2 libgl1 libxcb-cursor0 libxkbcommon-x11-0 v4l-utils && \
+git clone https://github.com/emirozturkgithub/GeoAir-Studio && \
+cd GeoAir-Studio && \
+python3 -m venv .venv && \
+.venv/bin/pip install --upgrade pip && \
+.venv/bin/pip install -r requirements.txt imageio-ffmpeg && \
+OPENCV_LOG_LEVEL=SILENT QT_QPA_PLATFORM=xcb PYTHONPATH=src .venv/bin/python -m geoair.main
 ~~~
 
 ---

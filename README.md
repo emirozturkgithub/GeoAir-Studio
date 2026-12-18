@@ -23,7 +23,7 @@ Python veya herhangi bir ek kütüphane kurmanıza gerek yoktur:
 
 ### 3. Linux
 
-**Fedora (KDE):**
+**Fedora:**
 ~~~bash
 sudo dnf install -y git python3.12 portaudio mesa-libGL xcb-util-cursor libxkbcommon-x11 v4l-utils && \
 git clone https://github.com/emirozturkgithub/GeoAir-Studio && \
